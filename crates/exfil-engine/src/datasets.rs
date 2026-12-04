@@ -337,8 +337,9 @@ pub async fn publish(
     let osv_dir = catalog_dir.join("osv");
     let threat = threat_dir(catalog_dir);
 
-    // (name, records, [(role, source path)])
-    let mut sets: Vec<(String, usize, Vec<(&str, PathBuf)>)> = Vec::new();
+    /// A dataset to publish: name, record count, and its (role, source path).
+    type Set = (String, usize, Vec<(&'static str, PathBuf)>);
+    let mut sets: Vec<Set> = Vec::new();
     for eco in Ecosystem::ALL {
         let stem = eco.file_stem();
         let meta = read_meta(&osv_dir, eco).with_context(|| {
