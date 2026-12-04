@@ -39,7 +39,7 @@ type Loaded = std::result::Result<Option<Arc<Index>>, String>;
 /// Matches lockfiles against the local OSV index.
 pub struct VulnScanner {
     dir: PathBuf,
-    loaded: [OnceLock<Loaded>; 6],
+    loaded: [OnceLock<Loaded>; 12],
 }
 
 impl VulnScanner {

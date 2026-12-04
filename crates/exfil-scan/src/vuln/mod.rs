@@ -34,18 +34,83 @@ pub enum Ecosystem {
     RubyGems,
     /// PHP Composer packages.
     Packagist,
+    /// Debian packages (advisories keyed by source package).
+    Debian,
+    /// Ubuntu packages (advisories keyed by source package).
+    Ubuntu,
+    /// Alpine packages (advisories keyed by origin package).
+    Alpine,
+    /// Rocky Linux rpms.
+    RockyLinux,
+    /// AlmaLinux rpms.
+    AlmaLinux,
+    /// Red Hat Enterprise Linux rpms.
+    RedHat,
 }
 
 impl Ecosystem {
     /// Every supported ecosystem, in a stable order.
-    pub const ALL: [Ecosystem; 6] = [
+    pub const ALL: [Ecosystem; 12] = [
         Ecosystem::Npm,
         Ecosystem::PyPI,
         Ecosystem::CratesIo,
         Ecosystem::Go,
         Ecosystem::RubyGems,
         Ecosystem::Packagist,
+        Ecosystem::Debian,
+        Ecosystem::Ubuntu,
+        Ecosystem::Alpine,
+        Ecosystem::RockyLinux,
+        Ecosystem::AlmaLinux,
+        Ecosystem::RedHat,
     ];
+
+    /// What `osv://all` downloads: everything except Ubuntu, whose ~920 MB
+    /// export is its own opt-in (`osv://ubuntu`).
+    pub const DEFAULT_UPDATE: [Ecosystem; 11] = [
+        Ecosystem::Npm,
+        Ecosystem::PyPI,
+        Ecosystem::CratesIo,
+        Ecosystem::Go,
+        Ecosystem::RubyGems,
+        Ecosystem::Packagist,
+        Ecosystem::Debian,
+        Ecosystem::Alpine,
+        Ecosystem::RockyLinux,
+        Ecosystem::AlmaLinux,
+        Ecosystem::RedHat,
+    ];
+
+    /// Whether this is an operating-system package ecosystem, whose
+    /// advisories are qualified by distribution release.
+    pub fn is_os(self) -> bool {
+        matches!(
+            self,
+            Ecosystem::Debian
+                | Ecosystem::Ubuntu
+                | Ecosystem::Alpine
+                | Ecosystem::RockyLinux
+                | Ecosystem::AlmaLinux
+                | Ecosystem::RedHat
+        )
+    }
+
+    /// Parse the name a user types after `osv://`: the OSV spelling or the
+    /// file stem, case-insensitively.
+    pub fn from_ref(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|e| {
+            e.osv_name().eq_ignore_ascii_case(name) || e.file_stem().eq_ignore_ascii_case(name)
+        })
+    }
+
+    /// The `exfil dataset update` reference that downloads this ecosystem.
+    pub fn update_ref(self) -> String {
+        if self.is_os() {
+            format!("osv://{}", self.file_stem())
+        } else {
+            format!("osv://{}", self.osv_name())
+        }
+    }
 
     /// The ecosystem's name in OSV data and download URLs.
     pub fn osv_name(self) -> &'static str {
@@ -56,6 +121,12 @@ impl Ecosystem {
             Ecosystem::Go => "Go",
             Ecosystem::RubyGems => "RubyGems",
             Ecosystem::Packagist => "Packagist",
+            Ecosystem::Debian => "Debian",
+            Ecosystem::Ubuntu => "Ubuntu",
+            Ecosystem::Alpine => "Alpine",
+            Ecosystem::RockyLinux => "Rocky Linux",
+            Ecosystem::AlmaLinux => "AlmaLinux",
+            Ecosystem::RedHat => "Red Hat",
         }
     }
 
@@ -73,6 +144,12 @@ impl Ecosystem {
             Ecosystem::Go => "go",
             Ecosystem::RubyGems => "rubygems",
             Ecosystem::Packagist => "packagist",
+            Ecosystem::Debian => "debian",
+            Ecosystem::Ubuntu => "ubuntu",
+            Ecosystem::Alpine => "alpine",
+            Ecosystem::RockyLinux => "rocky-linux",
+            Ecosystem::AlmaLinux => "almalinux",
+            Ecosystem::RedHat => "red-hat",
         }
     }
 
@@ -360,5 +437,18 @@ mod tests {
             Some(Ecosystem::CratesIo)
         );
         assert_eq!(Ecosystem::from_osv_name("pypi"), None);
+    }
+
+    #[test]
+    fn os_ecosystems_round_trip_and_default_update_skips_ubuntu() {
+        for e in Ecosystem::ALL {
+            assert_eq!(Ecosystem::from_osv_name(e.osv_name()), Some(e));
+            assert_eq!(Ecosystem::from_ref(e.file_stem()), Some(e));
+        }
+        assert_eq!(Ecosystem::from_ref("Rocky Linux"), Some(Ecosystem::RockyLinux));
+        assert!(!Ecosystem::DEFAULT_UPDATE.contains(&Ecosystem::Ubuntu));
+        assert_eq!(Ecosystem::Ubuntu.update_ref(), "osv://ubuntu");
+        assert_eq!(Ecosystem::Npm.update_ref(), "osv://npm");
+        assert!(Ecosystem::Alpine.is_os() && !Ecosystem::Go.is_os());
     }
 }

@@ -20,6 +20,286 @@ pub fn compare(eco: Ecosystem, a: &str, b: &str) -> Option<Ordering> {
         Ecosystem::PyPI => Some(pep440_of(a)?.cmp(&pep440_of(b)?)),
         Ecosystem::RubyGems => Some(compare_gem(&gem_of(a)?, &gem_of(b)?)),
         Ecosystem::Packagist => Some(composer_of(a)?.cmp(&composer_of(b)?)),
+        Ecosystem::Debian | Ecosystem::Ubuntu => Some(compare_dpkg(nonempty(a)?, nonempty(b)?)),
+        Ecosystem::Alpine => Some(compare_apk(nonempty(a)?, nonempty(b)?)),
+        Ecosystem::RockyLinux | Ecosystem::AlmaLinux | Ecosystem::RedHat => {
+            Some(compare_rpm(nonempty(a)?, nonempty(b)?))
+        }
+    }
+}
+
+/// OS package versions are free-form strings their own rules always order;
+/// only an empty one is meaningless.
+fn nonempty(v: &str) -> Option<&str> {
+    let v = v.trim();
+    (!v.is_empty()).then_some(v)
+}
+
+/// dpkg ordering (Debian Policy 5.6.12): `[epoch:]upstream[-revision]`,
+/// compared epoch, then upstream, then revision.
+fn compare_dpkg(a: &str, b: &str) -> Ordering {
+    fn split(v: &str) -> (u64, &str, &str) {
+        let (epoch, rest) = match v.split_once(':') {
+            Some((e, r)) if e.chars().all(|c| c.is_ascii_digit()) => {
+                (e.parse().unwrap_or(0), r)
+            }
+            _ => (0, v),
+        };
+        match rest.rsplit_once('-') {
+            Some((up, rev)) => (epoch, up, rev),
+            None => (epoch, rest, ""),
+        }
+    }
+    let (ea, ua, ra) = split(a);
+    let (eb, ub, rb) = split(b);
+    ea.cmp(&eb)
+        .then_with(|| dpkg_part(ua, ub))
+        .then_with(|| dpkg_part(ra, rb))
+}
+
+/// One dpkg version part: alternating non-digit and digit runs. In the
+/// non-digit runs `~` sorts before everything (even the end), then the end,
+/// then letters, then other characters; digit runs compare numerically.
+fn dpkg_part(a: &str, b: &str) -> Ordering {
+    fn order(c: Option<u8>) -> i32 {
+        match c {
+            Some(b'~') => -1,
+            None => 0,
+            Some(c) if c.is_ascii_digit() => 0,
+            Some(c) if c.is_ascii_alphabetic() => c as i32,
+            Some(c) => c as i32 + 256,
+        }
+    }
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        // Non-digit prefix.
+        while (i < a.len() && !a[i].is_ascii_digit()) || (j < b.len() && !b[j].is_ascii_digit()) {
+            let ca = order(a.get(i).copied().filter(|c| !c.is_ascii_digit()));
+            let cb = order(b.get(j).copied().filter(|c| !c.is_ascii_digit()));
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+            if i < a.len() && !a[i].is_ascii_digit() {
+                i += 1;
+            }
+            if j < b.len() && !b[j].is_ascii_digit() {
+                j += 1;
+            }
+        }
+        // Digit run.
+        let si = i;
+        while i < a.len() && a[i].is_ascii_digit() {
+            i += 1;
+        }
+        let sj = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        let o = cmp_digits(&a[si..i], &b[sj..j]);
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Compare two ASCII digit runs numerically, without overflow (an empty run
+/// is zero).
+fn cmp_digits(a: &[u8], b: &[u8]) -> Ordering {
+    let trim = |d: &[u8]| {
+        let k = d.iter().position(|c| *c != b'0').unwrap_or(d.len());
+        d[k..].to_vec()
+    };
+    let (a, b) = (trim(a), trim(b));
+    a.len().cmp(&b.len()).then_with(|| a.cmp(&b))
+}
+
+/// apk ordering (apk-tools `version.c`): dot-separated numbers, an optional
+/// letter, `_suffix[N]` tokens, then `-rN`.
+fn compare_apk(a: &str, b: &str) -> Ordering {
+    #[derive(PartialEq, Eq, PartialOrd, Ord, Debug)]
+    enum Tok {
+        // Ordered so `derive(Ord)` gives apk's precedence at a token boundary.
+        // apk-tools: when token kinds differ, a pre-release suffix is lowest,
+        // then the end, `-rN`, a post-release suffix, a letter, a number.
+        PreSuffix(u8, Vec<u8>), // _alpha/_beta/_pre/_rc
+        End,
+        Revision(Vec<u8>),
+        PostSuffix(u8, Vec<u8>), // _cvs/_svn/_git/_hg/_p
+        Letter(u8),
+        Num(Vec<u8>),
+    }
+    fn digits(s: &[u8], i: &mut usize) -> Vec<u8> {
+        let st = *i;
+        while *i < s.len() && s[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        let d = &s[st..*i];
+        let k = d.iter().position(|c| *c != b'0').unwrap_or(d.len());
+        d[k..].to_vec()
+    }
+    fn toks(v: &str) -> Vec<Tok> {
+        let s = v.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < s.len() {
+            let c = s[i];
+            if c.is_ascii_digit() {
+                out.push(Tok::Num(digits(s, &mut i)));
+            } else if c == b'.' {
+                i += 1;
+            } else if c.is_ascii_alphabetic() {
+                out.push(Tok::Letter(c));
+                i += 1;
+            } else if c == b'_' {
+                i += 1;
+                let st = i;
+                while i < s.len() && s[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                let name = &v[st..i];
+                let n = digits(s, &mut i);
+                let pre = ["alpha", "beta", "pre", "rc"].iter().position(|x| *x == name);
+                let post = ["cvs", "svn", "git", "hg", "p"].iter().position(|x| *x == name);
+                match (pre, post) {
+                    (Some(p), _) => out.push(Tok::PreSuffix(p as u8, n)),
+                    (_, Some(p)) => out.push(Tok::PostSuffix(p as u8, n)),
+                    _ => out.push(Tok::PostSuffix(9, n)),
+                }
+            } else if c == b'-' && s.get(i + 1) == Some(&b'r') {
+                i += 2;
+                out.push(Tok::Revision(digits(s, &mut i)));
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+    fn cmp_tok(a: &Tok, b: &Tok) -> Ordering {
+        match (a, b) {
+            (Tok::Num(x), Tok::Num(y)) | (Tok::Revision(x), Tok::Revision(y)) => cmp_digits(x, y),
+            (Tok::PreSuffix(p, x), Tok::PreSuffix(q, y))
+            | (Tok::PostSuffix(p, x), Tok::PostSuffix(q, y)) => {
+                p.cmp(q).then_with(|| cmp_digits(x, y))
+            }
+            _ => a.cmp(b),
+        }
+    }
+    let (ta, tb) = (toks(a), toks(b));
+    for k in 0..ta.len().max(tb.len()) {
+        let x = ta.get(k).unwrap_or(&Tok::End);
+        let y = tb.get(k).unwrap_or(&Tok::End);
+        let o = cmp_tok(x, y);
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    Ordering::Equal
+}
+
+/// rpm EVR ordering: a missing epoch is 0, then `rpmvercmp` on version and
+/// on release.
+fn compare_rpm(a: &str, b: &str) -> Ordering {
+    fn split(v: &str) -> (u64, &str, &str) {
+        let (epoch, rest) = match v.split_once(':') {
+            Some((e, r)) if e.chars().all(|c| c.is_ascii_digit()) => {
+                (e.parse().unwrap_or(0), r)
+            }
+            _ => (0, v),
+        };
+        match rest.rsplit_once('-') {
+            Some((ver, rel)) => (epoch, ver, rel),
+            None => (epoch, rest, ""),
+        }
+    }
+    let (ea, va, ra) = split(a);
+    let (eb, vb, rb) = split(b);
+    ea.cmp(&eb)
+        .then_with(|| rpmvercmp(va, vb))
+        .then_with(|| rpmvercmp(ra, rb))
+}
+
+/// rpm's `rpmvercmp`: alphanumeric segments; `~` sorts below everything
+/// including the end, `^` above the end but below any other segment;
+/// numeric segments beat alphabetic ones.
+fn rpmvercmp(a: &str, b: &str) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    loop {
+        while i < a.len() && !a[i].is_ascii_alphanumeric() && a[i] != b'~' && a[i] != b'^' {
+            i += 1;
+        }
+        while j < b.len() && !b[j].is_ascii_alphanumeric() && b[j] != b'~' && b[j] != b'^' {
+            j += 1;
+        }
+        // Tilde: sorts before anything, even the end.
+        let (ta, tb) = (a.get(i) == Some(&b'~'), b.get(j) == Some(&b'~'));
+        if ta || tb {
+            if !ta {
+                return Ordering::Greater;
+            }
+            if !tb {
+                return Ordering::Less;
+            }
+            i += 1;
+            j += 1;
+            continue;
+        }
+        // Caret: sorts after the end, before any other segment.
+        let (ca, cb) = (a.get(i) == Some(&b'^'), b.get(j) == Some(&b'^'));
+        if ca || cb {
+            if i >= a.len() {
+                return Ordering::Less;
+            }
+            if j >= b.len() {
+                return Ordering::Greater;
+            }
+            if !ca {
+                return Ordering::Greater;
+            }
+            if !cb {
+                return Ordering::Less;
+            }
+            i += 1;
+            j += 1;
+            continue;
+        }
+        if i >= a.len() || j >= b.len() {
+            break;
+        }
+        let numeric = a[i].is_ascii_digit();
+        let take = |s: &[u8], k: &mut usize| {
+            let st = *k;
+            while *k < s.len()
+                && if numeric { s[*k].is_ascii_digit() } else { s[*k].is_ascii_alphabetic() }
+            {
+                *k += 1;
+            }
+            st
+        };
+        let si = take(a, &mut i);
+        let sj = take(b, &mut j);
+        if sj == j {
+            // b's segment is of the other kind: numeric beats alphabetic.
+            return if numeric { Ordering::Greater } else { Ordering::Less };
+        }
+        let o = if numeric {
+            cmp_digits(&a[si..i], &b[sj..j])
+        } else {
+            a[si..i].cmp(&b[sj..j])
+        };
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    match (i >= a.len(), j >= b.len()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less,
+        _ => Ordering::Greater,
     }
 }
 
@@ -230,5 +510,47 @@ mod tests {
         );
         assert_eq!(cmp(Ecosystem::Packagist, "2.0", "2.0.0.0"), Some(Equal));
         assert_eq!(cmp(Ecosystem::Packagist, "dev-main", "2.0.0"), None);
+    }
+
+    #[test]
+    fn dpkg_ordering() {
+        use std::cmp::Ordering::*;
+        let c = |a, b| compare(Ecosystem::Debian, a, b);
+        assert_eq!(c("1.0~rc1", "1.0"), Some(Less));
+        assert_eq!(c("1:0.9", "2.0"), Some(Greater));
+        assert_eq!(c("3.0.11-1~deb12u2", "3.0.13-1~deb12u1"), Some(Less));
+        assert_eq!(c("1.0-1", "1.0-1"), Some(Equal));
+        assert_eq!(c("1.0a", "1.0"), Some(Greater));
+        assert_eq!(c("2.36-9+deb12u4", "2.36-9+deb12u10"), Some(Less));
+        assert_eq!(
+            compare(Ecosystem::Ubuntu, "1.0.2g-1ubuntu4.20", "1.0.2g-1ubuntu4.9"),
+            Some(Greater)
+        );
+    }
+
+    #[test]
+    fn apk_ordering() {
+        use std::cmp::Ordering::*;
+        let c = |a, b| compare(Ecosystem::Alpine, a, b);
+        assert_eq!(c("3.0.12-r1", "3.0.12-r2"), Some(Less));
+        assert_eq!(c("1.2.3_rc1-r0", "1.2.3-r0"), Some(Less));
+        assert_eq!(c("1.2.3_p1-r0", "1.2.3-r0"), Some(Greater));
+        assert_eq!(c("1.1.1w-r1", "1.1.1v-r0"), Some(Greater));
+        assert_eq!(c("1.10-r0", "1.9-r0"), Some(Greater));
+    }
+
+    #[test]
+    fn rpm_ordering() {
+        use std::cmp::Ordering::*;
+        let c = |a, b| compare(Ecosystem::RedHat, a, b);
+        assert_eq!(c("3.0.7-24.el9", "1:3.0.7-25.el9_3"), Some(Less));
+        assert_eq!(c("1:3.0.7-25.el9_3", "1:3.0.7-25.el9_3"), Some(Equal));
+        assert_eq!(c("1.0~rc1-1", "1.0-1"), Some(Less));
+        assert_eq!(c("1.0^git1-1", "1.0-1"), Some(Greater));
+        assert_eq!(c("2.10-1", "2.9-1"), Some(Greater));
+        assert_eq!(
+            compare(Ecosystem::RockyLinux, "1.0-1.el9", "1.0-1.el9_1"),
+            Some(Less)
+        );
     }
 }
