@@ -15,6 +15,7 @@ use exfil_core::Severity;
 use serde::{Deserialize, Serialize};
 
 pub mod lockfile;
+pub mod os;
 pub mod range;
 pub mod scanner;
 pub mod version;
