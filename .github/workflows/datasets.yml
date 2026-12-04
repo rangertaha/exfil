@@ -23,22 +23,29 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:
-      GH_TOKEN: ${{ github.token }}
       EXFIL_CATALOG_DIR: ${{ github.workspace }}/../catalog
+    # GH_TOKEN (contents: write) is given only to the steps that talk to the
+    # release, never to the build, which runs third-party build scripts and
+    # parses untrusted upstream data.
     steps:
       # Published data must match a released binary, so build the latest
       # release rather than main.
       - name: Find the latest release
         id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "DATE=$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
+          # Minutes too: a second run the same day must not overwrite files
+          # the first run's manifest still points at.
+          echo "STAMP=$(date -u +%Y%m%d%H%M)" >> "$GITHUB_ENV"
           echo "building datasets with exfil $tag"
 
       - uses: actions/checkout@v4
         with:
           ref: ${{ steps.release.outputs.tag }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -56,27 +63,52 @@ jobs:
       - name: Write and sign the release files
         env:
           EXFIL_SIGNING_KEY: ${{ secrets.DATASETS_SIGNING_KEY }}
-        run: ./target/release/exfil dataset publish --out dist --date "$DATE"
+        run: ./target/release/exfil dataset publish --out dist --date "$STAMP"
 
       - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          up() {
+            for _ in 1 2 3 4 5; do
+              gh release upload datasets "$@" --clobber && return 0
+              sleep 10
+            done
+            return 1
+          }
           gh release view datasets >/dev/null 2>&1 || gh release create datasets \
             --prerelease --latest=false --title "Datasets" \
             --notes "exfil's published datasets, rebuilt daily. Install them with \`exfil init\`."
-          # Keep the files the current manifest lists until the new one is up.
-          gh release download datasets -p 'manifest-v*.json' -D previous 2>/dev/null || true
+          # The live manifest and its signature: kept so their files survive
+          # the prune, and put back if the new pair cannot be finished.
+          mkdir -p previous
+          gh release download datasets -p 'manifest-v*' -D previous --clobber 2>/dev/null || true
           # Data first, the manifest and its signature last: a client never
           # reads a manifest whose files are not there yet.
-          gh release upload datasets dist/*-"$DATE".* --clobber
-          gh release upload datasets dist/manifest-v*.json dist/manifest-v*.json.sig --clobber
+          up dist/*-"$STAMP".*
+          for manifest in dist/manifest-v*.json; do
+            if ! { up "$manifest" && up "$manifest.sig"; }; then
+              old="previous/$(basename "$manifest")"
+              if [ -f "$old" ] && [ -f "$old.sig" ]; then
+                echo "::error::could not publish $manifest and its signature; restoring the previous pair"
+                up "$old" && up "$old.sig"
+              fi
+              exit 1
+            fi
+          done
 
       - name: Prune files no manifest lists
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          keep="$( (jq -r '.datasets[].files[].file' dist/manifest-v*.json; \
-                    cat previous/manifest-v*.json 2>/dev/null | jq -r '.datasets[].files[].file') | sort -u)"
-          for asset in $(gh release view datasets --json assets -q '.assets[].name'); do
+          # No previous manifest on the first run: that is not an error.
+          keep="$({ cat dist/manifest-v*.json; cat previous/manifest-v*.json 2>/dev/null || true; } \
+                  | jq -r '.datasets[].files[].file' | sort -u)"
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/datasets" -q .id)"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$id/assets?per_page=100" -q '.[].name' |
+          while read -r asset; do
             case "$asset" in manifest-v*) continue ;; esac
             if ! grep -qxF "$asset" <<<"$keep"; then
               gh release delete-asset datasets "$asset" --yes
