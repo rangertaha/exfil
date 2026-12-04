@@ -373,8 +373,11 @@ from any host (bundles often come from a CDN):
 - the source maps scripts point to (`sourceMappingURL` or a `SourceMap`
   header), fetched over plain HTTP.
 
-Navigation stays on the seed's host. Each page gets up to 30 s and is done once
-the network has been quiet for 500 ms. One response is kept up to 8 MiB and a
+Navigation stays on the seed's host, or on the host the seed redirects to
+(`http://site` → `https://www.site`), which the scan names. A linked URL that is
+not HTML (a `.env`, JSON, a download) is scanned as served. Each page gets up to
+30 s and is done once the network has been quiet for 500 ms; a page that never
+finishes loading is read as it stands when its time is up. One response is kept up to 8 MiB and a
 crawl up to 256 MiB; anything larger is counted in the summary, not scanned.
 
 **The browser.** The first rendered crawl downloads a pinned Chrome for Testing

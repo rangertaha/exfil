@@ -154,6 +154,7 @@ async fn crawl_with(
                     .map_err(|e| anyhow::anyhow!("{}", cannot_start(&e)))?
             }
         };
+    notes.extend(crawled.notes());
     notes.push(crawled.note());
     if crawled.skipped_oversize() > 0 {
         notes.push(format!(

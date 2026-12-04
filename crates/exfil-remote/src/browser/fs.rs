@@ -127,6 +127,22 @@ impl Capture {
         }
         self.pages += 1;
     }
+
+    /// Keep a navigated URL that was not HTML (a `.env`, JSON, a download)
+    /// as its raw bytes, under the response limits.
+    fn raw_page(&mut self, url: &str, body: Vec<u8>, limits: &Limits) {
+        if self.response(url, body, limits) {
+            self.pages += 1;
+        }
+    }
+}
+
+/// What a navigation produced.
+enum Loaded {
+    /// An HTML page, as rendered.
+    Html(String),
+    /// Anything else, as served.
+    Raw(Vec<u8>),
 }
 
 /// A site crawled through headless Chrome.
@@ -134,6 +150,7 @@ pub struct BrowserFs {
     host: String,
     version: String,
     cap: Capture,
+    notes: Vec<String>,
 }
 
 impl BrowserFs {
@@ -170,29 +187,32 @@ impl BrowserFs {
             .with_context(|| format!("launch {}", chrome.display()))?;
         let events = tokio::spawn(async move { while handler.next().await.is_some() {} });
 
-        let mut cap = Capture::default();
-        let mut maps = Vec::new();
-        let crawl = crawl_pages(
-            &browser,
-            seed,
-            &origin,
-            max_pages.max(1),
-            max_depth,
-            &limits,
-            &mut cap,
-            &mut maps,
-        )
-        .await;
-        let _ = browser.close().await;
-        let _ = browser.wait().await;
+        let client = reqwest::Client::builder()
+            .timeout(limits.page_timeout)
+            .user_agent("exfil-crawler")
+            .build()
+            .context("build HTTP client")?;
+        let mut crawl = Crawl {
+            origin,
+            limits,
+            client,
+            cap: Capture::default(),
+            maps: Vec::new(),
+            notes: Vec::new(),
+        };
+        let result = crawl
+            .pages(&browser, seed, max_pages.max(1), max_depth)
+            .await;
+        shut_down(&mut browser).await;
         events.abort();
-        crawl?;
+        result?;
 
-        fetch_maps(&maps, &limits, &mut cap).await;
+        fetch_maps(&crawl.client, &crawl.maps, &limits, &mut crawl.cap).await;
         Ok(BrowserFs {
-            host: origin,
+            host: crawl.origin,
             version: version.to_string(),
-            cap,
+            cap: crawl.cap,
+            notes: crawl.notes,
         })
     }
 
@@ -203,6 +223,12 @@ impl BrowserFs {
             "rendered {} page(s) with headless Chrome {}: {} scripts, {} API responses, {} source maps captured",
             c.pages, self.version, c.scripts, c.api, c.maps
         )
+    }
+
+    /// Lines about how the crawl went beyond the summary, e.g. a seed that
+    /// redirected to another host.
+    pub fn notes(&self) -> Vec<String> {
+        self.notes.clone()
     }
 
     /// How many responses were left out for breaking a size limit.
@@ -230,53 +256,93 @@ impl RemoteFs for BrowserFs {
     }
 }
 
-/// The breadth-first loop over same-host pages.
-#[allow(clippy::too_many_arguments)]
-async fn crawl_pages(
-    browser: &Browser,
-    seed: &str,
-    origin: &str,
-    max_pages: usize,
-    max_depth: usize,
-    limits: &Limits,
-    cap: &mut Capture,
-    maps: &mut Vec<String>,
-) -> Result<()> {
-    let mut seen: HashSet<String> = HashSet::from([seed.to_string()]);
-    let mut queue: VecDeque<(String, usize)> = VecDeque::from([(seed.to_string(), 0)]);
-    let mut visited = 0;
-    while let Some((url, depth)) = queue.pop_front() {
-        if visited >= max_pages {
-            break;
-        }
-        // A link to something a page already loaded (a script, an API
-        // response) was captured as it is; rendering it would replace it.
-        if cap.bodies.contains_key(&url) {
-            continue;
-        }
-        visited += 1;
-        let page = browser
-            .new_page("about:blank")
-            .await
-            .context("open a tab")?;
-        let rendered = render(&page, &url, limits, cap, maps).await;
-        let _ = page.close().await;
-        // A page that fails or times out is unreadable; the crawl goes on.
-        let Ok((final_url, html)) = rendered else {
-            continue;
-        };
-        seen.insert(final_url.clone());
-        let on_host = host_of(&final_url).as_deref() == Some(origin);
-        if on_host && depth < max_depth {
-            for link in extract_links(&final_url, &html) {
-                if host_of(&link).as_deref() == Some(origin) && seen.insert(link.clone()) {
-                    queue.push_back((link, depth + 1));
+/// Close Chrome, killing it if it does not exit in time: a hung browser
+/// must not hang the scan.
+async fn shut_down(browser: &mut Browser) {
+    let _ = tokio::time::timeout(Duration::from_secs(5), browser.close()).await;
+    if tokio::time::timeout(Duration::from_secs(5), browser.wait())
+        .await
+        .is_err()
+    {
+        let _ = browser.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), browser.wait()).await;
+    }
+}
+
+/// One crawl's state.
+struct Crawl {
+    /// The host navigation stays on.
+    origin: String,
+    limits: Limits,
+    /// For what Chrome will not hand over: source maps, non-HTML pages.
+    client: reqwest::Client,
+    cap: Capture,
+    maps: Vec<String>,
+    notes: Vec<String>,
+}
+
+impl Crawl {
+    /// The breadth-first loop over same-host pages.
+    async fn pages(
+        &mut self,
+        browser: &Browser,
+        seed: &str,
+        max_pages: usize,
+        max_depth: usize,
+    ) -> Result<()> {
+        let mut seen: HashSet<String> = HashSet::from([seed.to_string()]);
+        let mut queue: VecDeque<(String, usize)> = VecDeque::from([(seed.to_string(), 0)]);
+        let mut visited = 0;
+        while let Some((url, depth)) = queue.pop_front() {
+            if visited >= max_pages {
+                break;
+            }
+            // A link to something a page already loaded (a script, an API
+            // response) was captured as it is; rendering it would replace it.
+            if self.cap.bodies.contains_key(&url) {
+                continue;
+            }
+            visited += 1;
+            let page = browser
+                .new_page("about:blank")
+                .await
+                .context("open a tab")?;
+            let loaded = self.render(&page, &url).await;
+            let _ = page.close().await;
+            // A page that fails is unreadable; the crawl goes on.
+            let Ok((final_url, loaded)) = loaded else {
+                continue;
+            };
+            seen.insert(final_url.clone());
+            let Some(final_host) = host_of(&final_url) else {
+                continue;
+            };
+            // `http://site` → `https://www.site` is how many sites start:
+            // follow the seed to where it lands, and say so.
+            if visited == 1 && depth == 0 && final_host != self.origin {
+                self.notes.push(format!(
+                    "{seed} redirected to {final_host}; crawling {final_host}"
+                ));
+                self.origin = final_host.clone();
+            }
+            match loaded {
+                Loaded::Raw(body) => self.cap.raw_page(&final_url, body, &self.limits),
+                Loaded::Html(html) => {
+                    if final_host == self.origin && depth < max_depth {
+                        for link in extract_links(&final_url, &html) {
+                            if host_of(&link).as_deref() == Some(self.origin.as_str())
+                                && seen.insert(link.clone())
+                            {
+                                queue.push_back((link, depth + 1));
+                            }
+                        }
+                    }
+                    self.cap.page(&final_url, html);
                 }
             }
         }
-        cap.page(&final_url, html);
+        Ok(())
     }
-    Ok(())
 }
 
 /// What a response was, from its `responseReceived` event.
@@ -286,101 +352,139 @@ struct Seen {
     source_map: Option<String>,
 }
 
-/// Load one page, capturing what it loads until the network is idle or the
-/// page's time is up. Returns the final URL and the rendered HTML.
-async fn render(
-    page: &Page,
-    url: &str,
-    limits: &Limits,
-    cap: &mut Capture,
-    maps: &mut Vec<String>,
-) -> Result<(String, String)> {
-    page.execute(EnableParams::default()).await?;
-    let main_frame = page.mainframe().await?;
-    let mut started = page.event_listener::<EventRequestWillBeSent>().await?;
-    let mut received = page.event_listener::<EventResponseReceived>().await?;
-    let mut finished = page.event_listener::<EventLoadingFinished>().await?;
-    let mut failed = page.event_listener::<EventLoadingFailed>().await?;
+impl Crawl {
+    /// Load one page, capturing what it loads until the network is idle or the
+    /// page's time is up. Returns the final URL and what it held.
+    ///
+    /// A page whose load event never comes (a request that hangs, as analytics
+    /// do behind an egress filter) is still read when its time is up: the DOM
+    /// is there. A URL that is not HTML is kept as served.
+    async fn render(&mut self, page: &Page, url: &str) -> Result<(String, Loaded)> {
+        let limits = self.limits;
+        let (cap, maps) = (&mut self.cap, &mut self.maps);
+        page.execute(EnableParams::default()).await?;
+        let main_frame = page.mainframe().await?;
+        let mut started = page.event_listener::<EventRequestWillBeSent>().await?;
+        let mut received = page.event_listener::<EventResponseReceived>().await?;
+        let mut finished = page.event_listener::<EventLoadingFinished>().await?;
+        let mut failed = page.event_listener::<EventLoadingFailed>().await?;
 
-    let deadline = Instant::now() + limits.page_timeout;
-    tokio::time::timeout(limits.page_timeout, page.goto(url))
-        .await
-        .context("page timed out")??;
-
-    let mut inflight: HashSet<RequestId> = HashSet::new();
-    let mut responses: HashMap<RequestId, Seen> = HashMap::new();
-    // Requests whose `loadingFinished` was read before their
-    // `responseReceived`: the four streams are read in whatever order.
-    let mut done_early: HashSet<RequestId> = HashSet::new();
-    let mut quiet_since = Instant::now();
-    loop {
-        let now = Instant::now();
-        if now >= deadline || (inflight.is_empty() && now >= quiet_since + limits.idle) {
-            break;
-        }
-        let wake = if inflight.is_empty() {
-            (quiet_since + limits.idle).min(deadline)
-        } else {
-            deadline
+        let mut deadline = Instant::now() + limits.page_timeout;
+        let navigation = match tokio::time::timeout(limits.page_timeout, page.goto(url)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(anyhow::Error::from(e)),
+            Err(_) => Err(anyhow::anyhow!("timed out loading {url}")),
         };
-        tokio::select! {
-            biased;
-            Some(ev) = started.next() => {
-                inflight.insert(ev.request_id.clone());
-                quiet_since = Instant::now();
+        if navigation.is_err() {
+            // Read what already arrived, briefly, then decide.
+            deadline = Instant::now() + limits.idle;
+        }
+        // The navigated document: its URL and type, once its response arrives.
+        let mut main_doc: Option<(String, String)> = None;
+
+        let mut inflight: HashSet<RequestId> = HashSet::new();
+        let mut responses: HashMap<RequestId, Seen> = HashMap::new();
+        // Requests whose `loadingFinished` was read before their
+        // `responseReceived`: the four streams are read in whatever order.
+        let mut done_early: HashSet<RequestId> = HashSet::new();
+        let mut quiet_since = Instant::now();
+        loop {
+            let now = Instant::now();
+            if now >= deadline || (inflight.is_empty() && now >= quiet_since + limits.idle) {
+                break;
             }
-            Some(ev) = received.next() => {
-                let kind = ev.r#type.clone();
-                let subframe = ev.frame_id.as_ref() != main_frame.as_ref();
-                let keep = match kind {
-                    ResourceType::Script
-                    | ResourceType::Xhr
-                    | ResourceType::Fetch
-                    | ResourceType::Stylesheet => true,
-                    ResourceType::Document => subframe,
-                    _ => false,
-                };
-                if keep {
-                    let headers = ev.response.headers.inner();
-                    if declared_len(headers).is_some_and(|n| n > limits.per_response) {
-                        cap.skipped += 1;
-                    } else {
-                        let seen = Seen {
-                            url: ev.response.url.clone(),
-                            kind,
-                            source_map: header(headers, "sourcemap")
-                                .or_else(|| header(headers, "x-sourcemap")),
-                        };
-                        if done_early.remove(&ev.request_id) {
-                            keep_body(page, &ev.request_id, seen, limits, cap, maps).await;
+            let wake = if inflight.is_empty() {
+                (quiet_since + limits.idle).min(deadline)
+            } else {
+                deadline
+            };
+            tokio::select! {
+                biased;
+                Some(ev) = started.next() => {
+                    inflight.insert(ev.request_id.clone());
+                    quiet_since = Instant::now();
+                }
+                Some(ev) = received.next() => {
+                    let kind = ev.r#type.clone();
+                    let subframe = ev.frame_id.as_ref() != main_frame.as_ref();
+                    if kind == ResourceType::Document && !subframe {
+                        main_doc = Some((ev.response.url.clone(), ev.response.mime_type.clone()));
+                    }
+                    let keep = match kind {
+                        ResourceType::Script
+                        | ResourceType::Xhr
+                        | ResourceType::Fetch
+                        | ResourceType::Stylesheet => true,
+                        ResourceType::Document => subframe,
+                        _ => false,
+                    };
+                    if keep {
+                        let headers = ev.response.headers.inner();
+                        if declared_len(headers).is_some_and(|n| n > limits.per_response) {
+                            cap.skipped += 1;
                         } else {
-                            responses.insert(ev.request_id.clone(), seen);
+                            let seen = Seen {
+                                url: ev.response.url.clone(),
+                                kind,
+                                source_map: header(headers, "sourcemap")
+                                    .or_else(|| header(headers, "x-sourcemap")),
+                            };
+                            if done_early.remove(&ev.request_id) {
+                                keep_body(page, &ev.request_id, seen, &limits, cap, maps).await;
+                            } else {
+                                responses.insert(ev.request_id.clone(), seen);
+                            }
                         }
                     }
+                    quiet_since = Instant::now();
                 }
-                quiet_since = Instant::now();
-            }
-            Some(ev) = finished.next() => {
-                inflight.remove(&ev.request_id);
-                quiet_since = Instant::now();
-                if let Some(seen) = responses.remove(&ev.request_id) {
-                    keep_body(page, &ev.request_id, seen, limits, cap, maps).await;
-                } else {
-                    done_early.insert(ev.request_id.clone());
+                Some(ev) = finished.next() => {
+                    inflight.remove(&ev.request_id);
+                    quiet_since = Instant::now();
+                    // A response with no Content-Length is judged by what came.
+                    if ev.encoded_data_length > limits.per_response as f64 {
+                        if responses.remove(&ev.request_id).is_some() {
+                            cap.skipped += 1;
+                        }
+                    } else if let Some(seen) = responses.remove(&ev.request_id) {
+                        keep_body(page, &ev.request_id, seen, &limits, cap, maps).await;
+                    } else {
+                        done_early.insert(ev.request_id.clone());
+                    }
                 }
+                Some(ev) = failed.next() => {
+                    inflight.remove(&ev.request_id);
+                    responses.remove(&ev.request_id);
+                    quiet_since = Instant::now();
+                }
+                _ = tokio::time::sleep_until(wake) => {}
             }
-            Some(ev) = failed.next() => {
-                inflight.remove(&ev.request_id);
-                responses.remove(&ev.request_id);
-                quiet_since = Instant::now();
-            }
-            _ = tokio::time::sleep_until(wake) => {}
         }
-    }
 
-    let html = page.content().await?;
-    let final_url = page.url().await?.unwrap_or_else(|| url.to_string());
-    Ok((final_url, html))
+        if let Some((doc_url, _)) = main_doc.clone().filter(|(_, mime)| !is_html(mime)) {
+            // Chrome shows text wrapped in HTML and does not keep downloads:
+            // fetch the bytes as served.
+            return match fetch_capped(&self.client, &doc_url, limits.per_response).await? {
+                Some(body) => Ok((doc_url, Loaded::Raw(body))),
+                None => {
+                    self.cap.skipped += 1;
+                    anyhow::bail!("{doc_url} is over the size limit")
+                }
+            };
+        }
+        if navigation.is_err() && main_doc.is_none() {
+            navigation?;
+        }
+        let html = page.content().await?;
+        let final_url = page.url().await?.unwrap_or_else(|| url.to_string());
+        Ok((final_url, Loaded::Html(html)))
+    }
+}
+
+/// Whether a document's type is one Chrome renders as a page.
+fn is_html(mime: &str) -> bool {
+    let mime = mime.to_ascii_lowercase();
+    mime.is_empty() || mime == "text/html" || mime == "application/xhtml+xml"
 }
 
 /// Fetch a finished response's body and keep it, noting any source map.
@@ -393,6 +497,8 @@ async fn keep_body(
     maps: &mut Vec<String>,
 ) {
     let Ok(resp) = page.execute(GetResponseBodyParams::new(id.clone())).await else {
+        // Chrome drops bodies past its buffer; count it rather than lose it.
+        cap.skipped += 1;
         return;
     };
     let body = if resp.result.base64_encoded {
@@ -454,19 +560,9 @@ fn source_mapping_url(script: &[u8]) -> Option<String> {
 }
 
 /// Fetch the source maps captured scripts referenced, under the same limits.
-async fn fetch_maps(maps: &[String], limits: &Limits, cap: &mut Capture) {
-    if maps.is_empty() {
-        return;
-    }
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(limits.page_timeout)
-        .user_agent("exfil-crawler")
-        .build()
-    else {
-        return;
-    };
+async fn fetch_maps(client: &reqwest::Client, maps: &[String], limits: &Limits, cap: &mut Capture) {
     for url in maps {
-        match fetch_capped(&client, url, limits.per_response).await {
+        match fetch_capped(client, url, limits.per_response).await {
             Ok(Some(body)) => {
                 if cap.response(url, body, limits) {
                     cap.maps += 1;
@@ -545,10 +641,69 @@ mod tests {
         let port = server.server_addr().to_ip().unwrap().port();
         std::thread::spawn(move || {
             for req in server.incoming_requests() {
+                std::thread::spawn(move || respond(req, port));
+            }
+        });
+        port
+    }
+
+    const HANG: &str = r#"<html><body><a href="/b">b</a>
+<img src="/never"><script src="/app.js"></script></body></html>"#;
+
+    const FILES: &str =
+        r#"<html><body><a href="/x.env">env</a> <a href="/x.bin">bin</a></body></html>"#;
+
+    const BIG: &str = r#"<html><body>big
+<script>fetch('/big').then(r => r.text());</script></body></html>"#;
+
+    const HOP: &str = r#"<html><body><a href="/redirect">away</a></body></html>"#;
+
+    fn respond(req: tiny_http::Request, port: u16) {
+        match req.url() {
+            // A request that never answers keeps the load event from firing.
+            "/never" => {
+                std::thread::sleep(Duration::from_secs(60));
+                return;
+            }
+            // 40 MiB, chunked: no Content-Length to judge it by.
+            "/big" => {
+                let body = vec![b'a'; 40 << 20];
+                let resp = tiny_http::Response::new(
+                    tiny_http::StatusCode(200),
+                    vec![tiny_http::Header::from_bytes("Content-Type", "text/plain").unwrap()],
+                    std::io::Cursor::new(body),
+                    None,
+                    None,
+                );
+                let _ = req.respond(resp);
+                return;
+            }
+            "/x.bin" => {
+                let resp =
+                    tiny_http::Response::from_data(b"\x00\x01 AKIA0123456789ABCDEF".to_vec())
+                        .with_header(
+                            tiny_http::Header::from_bytes(
+                                "Content-Type",
+                                "application/octet-stream",
+                            )
+                            .unwrap(),
+                        );
+                let _ = req.respond(resp);
+                return;
+            }
+            _ => {}
+        }
+        {
+            {
                 let (status, ctype, body, location) = match req.url() {
                     "/" => (200, "text/html", ROOT.to_string(), None),
                     "/b" => (200, "text/html", B.to_string(), None),
                     "/poll-page" => (200, "text/html", POLL.to_string(), None),
+                    "/hang" => (200, "text/html", HANG.to_string(), None),
+                    "/files" => (200, "text/html", FILES.to_string(), None),
+                    "/big-page" => (200, "text/html", BIG.to_string(), None),
+                    "/hop" => (200, "text/html", HOP.to_string(), None),
+                    "/x.env" => (200, "text/plain", ENV.to_string(), None),
                     "/app.js" => (200, "application/javascript", APP_JS.to_string(), None),
                     "/app.js.map" => (
                         200,
@@ -580,9 +735,10 @@ mod tests {
                 }
                 let _ = req.respond(resp);
             }
-        });
-        port
+        }
     }
+
+    const ENV: &str = "PASS=a&b<c>\n";
 
     async fn text(fs: &BrowserFs, url: &str) -> String {
         String::from_utf8_lossy(&fs.read(url).await.unwrap()).into_owned()
@@ -651,7 +807,9 @@ mod tests {
     async fn a_redirect_off_host_is_not_followed() {
         let Some(chrome) = chrome() else { return };
         let port = serve();
-        let seed = format!("http://127.0.0.1:{port}/redirect");
+        // `/hop` links to `/redirect`, which lands on 127.0.0.2: that page is
+        // recorded, but nothing it links to is.
+        let seed = format!("http://127.0.0.1:{port}/hop");
         let fs = BrowserFs::crawl(&chrome, "test", &seed, 10, 2, Limits::default())
             .await
             .unwrap();
@@ -659,6 +817,83 @@ mod tests {
         let off = format!("http://127.0.0.2:{port}/b");
         assert!(!list.contains(&off), "followed a link off host: {list:?}");
         assert_eq!(fs.host(), "127.0.0.1");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_seed_that_redirects_to_another_host_crawls_that_host() {
+        let Some(chrome) = chrome() else { return };
+        let port = serve();
+        let seed = format!("http://127.0.0.1:{port}/redirect");
+        let fs = BrowserFs::crawl(&chrome, "test", &seed, 10, 2, Limits::default())
+            .await
+            .unwrap();
+        let list = fs.list("/").await.unwrap();
+        assert!(
+            list.contains(&format!("http://127.0.0.2:{port}/b")),
+            "{list:?}"
+        );
+        assert_eq!(fs.host(), "127.0.0.2");
+        let notes = fs.notes().join("\n");
+        assert!(notes.contains("redirected to 127.0.0.2"), "{notes}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_whose_load_never_finishes_is_still_recorded() {
+        let Some(chrome) = chrome() else { return };
+        let port = serve();
+        let base = format!("http://127.0.0.1:{port}");
+        let limits = Limits {
+            page_timeout: Duration::from_secs(3),
+            ..Limits::default()
+        };
+        let fs = BrowserFs::crawl(&chrome, "test", &format!("{base}/hang"), 10, 1, limits)
+            .await
+            .unwrap();
+        let list = fs.list("/").await.unwrap();
+        for path in ["/hang", "/b", "/app.js"] {
+            let url = format!("{base}{path}");
+            assert!(list.contains(&url), "{url} missing from {list:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn linked_files_that_are_not_html_are_kept_raw() {
+        let Some(chrome) = chrome() else { return };
+        let port = serve();
+        let base = format!("http://127.0.0.1:{port}");
+        let limits = Limits {
+            page_timeout: Duration::from_secs(5),
+            ..Limits::default()
+        };
+        let fs = BrowserFs::crawl(&chrome, "test", &format!("{base}/files"), 10, 1, limits)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs.read(&format!("{base}/x.env")).await.unwrap(),
+            ENV.as_bytes()
+        );
+        let bin = fs.read(&format!("{base}/x.bin")).await.unwrap();
+        assert_eq!(bin, b"\x00\x01 AKIA0123456789ABCDEF");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_large_response_without_a_length_is_counted() {
+        let Some(chrome) = chrome() else { return };
+        let port = serve();
+        let base = format!("http://127.0.0.1:{port}");
+        let fs = BrowserFs::crawl(
+            &chrome,
+            "test",
+            &format!("{base}/big-page"),
+            1,
+            0,
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let list = fs.list("/").await.unwrap();
+        assert!(!list.contains(&format!("{base}/big")), "{list:?}");
+        assert!(fs.skipped_oversize() >= 1, "{list:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
