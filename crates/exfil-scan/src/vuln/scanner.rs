@@ -85,35 +85,47 @@ fn cve_of(adv: &Advisory) -> Option<String> {
 }
 
 /// Group `hits` (affecting advisories with their fixed version) by CVE, in
-/// first-seen order.
+/// first-seen order. An advisory naming several CVEs (an RHSA, a DSA) joins
+/// the group of each; one naming none is a group of its own.
 fn group_by_cve<'a>(eco: Ecosystem, hits: Vec<(&'a Advisory, Option<String>)>) -> Vec<Group<'a>> {
     let mut groups: Vec<Group<'a>> = Vec::new();
     for (adv, fix) in hits {
-        let cve = cve_of(adv);
-        let slot = cve
-            .as_ref()
-            .and_then(|c| groups.iter().position(|g| g.cve.as_ref() == Some(c)));
-        let g = match slot {
-            Some(k) => &mut groups[k],
-            None => {
-                groups.push(Group {
-                    cve,
-                    advisories: Vec::new(),
-                    fix: None,
-                });
-                groups.last_mut().expect("just pushed")
+        let mut cves: Vec<Option<String>> = Vec::new();
+        for a in adv.aliases.iter().filter(|a| a.starts_with("CVE-")) {
+            if !cves.iter().any(|c| c.as_deref() == Some(a.as_str())) {
+                cves.push(Some(a.clone()));
             }
-        };
-        g.advisories.push(adv);
-        if let Some(f) = fix {
-            let higher = match &g.fix {
-                None => true,
-                Some(cur) => {
-                    crate::vuln::version::compare(eco, &f, cur) == Some(std::cmp::Ordering::Greater)
+        }
+        if cves.is_empty() {
+            cves.push(None);
+        }
+        for cve in cves {
+            let slot = cve
+                .as_ref()
+                .and_then(|c| groups.iter().position(|g| g.cve.as_ref() == Some(c)));
+            let g = match slot {
+                Some(k) => &mut groups[k],
+                None => {
+                    groups.push(Group {
+                        cve,
+                        advisories: Vec::new(),
+                        fix: None,
+                    });
+                    groups.last_mut().expect("just pushed")
                 }
             };
-            if higher {
-                g.fix = Some(f);
+            g.advisories.push(adv);
+            if let Some(f) = &fix {
+                let higher = match &g.fix {
+                    None => true,
+                    Some(cur) => {
+                        crate::vuln::version::compare(eco, f, cur)
+                            == Some(std::cmp::Ordering::Greater)
+                    }
+                };
+                if higher {
+                    g.fix = Some(f.clone());
+                }
             }
         }
     }
@@ -394,24 +406,36 @@ impl VulnScanner {
                 return vec![Self::missing(path, eco, why)];
             }
         };
-        // Debian, Ubuntu and Alpine publish per source package; the rpm
-        // distributions per binary package.
+        // Debian, Ubuntu and Alpine publish per source package. The rpm
+        // distributions mix: Red Hat lists binary packages, Rocky and Alma
+        // mostly the source package, some the binary, some both. An rpm
+        // package is looked up under both names, each advisory once; its
+        // source and binary share one version.
         let by_source = matches!(
             eco,
             Ecosystem::Debian | Ecosystem::Ubuntu | Ecosystem::Alpine
         );
         let mut out = Vec::new();
         for pkg in packages {
-            let (name, version) = if by_source {
-                (&pkg.source, &pkg.source_version)
+            let (names, version) = if by_source {
+                (vec![&pkg.source], &pkg.source_version)
+            } else if pkg.source.is_empty() || pkg.source == pkg.name {
+                (vec![&pkg.name], &pkg.version)
             } else {
-                (&pkg.name, &pkg.version)
+                (vec![&pkg.name, &pkg.source], &pkg.version)
             };
-            let Some(advisories) = index.by_package.get(&os_key(&release.release, name)) else {
-                continue;
-            };
-            let hits = advisories
+            let mut seen = std::collections::HashSet::new();
+            let advisories: Vec<&Advisory> = names
                 .iter()
+                .filter_map(|n| index.by_package.get(&os_key(&release.release, n)))
+                .flatten()
+                .filter(|a| seen.insert(a.id.as_str()))
+                .collect();
+            if advisories.is_empty() {
+                continue;
+            }
+            let hits = advisories
+                .into_iter()
                 .filter(|a| range::affects(eco, a, version))
                 .map(|a| (a, range::fixed_in(eco, a, version)))
                 .collect();
@@ -1002,6 +1026,107 @@ mod tests {
             m[0].snippet
         );
         assert_eq!(m[0].line, 1);
+    }
+
+    /// Rocky (and Alma) publish most advisories under the source package
+    /// (`bzip2`), some under the binary (`curl-minimal`), and some under both;
+    /// a binary package must be checked under both names, once per advisory.
+    #[test]
+    fn os_rpm_packages_match_advisories_under_their_source_name_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let rlsa = || {
+            os_adv(
+                "RLSA-2025:0925",
+                "CVE-2019-12900",
+                Some("0:1.0.8-10.el9_5"),
+                Some(Severity::High),
+                None,
+            )
+        };
+        os_index(
+            dir.path(),
+            Ecosystem::RockyLinux,
+            vec![
+                (
+                    "9|bzip2",
+                    vec![
+                        rlsa(),
+                        os_adv(
+                            "RLSA-2026:1",
+                            "CVE-2026-1",
+                            Some("0:1.0.8-11.el9"),
+                            None,
+                            None,
+                        ),
+                    ],
+                ),
+                ("9|bzip2-libs", vec![rlsa(), rlsa()]),
+            ],
+        );
+        let s = VulnScanner::new(dir.path().to_path_buf());
+        let rel = OsRelease {
+            eco: Ecosystem::RockyLinux,
+            release: "9".into(),
+            pretty: String::new(),
+        };
+        let pkgs = vec![OsPackage {
+            name: "bzip2-libs".into(),
+            version: "1.0.8-8.el9".into(),
+            source: "bzip2".into(),
+            source_version: "1.0.8-8.el9".into(),
+            line: 0,
+        }];
+        let mut m = s.match_os(DB, &rel, &pkgs);
+        m.sort_by(|a, b| a.cve.cmp(&b.cve));
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert_eq!(m[0].cve.as_deref(), Some("CVE-2019-12900"));
+        assert!(
+            m[0].snippet.contains("— RLSA-2025:0925 (CVE-2019-12900)"),
+            "{}",
+            m[0].snippet
+        );
+        assert_eq!(m[1].cve.as_deref(), Some("CVE-2026-1"));
+    }
+
+    /// An RHSA/RLSA (or a DSA) fixes several CVEs at once: each is its own
+    /// finding, as one finding per package per CVE says.
+    #[test]
+    fn os_an_advisory_fixing_several_cves_gives_a_finding_per_cve() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut adv = os_adv(
+            "RLSA-2026:100686",
+            "CVE-2026-1965",
+            Some("0:7.76.1-44.el9_9.1"),
+            Some(Severity::Medium),
+            None,
+        );
+        adv.aliases
+            .extend(["CVE-2026-3783".to_string(), "CVE-2026-3784".to_string()]);
+        os_index(
+            dir.path(),
+            Ecosystem::RockyLinux,
+            vec![("9|curl-minimal", vec![adv])],
+        );
+        let s = VulnScanner::new(dir.path().to_path_buf());
+        let rel = OsRelease {
+            eco: Ecosystem::RockyLinux,
+            release: "9".into(),
+            pretty: String::new(),
+        };
+        let pkgs = vec![OsPackage {
+            name: "curl-minimal".into(),
+            version: "7.76.1-26.el9_3.2.0.1".into(),
+            source: "curl".into(),
+            source_version: "7.76.1-26.el9_3.2.0.1".into(),
+            line: 0,
+        }];
+        let mut cves: Vec<String> = s
+            .match_os(DB, &rel, &pkgs)
+            .into_iter()
+            .filter_map(|m| m.cve)
+            .collect();
+        cves.sort();
+        assert_eq!(cves, ["CVE-2026-1965", "CVE-2026-3783", "CVE-2026-3784"]);
     }
 
     #[test]

@@ -16,6 +16,21 @@ use super::registry::Pulled;
 /// Largest file whose content is scanned (32 MiB).
 pub const MAX_FILE_BYTES: u64 = 32 << 20;
 
+/// Largest OS package database read (512 MiB). An rpm database carries
+/// every package's file list, so a full RHEL image's outgrows
+/// [`MAX_FILE_BYTES`], and skipping it would report the image as having no
+/// packages at all.
+pub const MAX_PACKAGE_DB_BYTES: u64 = 512 << 20;
+
+/// The most of `path` that is read.
+fn limit_for(path: &str) -> u64 {
+    if os::db_kind(path).is_some() {
+        MAX_PACKAGE_DB_BYTES
+    } else {
+        MAX_FILE_BYTES
+    }
+}
+
 /// A pulled image, ready to scan.
 pub struct ImageFs {
     pulled: Pulled,
@@ -56,7 +71,7 @@ impl ImageFs {
         let mut oversize = 0;
         let mut has_package_db = false;
         for (path, entry) in view.final_files() {
-            if entry.size > MAX_FILE_BYTES {
+            if entry.size > limit_for(path) {
                 oversize += 1;
                 continue;
             }
@@ -72,7 +87,7 @@ impl ImageFs {
             );
         }
         for (path, entry, by) in view.earlier_files() {
-            if entry.size > MAX_FILE_BYTES {
+            if entry.size > limit_for(path) {
                 oversize += 1;
                 continue;
             }
@@ -150,7 +165,7 @@ impl RemoteFs for ImageFs {
             .files
             .get(path)
             .with_context(|| format!("no {path} in the image"))?;
-        read_entry(&self.pulled.layers, &listed.entry, MAX_FILE_BYTES)
+        read_entry(&self.pulled.layers, &listed.entry, limit_for(path))
     }
 
     fn occurrence_keyed(&self) -> bool {
@@ -354,6 +369,37 @@ mod tests {
         assert_eq!(fs.annotate(&listed[0]).as_deref(), Some("layer 1"));
         assert!(
             fs.summary_line().contains("no OS packages"),
+            "{}",
+            fs.summary_line()
+        );
+    }
+
+    /// An rpm database holds every package's file list, so a full RHEL image's
+    /// runs past the 32 MiB content limit; it must still be checked.
+    #[tokio::test]
+    async fn a_package_database_over_the_file_limit_is_still_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let osv = tempfile::tempdir().unwrap();
+        let mut big = STATUS.to_vec();
+        big.extend(std::iter::repeat_n(b'\n', (MAX_FILE_BYTES + 1) as usize));
+        let p = pulled(
+            dir.path(),
+            &[&[
+                ("etc/os-release", b"ID=debian\nVERSION_ID=\"12\"\n"),
+                ("var/lib/dpkg/status", big.as_slice()),
+            ]],
+            &[],
+        );
+        let fs = ImageFs::open(p, Some(debian_vuln(osv.path()))).unwrap();
+        let listed = fs.list("").await.unwrap();
+        let db = listed
+            .iter()
+            .find(|p| p.ends_with("!/var/lib/dpkg/status"))
+            .expect("package database listed");
+        let content = fs.read(db).await.unwrap();
+        assert_eq!(fs.extra_matches(db, &content).len(), 1);
+        assert!(
+            !fs.summary_line().contains("no OS packages"),
             "{}",
             fs.summary_line()
         );
