@@ -149,10 +149,20 @@ them unchanged.
 - `severity`: GHSA `database_specific.severity` label when present
   (LOW/MODERATE/HIGH/CRITICAL → Low/Medium/High/Critical); otherwise
   computed from a CVSS v3/v4 vector in `severity`; otherwise Medium.
-- `snippet` (via `Snippet::describe`):
+- `snippet` (via `Snippet::describe`) — says what is wrong *and how to fix
+  it* (decided by the user: "Fix Help" = show how to fix, read-only):
   `lodash@4.17.15 — GHSA-p6mc-m468-83gw (CVE-2020-8203): Prototype
-  Pollution in lodash — fixed in 4.17.19`. When no fixed version exists:
-  `— no fix available`.
+  Pollution in lodash — fix: upgrade to 4.17.19 (npm install lodash@4.17.19)
+  — https://osv.dev/vulnerability/GHSA-p6mc-m468-83gw`. When no fixed
+  version exists: `— no fix available — <link>`. The summary is cut to 80
+  characters so the line stays readable. The upgrade command matches the
+  lockfile's tool: `npm install` (package-lock/shrinkwrap), `yarn add`
+  (yarn.lock), `pnpm add` (pnpm-lock), `pip install name==v`
+  (requirements), `poetry add name@v` (poetry.lock), `uv add name==v`
+  (uv.lock), `pipenv install name==v` (Pipfile.lock), `cargo update -p name
+  --precise v` (Cargo.lock), `go get module@v` (go.mod), `bundle update
+  name` (Gemfile.lock), `composer require name:v` (composer.lock). exfil
+  never edits files; applying fixes is a possible later project.
 - OSV `MAL-` advisories (malicious packages) produce
   `supply-chain-known-malware`, Critical, CWE-506 — the same rule name the
   embedded list uses, so they read as one feature. The embedded

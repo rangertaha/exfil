@@ -1506,6 +1506,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cvss"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11147ff68f855ef1b74c07e9b64489d0967baf41047e82505e13f0a96cf41360"
+
+[[package]]
 name = "daachorse"
 version = "3.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2081,6 +2087,7 @@ version = "0.0.1"
 dependencies = [
  "aho-corasick",
  "anyhow",
+ "cvss",
  "exfil-core",
  "exfil-task",
  "flate2",

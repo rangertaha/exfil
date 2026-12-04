@@ -19,7 +19,7 @@
 - Reference scheme: `osv://<Ecosystem>` and `osv://all`; OSV ecosystem names exactly `npm`, `PyPI`, `crates.io`, `Go`, `RubyGems`, `Packagist`.
 - Index path: `exfil_config::catalog_dir()/osv/<ecosystem>.json.gz` plus `<ecosystem>.meta.json`; written via temp file + rename.
 - Rule names: `vulnerable-dependency`; `supply-chain-known-malware` (Critical, CWE-506) for `MAL-` advisories; `vulnerability-data-missing` (Info).
-- Snippet format: `<name>@<version> — <id> (<CVE>): <summary> — fixed in <v>` / `— no fix available`; omit `(<CVE>)` when the id is the only identifier.
+- Snippet format (amended 2026-12-04, user asked for fix help): `<name>@<version> — <id> (<CVE>): <summary≤80> — fix: upgrade to <v> (<tool command>) — https://osv.dev/vulnerability/<id>` / `— no fix available — <link>`; omit `(<CVE>)` when the id is the only identifier. Commands per lockfile: see spec §4.
 - Severity order: GHSA `database_specific.severity` label → CVSS v3 base score → Medium. MODERATE → Medium.
 - Config: `[plugins.vuln] enabled = true`, `max-age = "7d"`.
 - Default config: commented `[[update]] name = "osv" ref = "osv://all"`; not enabled.

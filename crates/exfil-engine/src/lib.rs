@@ -1618,6 +1618,7 @@ rule Detect_Evil {
             "",
             yara_rules,
             Default::default(),
+            None,
         )
         .unwrap();
         assert!(skipped.is_empty());
@@ -2120,6 +2121,83 @@ rule Detect_Evil {
             .unwrap();
         let rows: Vec<serde_json::Value> = res.take(0).unwrap();
         assert_eq!(rows[0]["n"], 1, "inner file linked to container");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lockfile_inside_an_archive_is_matched_against_the_osv_index() {
+        use exfil_scan::vuln::{
+            write_index, Advisory, Ecosystem, Event, Index, IndexMeta, Range, RangeKind,
+        };
+        use std::io::Write;
+
+        let base =
+            std::env::temp_dir().join(format!("exfil-engine-test-osv-{}", std::process::id()));
+        let tree = base.join("tree");
+        let osv = base.join("osv");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&tree).unwrap();
+
+        let index = Index {
+            ecosystem: Ecosystem::Npm,
+            by_package: std::collections::HashMap::from([(
+                "lodash".to_string(),
+                vec![Advisory {
+                    id: "GHSA-p6mc-m468-83gw".into(),
+                    aliases: vec!["CVE-2020-8203".into()],
+                    summary: "Prototype Pollution in lodash".into(),
+                    severity: Some(exfil_core::Severity::High),
+                    cvss: None,
+                    cwe: vec![],
+                    ranges: vec![Range {
+                        kind: RangeKind::Semver,
+                        events: vec![
+                            Event::Introduced("0".into()),
+                            Event::Fixed("4.17.19".into()),
+                        ],
+                    }],
+                    versions: vec![],
+                }],
+            )]),
+        };
+        let meta = IndexMeta {
+            ecosystem: "npm".into(),
+            downloaded_unix: 1,
+            advisories: 1,
+        };
+        write_index(&osv, &index, &meta).unwrap();
+
+        let lock =
+            br#"{"lockfileVersion":3,"packages":{"node_modules/lodash":{"version":"4.17.15"}}}"#;
+        let mut zip_bytes = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+            let opts: zip::write::FileOptions<()> = zip::write::FileOptions::default();
+            w.start_file("app/package-lock.json", opts).unwrap();
+            w.write_all(lock).unwrap();
+            w.finish().unwrap();
+        }
+        std::fs::write(tree.join("dist.zip"), &zip_bytes).unwrap();
+
+        let (pipeline, _) = exfil_scan::pipeline_with_rules(
+            exfil_scan::builtin_rules(),
+            "",
+            "",
+            Default::default(),
+            Some(exfil_scan::VulnScanner::new(osv)),
+        )
+        .unwrap();
+        let store = Store::open_findings(&base.join("store")).await.unwrap();
+        scan(&tree, &pipeline, &store, None, None).await.unwrap();
+
+        let found = store
+            .search_findings("vulnerable-dependency")
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].path.contains("dist.zip!"), "{:?}", found[0].path);
+        assert_eq!(found[0].cve.as_deref(), Some("CVE-2020-8203"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -49,7 +49,7 @@ impl Parsed {
 
 /// The file name a (possibly virtual) path ends in: `a.tar.gz!pkg/yarn.lock`
 /// → `yarn.lock`.
-fn file_name(path: &Path) -> &str {
+pub(crate) fn file_name(path: &Path) -> &str {
     let s = path.to_str().unwrap_or_default();
     s.rsplit(['/', '\\', '!']).next().unwrap_or(s)
 }

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod lockfile;
 pub mod range;
+pub mod scanner;
 pub mod version;
 
 /// A package ecosystem exfil can match, named as OSV names it.
