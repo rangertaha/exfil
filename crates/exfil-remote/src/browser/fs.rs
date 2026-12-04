@@ -1,0 +1,684 @@
+//! A rendered crawl: exfil drives headless Chrome over the DevTools protocol.
+//!
+//! [`BrowserFs`] crawls a site the way a browser sees it. Each navigated page
+//! is stored as its rendered HTML, after JavaScript has run. While a page
+//! loads, every script, XHR/fetch response, stylesheet and sub-frame document
+//! it pulls in is captured too, from any host: bundles are often served from
+//! a first-party CDN. Source maps those scripts reference are fetched over
+//! plain HTTP. Navigation stays on the seed's host, bounded by the `web`
+//! plugin's page and depth caps.
+//!
+//! Online: only crawl sites you are authorized to.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::network::{
+    EnableParams, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
+    EventResponseReceived, GetResponseBodyParams, RequestId, ResourceType,
+};
+use chromiumoxide::Page;
+use exfil_engine::RemoteFs;
+use futures::StreamExt;
+use regex::Regex;
+use tokio::time::Instant;
+
+use crate::web::{extract_links, host_of, resolve};
+
+/// Bounds on what one rendered crawl keeps and how long it waits.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Largest single response (or source map) kept, in bytes.
+    pub per_response: u64,
+    /// Most bytes of captured responses kept across the whole crawl.
+    pub total: u64,
+    /// Longest a page may take, from navigation to network idle.
+    pub page_timeout: Duration,
+    /// How long the network must be quiet before a page counts as loaded.
+    pub idle: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            per_response: 8 << 20,
+            total: 256 << 20,
+            page_timeout: Duration::from_secs(30),
+            idle: Duration::from_millis(500),
+        }
+    }
+}
+
+/// Chrome's command line, beyond the defaults chromiumoxide adds.
+///
+/// `--no-sandbox` only as root: Chrome refuses to start sandboxed as root,
+/// which is how most CI containers run, and a sandbox is worth keeping
+/// everywhere else.
+pub fn launch_args(is_root: bool) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--headless",
+        "--disable-gpu",
+        "--no-first-run",
+        "--disable-dev-shm-usage",
+    ]
+    .map(String::from)
+    .to_vec();
+    if is_root {
+        args.push("--no-sandbox".into());
+    }
+    args
+}
+
+#[cfg(unix)]
+fn is_root() -> bool {
+    rustix::process::geteuid().is_root()
+}
+
+#[cfg(not(unix))]
+fn is_root() -> bool {
+    false
+}
+
+/// What a crawl kept, in capture order, and what it counted.
+#[derive(Default)]
+struct Capture {
+    order: Vec<String>,
+    bodies: HashMap<String, Vec<u8>>,
+    total: u64,
+    skipped: usize,
+    pages: usize,
+    scripts: usize,
+    api: usize,
+    maps: usize,
+}
+
+impl Capture {
+    /// Keep a captured response, unless its URL is already kept or it breaks
+    /// a limit (then it is counted as skipped). Returns whether it was kept.
+    fn response(&mut self, url: &str, body: Vec<u8>, limits: &Limits) -> bool {
+        if self.bodies.contains_key(url) {
+            return false;
+        }
+        let len = body.len() as u64;
+        if len > limits.per_response || self.total + len > limits.total {
+            self.skipped += 1;
+            return false;
+        }
+        self.total += len;
+        self.order.push(url.to_string());
+        self.bodies.insert(url.to_string(), body);
+        true
+    }
+
+    /// Keep a navigated page's rendered HTML. It replaces a capture of the
+    /// same URL, so rendered output is never shadowed by raw bytes.
+    fn page(&mut self, url: &str, html: String) {
+        if self
+            .bodies
+            .insert(url.to_string(), html.into_bytes())
+            .is_none()
+        {
+            self.order.push(url.to_string());
+        }
+        self.pages += 1;
+    }
+}
+
+/// A site crawled through headless Chrome.
+pub struct BrowserFs {
+    host: String,
+    version: String,
+    cap: Capture,
+}
+
+impl BrowserFs {
+    /// Crawl `seed` breadth-first through the Chrome at `chrome`, rendering
+    /// up to `max_pages` same-host pages at most `max_depth` links deep.
+    pub async fn crawl(
+        chrome: &Path,
+        version: &str,
+        seed: &str,
+        max_pages: usize,
+        max_depth: usize,
+        limits: Limits,
+    ) -> Result<BrowserFs> {
+        let origin = host_of(seed).context("seed URL has no host")?;
+        let profile = tempfile::Builder::new()
+            .prefix("exfil-chrome-")
+            .tempdir()
+            .context("create a temporary Chrome profile")?;
+        let args: Vec<String> = launch_args(is_root())
+            .into_iter()
+            .map(|a| a.trim_start_matches("--").to_string())
+            .collect();
+        let config = BrowserConfig::builder()
+            .chrome_executable(chrome)
+            .with_head() // `--headless` comes from launch_args
+            .user_data_dir(profile.path())
+            .args(args)
+            .launch_timeout(Duration::from_secs(30))
+            .request_timeout(limits.page_timeout)
+            .build()
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let (mut browser, mut handler) = Browser::launch(config)
+            .await
+            .with_context(|| format!("launch {}", chrome.display()))?;
+        let events = tokio::spawn(async move { while handler.next().await.is_some() {} });
+
+        let mut cap = Capture::default();
+        let mut maps = Vec::new();
+        let crawl = crawl_pages(
+            &browser,
+            seed,
+            &origin,
+            max_pages.max(1),
+            max_depth,
+            &limits,
+            &mut cap,
+            &mut maps,
+        )
+        .await;
+        let _ = browser.close().await;
+        let _ = browser.wait().await;
+        events.abort();
+        crawl?;
+
+        fetch_maps(&maps, &limits, &mut cap).await;
+        Ok(BrowserFs {
+            host: origin,
+            version: version.to_string(),
+            cap,
+        })
+    }
+
+    /// The summary line for this crawl.
+    pub fn note(&self) -> String {
+        let c = &self.cap;
+        format!(
+            "rendered {} page(s) with headless Chrome {}: {} scripts, {} API responses, {} source maps captured",
+            c.pages, self.version, c.scripts, c.api, c.maps
+        )
+    }
+
+    /// How many responses were left out for breaking a size limit.
+    pub fn skipped_oversize(&self) -> usize {
+        self.cap.skipped
+    }
+}
+
+#[async_trait]
+impl RemoteFs for BrowserFs {
+    fn host(&self) -> &str {
+        &self.host
+    }
+
+    async fn list(&self, _root: &str) -> Result<Vec<String>> {
+        Ok(self.cap.order.clone())
+    }
+
+    async fn read(&self, path: &str) -> Result<Vec<u8>> {
+        self.cap
+            .bodies
+            .get(path)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("not captured: {path}"))
+    }
+}
+
+/// The breadth-first loop over same-host pages.
+#[allow(clippy::too_many_arguments)]
+async fn crawl_pages(
+    browser: &Browser,
+    seed: &str,
+    origin: &str,
+    max_pages: usize,
+    max_depth: usize,
+    limits: &Limits,
+    cap: &mut Capture,
+    maps: &mut Vec<String>,
+) -> Result<()> {
+    let mut seen: HashSet<String> = HashSet::from([seed.to_string()]);
+    let mut queue: VecDeque<(String, usize)> = VecDeque::from([(seed.to_string(), 0)]);
+    let mut visited = 0;
+    while let Some((url, depth)) = queue.pop_front() {
+        if visited >= max_pages {
+            break;
+        }
+        // A link to something a page already loaded (a script, an API
+        // response) was captured as it is; rendering it would replace it.
+        if cap.bodies.contains_key(&url) {
+            continue;
+        }
+        visited += 1;
+        let page = browser
+            .new_page("about:blank")
+            .await
+            .context("open a tab")?;
+        let rendered = render(&page, &url, limits, cap, maps).await;
+        let _ = page.close().await;
+        // A page that fails or times out is unreadable; the crawl goes on.
+        let Ok((final_url, html)) = rendered else {
+            continue;
+        };
+        seen.insert(final_url.clone());
+        let on_host = host_of(&final_url).as_deref() == Some(origin);
+        if on_host && depth < max_depth {
+            for link in extract_links(&final_url, &html) {
+                if host_of(&link).as_deref() == Some(origin) && seen.insert(link.clone()) {
+                    queue.push_back((link, depth + 1));
+                }
+            }
+        }
+        cap.page(&final_url, html);
+    }
+    Ok(())
+}
+
+/// What a response was, from its `responseReceived` event.
+struct Seen {
+    url: String,
+    kind: ResourceType,
+    source_map: Option<String>,
+}
+
+/// Load one page, capturing what it loads until the network is idle or the
+/// page's time is up. Returns the final URL and the rendered HTML.
+async fn render(
+    page: &Page,
+    url: &str,
+    limits: &Limits,
+    cap: &mut Capture,
+    maps: &mut Vec<String>,
+) -> Result<(String, String)> {
+    page.execute(EnableParams::default()).await?;
+    let main_frame = page.mainframe().await?;
+    let mut started = page.event_listener::<EventRequestWillBeSent>().await?;
+    let mut received = page.event_listener::<EventResponseReceived>().await?;
+    let mut finished = page.event_listener::<EventLoadingFinished>().await?;
+    let mut failed = page.event_listener::<EventLoadingFailed>().await?;
+
+    let deadline = Instant::now() + limits.page_timeout;
+    tokio::time::timeout(limits.page_timeout, page.goto(url))
+        .await
+        .context("page timed out")??;
+
+    let mut inflight: HashSet<RequestId> = HashSet::new();
+    let mut responses: HashMap<RequestId, Seen> = HashMap::new();
+    // Requests whose `loadingFinished` was read before their
+    // `responseReceived`: the four streams are read in whatever order.
+    let mut done_early: HashSet<RequestId> = HashSet::new();
+    let mut quiet_since = Instant::now();
+    loop {
+        let now = Instant::now();
+        if now >= deadline || (inflight.is_empty() && now >= quiet_since + limits.idle) {
+            break;
+        }
+        let wake = if inflight.is_empty() {
+            (quiet_since + limits.idle).min(deadline)
+        } else {
+            deadline
+        };
+        tokio::select! {
+            biased;
+            Some(ev) = started.next() => {
+                inflight.insert(ev.request_id.clone());
+                quiet_since = Instant::now();
+            }
+            Some(ev) = received.next() => {
+                let kind = ev.r#type.clone();
+                let subframe = ev.frame_id.as_ref() != main_frame.as_ref();
+                let keep = match kind {
+                    ResourceType::Script
+                    | ResourceType::Xhr
+                    | ResourceType::Fetch
+                    | ResourceType::Stylesheet => true,
+                    ResourceType::Document => subframe,
+                    _ => false,
+                };
+                if keep {
+                    let headers = ev.response.headers.inner();
+                    if declared_len(headers).is_some_and(|n| n > limits.per_response) {
+                        cap.skipped += 1;
+                    } else {
+                        let seen = Seen {
+                            url: ev.response.url.clone(),
+                            kind,
+                            source_map: header(headers, "sourcemap")
+                                .or_else(|| header(headers, "x-sourcemap")),
+                        };
+                        if done_early.remove(&ev.request_id) {
+                            keep_body(page, &ev.request_id, seen, limits, cap, maps).await;
+                        } else {
+                            responses.insert(ev.request_id.clone(), seen);
+                        }
+                    }
+                }
+                quiet_since = Instant::now();
+            }
+            Some(ev) = finished.next() => {
+                inflight.remove(&ev.request_id);
+                quiet_since = Instant::now();
+                if let Some(seen) = responses.remove(&ev.request_id) {
+                    keep_body(page, &ev.request_id, seen, limits, cap, maps).await;
+                } else {
+                    done_early.insert(ev.request_id.clone());
+                }
+            }
+            Some(ev) = failed.next() => {
+                inflight.remove(&ev.request_id);
+                responses.remove(&ev.request_id);
+                quiet_since = Instant::now();
+            }
+            _ = tokio::time::sleep_until(wake) => {}
+        }
+    }
+
+    let html = page.content().await?;
+    let final_url = page.url().await?.unwrap_or_else(|| url.to_string());
+    Ok((final_url, html))
+}
+
+/// Fetch a finished response's body and keep it, noting any source map.
+async fn keep_body(
+    page: &Page,
+    id: &RequestId,
+    seen: Seen,
+    limits: &Limits,
+    cap: &mut Capture,
+    maps: &mut Vec<String>,
+) {
+    let Ok(resp) = page.execute(GetResponseBodyParams::new(id.clone())).await else {
+        return;
+    };
+    let body = if resp.result.base64_encoded {
+        use base64::Engine;
+        match base64::engine::general_purpose::STANDARD.decode(&resp.result.body) {
+            Ok(b) => b,
+            Err(_) => return,
+        }
+    } else {
+        resp.result.body.clone().into_bytes()
+    };
+    let map = match seen.kind {
+        ResourceType::Script => seen
+            .source_map
+            .clone()
+            .or_else(|| source_mapping_url(&body))
+            .and_then(|m| resolve(&seen.url, &m)),
+        _ => None,
+    };
+    if !cap.response(&seen.url, body, limits) {
+        return;
+    }
+    match seen.kind {
+        ResourceType::Script => cap.scripts += 1,
+        ResourceType::Xhr | ResourceType::Fetch => cap.api += 1,
+        _ => {}
+    }
+    if let Some(map) = map {
+        if !maps.contains(&map) {
+            maps.push(map);
+        }
+    }
+}
+
+/// A response header's value, by case-insensitive name.
+fn header(headers: &serde_json::Value, name: &str) -> Option<String> {
+    headers
+        .as_object()?
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .and_then(|(_, v)| v.as_str())
+        .map(str::to_string)
+}
+
+/// The `Content-Length` a response declared, if any.
+fn declared_len(headers: &serde_json::Value) -> Option<u64> {
+    header(headers, "content-length")?.trim().parse().ok()
+}
+
+/// The URL in a script's `//# sourceMappingURL=` comment. Inline `data:`
+/// maps are skipped: they are already in the script's own bytes.
+fn source_mapping_url(script: &[u8]) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"//[#@]\s*sourceMappingURL=(\S+)").unwrap());
+    let tail = &script[script.len().saturating_sub(4096)..];
+    let text = String::from_utf8_lossy(tail);
+    let url = re.captures_iter(&text).last()?[1].to_string();
+    (!url.starts_with("data:")).then_some(url)
+}
+
+/// Fetch the source maps captured scripts referenced, under the same limits.
+async fn fetch_maps(maps: &[String], limits: &Limits, cap: &mut Capture) {
+    if maps.is_empty() {
+        return;
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(limits.page_timeout)
+        .user_agent("exfil-crawler")
+        .build()
+    else {
+        return;
+    };
+    for url in maps {
+        match fetch_capped(&client, url, limits.per_response).await {
+            Ok(Some(body)) => {
+                if cap.response(url, body, limits) {
+                    cap.maps += 1;
+                }
+            }
+            Ok(None) => cap.skipped += 1,
+            Err(_) => {} // an unreachable map is just not scanned
+        }
+    }
+}
+
+/// GET `url`, reading at most `limit` bytes. `Ok(None)` when it is larger.
+async fn fetch_capped(client: &reqwest::Client, url: &str, limit: u64) -> Result<Option<Vec<u8>>> {
+    let mut resp = client.get(url).send().await?.error_for_status()?;
+    if resp.content_length().is_some_and(|n| n > limit) {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        body.extend_from_slice(&chunk);
+        if body.len() as u64 > limit {
+            return Ok(None);
+        }
+    }
+    Ok(Some(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::install;
+    use exfil_engine::RemoteFs;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn launch_args_add_no_sandbox_only_for_root() {
+        let root = launch_args(true);
+        let user = launch_args(false);
+        assert!(root.iter().any(|a| a == "--no-sandbox"), "{root:?}");
+        assert!(!user.iter().any(|a| a == "--no-sandbox"), "{user:?}");
+        assert!(root.iter().any(|a| a == "--headless"), "{root:?}");
+        assert!(user.iter().any(|a| a == "--headless"), "{user:?}");
+    }
+
+    /// The Chrome these tests drive: `EXFIL_CHROME`, else one on PATH.
+    fn chrome() -> Option<PathBuf> {
+        let found = std::env::var_os("EXFIL_CHROME")
+            .map(PathBuf::from)
+            .or_else(install::find_on_path);
+        if found.is_none() {
+            println!("skipped: no Chrome (set EXFIL_CHROME or install one on PATH)");
+        }
+        found
+    }
+
+    const ROOT: &str = r#"<html><body>
+<a href="/b">b</a> <a href="http://other.invalid/x">x</a>
+<script>document.body.insertAdjacentHTML('beforeend', '<p>' + 'rendered-' + 'root' + '</p>');</script>
+<script src="/app.js"></script>
+<script>fetch('/api/config').then(r => r.text());</script>
+</body></html>"#;
+
+    const APP_JS: &str = "var key = 'AKIA0123456789ABCDEF';\n//# sourceMappingURL=app.js.map\n";
+
+    const B: &str = r#"<html><body><div id="t"></div>
+<script>document.getElementById('t').textContent = 'b-' + 'text';</script></body></html>"#;
+
+    const POLL: &str = r#"<html><body>polling
+<script>setInterval(() => fetch('/poll'), 100);</script></body></html>"#;
+
+    /// Serve the test site on every loopback address, so `127.0.0.2` is a
+    /// different host with the same pages. Returns the port.
+    fn serve() -> u16 {
+        let server = tiny_http::Server::http("0.0.0.0:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                let (status, ctype, body, location) = match req.url() {
+                    "/" => (200, "text/html", ROOT.to_string(), None),
+                    "/b" => (200, "text/html", B.to_string(), None),
+                    "/poll-page" => (200, "text/html", POLL.to_string(), None),
+                    "/app.js" => (200, "application/javascript", APP_JS.to_string(), None),
+                    "/app.js.map" => (
+                        200,
+                        "application/json",
+                        r#"{"version":3,"sources":["src/app.ts"],"mappings":""}"#.to_string(),
+                        None,
+                    ),
+                    "/api/config" => (
+                        200,
+                        "application/json",
+                        r#"{"apiKey":"demo-config"}"#.to_string(),
+                        None,
+                    ),
+                    "/poll" => (200, "text/plain", "ok".to_string(), None),
+                    "/redirect" => (
+                        302,
+                        "text/plain",
+                        String::new(),
+                        Some(format!("http://127.0.0.2:{port}/")),
+                    ),
+                    _ => (404, "text/plain", "missing".to_string(), None),
+                };
+                let mut resp = tiny_http::Response::from_string(body)
+                    .with_status_code(status)
+                    .with_header(tiny_http::Header::from_bytes("Content-Type", ctype).unwrap());
+                if let Some(loc) = location {
+                    resp =
+                        resp.with_header(tiny_http::Header::from_bytes("Location", loc).unwrap());
+                }
+                let _ = req.respond(resp);
+            }
+        });
+        port
+    }
+
+    async fn text(fs: &BrowserFs, url: &str) -> String {
+        String::from_utf8_lossy(&fs.read(url).await.unwrap()).into_owned()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn renders_pages_and_captures_what_they_load() {
+        let Some(chrome) = chrome() else { return };
+        let port = serve();
+        let base = format!("http://127.0.0.1:{port}");
+        let fs = BrowserFs::crawl(
+            &chrome,
+            "test",
+            &format!("{base}/"),
+            10,
+            2,
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let list = fs.list("/").await.unwrap();
+        for path in ["/", "/b", "/app.js", "/app.js.map", "/api/config"] {
+            let url = format!("{base}{path}");
+            assert!(list.contains(&url), "{url} missing from {list:?}");
+        }
+        assert!(
+            !list.iter().any(|u| u.contains("other.invalid")),
+            "{list:?}"
+        );
+        assert_eq!(fs.host(), "127.0.0.1");
+        assert!(text(&fs, &format!("{base}/b")).await.contains("b-text"));
+        assert!(text(&fs, &format!("{base}/"))
+            .await
+            .contains("rendered-root"));
+        assert!(text(&fs, &format!("{base}/app.js"))
+            .await
+            .contains("AKIA0123456789ABCDEF"));
+        let note = fs.note();
+        assert!(
+            note.starts_with("rendered 2 page(s) with headless Chrome test: "),
+            "{note}"
+        );
+        assert!(note.contains("1 source maps captured"), "{note}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn responses_over_the_limit_are_counted_not_stored() {
+        let Some(chrome) = chrome() else { return };
+        let port = serve();
+        let base = format!("http://127.0.0.1:{port}");
+        let limits = Limits {
+            per_response: 16,
+            ..Limits::default()
+        };
+        let fs = BrowserFs::crawl(&chrome, "test", &format!("{base}/"), 1, 0, limits)
+            .await
+            .unwrap();
+        let list = fs.list("/").await.unwrap();
+        assert!(!list.contains(&format!("{base}/app.js")), "{list:?}");
+        assert!(fs.skipped_oversize() >= 1);
+        // The rendered page itself is not a captured response.
+        assert!(list.contains(&format!("{base}/")), "{list:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_redirect_off_host_is_not_followed() {
+        let Some(chrome) = chrome() else { return };
+        let port = serve();
+        let seed = format!("http://127.0.0.1:{port}/redirect");
+        let fs = BrowserFs::crawl(&chrome, "test", &seed, 10, 2, Limits::default())
+            .await
+            .unwrap();
+        let list = fs.list("/").await.unwrap();
+        let off = format!("http://127.0.0.2:{port}/b");
+        assert!(!list.contains(&off), "followed a link off host: {list:?}");
+        assert_eq!(fs.host(), "127.0.0.1");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_that_never_goes_idle_is_still_recorded() {
+        let Some(chrome) = chrome() else { return };
+        let port = serve();
+        let url = format!("http://127.0.0.1:{port}/poll-page");
+        let limits = Limits {
+            page_timeout: Duration::from_secs(2),
+            ..Limits::default()
+        };
+        let start = Instant::now();
+        let fs = BrowserFs::crawl(&chrome, "test", &url, 1, 0, limits)
+            .await
+            .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(fs.list("/").await.unwrap().contains(&url));
+    }
+}

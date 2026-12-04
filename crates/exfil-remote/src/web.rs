@@ -154,7 +154,7 @@ pub(crate) fn extract_links(base: &str, html: &str) -> Vec<String> {
 
 /// Resolve a possibly-relative `link` against `base` into an absolute http(s)
 /// URL. Skips fragments, mailto:, javascript:, and other schemes.
-fn resolve(base: &str, link: &str) -> Option<String> {
+pub(crate) fn resolve(base: &str, link: &str) -> Option<String> {
     let link = link.trim();
     if link.is_empty() || link.starts_with('#') {
         return None;
