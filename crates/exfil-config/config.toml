@@ -19,6 +19,13 @@
 # username = ""        # root user for a remote server
 # password = ""
 
+# ── Published datasets ───────────────────────────────────────────────────────
+# `exfil init` and `exfil dataset update` install exfil's signed datasets from
+# its GitHub release. Point them at a mirror (`file:///…/` for an offline
+# copy) here or with EXFIL_DATASETS_URL, which wins.
+# [datasets]
+# url = ""
+
 # ── What a scan walks ────────────────────────────────────────────────────────
 # By default a scan reads everything under the target, including files listed
 # in .gitignore. That is deliberate: a project's .env, *.pem and *.key are
@@ -70,8 +77,9 @@
 # Known-vulnerability matching for dependencies. Lockfiles (package-lock.json,
 # yarn.lock, pnpm-lock.yaml, poetry.lock, uv.lock, Pipfile.lock,
 # requirements*.txt, Cargo.lock, go.mod, Gemfile.lock, composer.lock) are
-# checked against a local copy of the OSV.dev database — download it with
-# `exfil dataset update osv://all` (see the [[update]] entry below). Scans
+# checked against a local copy of the OSV.dev database — install it with
+# `exfil init` or `exfil dataset update osv://all` (see the [[update]] entry
+# below). Scans
 # never go online. Data older than `max-age` gets a warning.
 # Container images (`exfil scan image://REF`) also have their OS packages
 # (dpkg, apk, rpm) checked against the distro's advisories. `ignore-unfixed`

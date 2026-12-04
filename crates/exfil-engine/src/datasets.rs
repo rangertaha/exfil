@@ -2,10 +2,10 @@
 //! MITRE CWE catalog, CISA KEV and FIRST EPSS. The CLI's `dataset update` and
 //! `init` and the MCP server's `pull` all come here, so the three can't drift.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
-use exfil_source::{exploit, mitre, osv};
+use anyhow::{Context, Result};
+use exfil_source::{exploit, mitre, osv, published};
 use exfil_store::Store;
 
 /// Where a dataset comes from.
@@ -80,6 +80,80 @@ impl Default for SourceUrls {
     }
 }
 
+/// Where datasets come from and go to, for one run.
+#[derive(Debug, Clone)]
+pub(crate) struct Env {
+    /// The catalog directory (`osv/`, `threat/`, `published/` live here).
+    pub catalog_dir: PathBuf,
+    /// Upstreams for `--from-source`.
+    pub urls: SourceUrls,
+    /// The published datasets' base URL (ends in `/`).
+    pub base: String,
+    /// Public keys a published manifest may be signed with.
+    pub keys: Vec<String>,
+}
+
+impl Env {
+    fn from_config(config: Option<&Path>) -> Result<Self> {
+        Ok(Self {
+            catalog_dir: exfil_config::catalog_dir()?,
+            urls: SourceUrls::default(),
+            base: base_url(config),
+            keys: trusted_keys(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local(catalog_dir: &Path, urls: SourceUrls) -> Self {
+        Self {
+            catalog_dir: catalog_dir.to_path_buf(),
+            urls,
+            base: published::DEFAULT_BASE.to_string(),
+            keys: Vec::new(),
+        }
+    }
+}
+
+/// The published datasets' base URL: `$EXFIL_DATASETS_URL`, else
+/// `[datasets] url` in config, else exfil's GitHub release. Empty counts as
+/// unset.
+pub fn base_url(config: Option<&Path>) -> String {
+    let configured = exfil_config::load(config)
+        .ok()
+        .and_then(|c| c.datasets)
+        .map(|d| d.url);
+    pick_base(std::env::var("EXFIL_DATASETS_URL").ok(), configured)
+}
+
+fn pick_base(env: Option<String>, configured: Option<String>) -> String {
+    let chosen = [env, configured]
+        .into_iter()
+        .flatten()
+        .map(|u| u.trim().to_string())
+        .find(|u| !u.is_empty());
+    match chosen {
+        Some(u) if u.ends_with('/') => u,
+        Some(u) => format!("{u}/"),
+        None => published::DEFAULT_BASE.to_string(),
+    }
+}
+
+/// The public keys a manifest may be signed with: those compiled in, plus,
+/// in debug builds only (tests), `$EXFIL_DATASETS_TEST_KEY`. A release build
+/// trusts nothing it was not built with.
+fn trusted_keys() -> Vec<String> {
+    let mut keys: Vec<String> = published::PUBLIC_KEYS
+        .iter()
+        .map(|k| k.to_string())
+        .collect();
+    if cfg!(debug_assertions) {
+        if let Ok(k) = std::env::var("EXFIL_DATASETS_TEST_KEY") {
+            keys.push(k);
+        }
+    }
+    keys
+}
+
 /// Update the dataset `reference` names (`osv://all`, `osv://npm`,
 /// `mitre://cwe`, `cisa://kev`, `first://epss`) into the catalog directory
 /// and `catalog`. An error means the reference names nothing; a dataset that
@@ -88,33 +162,155 @@ pub async fn update(
     reference: &str,
     origin: Origin,
     catalog: &Store,
-    _config: Option<&Path>,
+    config: Option<&Path>,
 ) -> Result<Vec<Outcome>> {
-    let dir = exfil_config::catalog_dir()?;
-    update_with(reference, origin, catalog, &dir, &SourceUrls::default()).await
+    let env = Env::from_config(config)?;
+    update_with(reference, origin, catalog, &env).await
 }
 
 pub(crate) async fn update_with(
     reference: &str,
     origin: Origin,
     catalog: &Store,
-    catalog_dir: &Path,
-    urls: &SourceUrls,
+    env: &Env,
 ) -> Result<Vec<Outcome>> {
     let wanted = resolve(reference)?;
     if origin == Origin::Published {
-        let e = anyhow::anyhow!("published datasets are not available yet; use --from-source");
-        return Ok(wanted.iter().map(|w| Outcome::failed(w, &e)).collect());
+        return Ok(from_published(&wanted, catalog, env).await.0);
     }
     let mut out = Vec::new();
     for one in wanted {
-        let result = from_source(&one, catalog, catalog_dir, urls).await;
+        let result = from_source(&one, catalog, &env.catalog_dir, &env.urls).await;
         out.push(match result {
             Ok(line) => Outcome::ok(&one, line),
             Err(e) => Outcome::failed(&one, &e),
         });
     }
     Ok(out)
+}
+
+/// What `exfil init` installs.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InitOpts {
+    /// Also Ubuntu's OSV data (large, so opt-in, as for `osv://all`).
+    pub ubuntu: bool,
+}
+
+/// Install every published dataset (`osv://all`, plus `osv://ubuntu` when
+/// asked, `mitre://cwe`, `cisa://kev`, `first://epss`) from one manifest.
+/// The last outcome says when the data was built.
+pub async fn init(opts: InitOpts, catalog: &Store, config: Option<&Path>) -> Result<Vec<Outcome>> {
+    let env = Env::from_config(config)?;
+    let mut refs = resolve("osv://all")?;
+    if opts.ubuntu {
+        refs.extend(resolve("osv://ubuntu")?);
+    }
+    refs.extend(["mitre://cwe", "cisa://kev", "first://epss"].map(String::from));
+    let (mut out, manifest) = from_published(&refs, catalog, &env).await;
+    if let Some(m) = manifest {
+        let day = m.built.get(..10).unwrap_or(&m.built);
+        out.push(Outcome::ok(
+            "manifest",
+            format!("datasets built {day} (exfil {})", m.exfil),
+        ));
+    }
+    Ok(out)
+}
+
+/// The published dataset name for one single reference: `osv://npm` →
+/// `osv/npm`, `mitre://cwe` → `cwe`, `cisa://kev` → `kev`, `first://epss` →
+/// `epss`.
+fn published_name(one: &str) -> String {
+    match one {
+        "mitre://cwe" => "cwe".into(),
+        "cisa://kev" => "kev".into(),
+        "first://epss" => "epss".into(),
+        osv_ref => {
+            let which = osv_ref.strip_prefix("osv://").unwrap_or(osv_ref);
+            let stem = osv::ecosystems_for(which)
+                .ok()
+                .and_then(|e| e.first().map(|e| e.file_stem()))
+                .unwrap_or(which);
+            format!("osv/{stem}")
+        }
+    }
+}
+
+#[cfg(test)]
+fn published_names(refs: &[String]) -> Vec<String> {
+    refs.iter().map(|r| published_name(r)).collect()
+}
+
+/// Install `refs` (single references) from the published, signed build.
+async fn from_published(
+    refs: &[String],
+    catalog: &Store,
+    env: &Env,
+) -> (Vec<Outcome>, Option<published::Manifest>) {
+    let hint =
+        |r: &str| format!(" (to build it here instead: exfil dataset update --from-source {r})");
+    let keys: Vec<&str> = env.keys.iter().map(String::as_str).collect();
+    let manifest = match published::fetch_manifest(&env.base, &keys).await {
+        Ok(m) => m,
+        Err(e) => {
+            let out = refs
+                .iter()
+                .map(|r| Outcome {
+                    reference: r.clone(),
+                    ok: false,
+                    line: format!(
+                        "failed to update {r}: published datasets at {}: {e:#}{}",
+                        env.base,
+                        hint(r)
+                    ),
+                })
+                .collect();
+            return (out, None);
+        }
+    };
+    let names: Vec<String> = refs.iter().map(|r| published_name(r)).collect();
+    let installed = published::install(&env.base, &manifest, &names, &env.catalog_dir).await;
+    let mut out = Vec::new();
+    for (r, got) in refs.iter().zip(installed) {
+        out.push(match got.status {
+            published::Status::Installed => {
+                let cwe = if got.name == "cwe" {
+                    load_cwe(&env.catalog_dir, catalog).await
+                } else {
+                    Ok(())
+                };
+                match cwe {
+                    Ok(()) => Outcome::ok(
+                        r,
+                        format!("installed {} ({} records)", got.name, got.records),
+                    ),
+                    Err(e) => Outcome::failed(r, &e),
+                }
+            }
+            published::Status::UpToDate => Outcome::ok(r, format!("{} is up to date", got.name)),
+            published::Status::Failed(why) => Outcome {
+                reference: r.clone(),
+                ok: false,
+                line: format!("failed to update {r}: {why}{}", hint(r)),
+            },
+        });
+    }
+    (out, Some(manifest))
+}
+
+/// Put the installed CWE file's entries into the catalog store.
+async fn load_cwe(catalog_dir: &Path, catalog: &Store) -> Result<()> {
+    use std::io::Read;
+    let path = published::destination(catalog_dir, "cwe", "data")
+        .ok_or_else(|| anyhow::anyhow!("no CWE destination"))?;
+    let mut json = Vec::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(&path)?)
+        .read_to_end(&mut json)
+        .with_context(|| format!("read {}", path.display()))?;
+    let entries: Vec<exfil_core::CweEntry> =
+        serde_json::from_slice(&json).with_context(|| format!("parse {}", path.display()))?;
+    catalog.upsert_cwe(&entries).await?;
+    Ok(())
 }
 
 /// Expand a reference into the single datasets it covers (`osv://all` is
@@ -217,8 +413,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = catalog_store(dir.path()).await;
         for r in ["cisa://nope", "first://nope", "osv://nope", "mitre://capec"] {
-            let urls = SourceUrls::default();
-            let got = update_with(r, Origin::Source, &store, dir.path(), &urls).await;
+            let env = Env::local(dir.path(), SourceUrls::default());
+            let got = update_with(r, Origin::Source, &store, &env).await;
             assert!(got.is_err(), "{r} should be an error");
         }
     }
@@ -231,7 +427,8 @@ mod tests {
             kev: format!("{}/kev.json", serve(KEV)),
             ..SourceUrls::default()
         };
-        let out = update_with("cisa://kev", Origin::Source, &store, dir.path(), &urls)
+        let env = Env::local(dir.path(), urls);
+        let out = update_with("cisa://kev", Origin::Source, &store, &env)
             .await
             .unwrap();
         assert_eq!(out.len(), 1);
@@ -250,7 +447,8 @@ mod tests {
             kev: format!("{}/kev.json", serve("<html>down for maintenance</html>")),
             ..SourceUrls::default()
         };
-        let out = update_with("cisa://kev", Origin::Source, &store, dir.path(), &urls)
+        let env = Env::local(dir.path(), urls);
+        let out = update_with("cisa://kev", Origin::Source, &store, &env)
             .await
             .unwrap();
         assert!(!out[0].ok);
@@ -269,5 +467,49 @@ mod tests {
         assert!(is_builtin_dataset("first://epss"));
         assert!(!is_builtin_dataset("builtin://security"));
         assert!(!is_builtin_dataset("browser://chrome"));
+    }
+
+    #[test]
+    fn the_environment_beats_the_config_for_the_base_url() {
+        let env = Some("https://mirror/a".to_string());
+        let cfg = Some("file:///srv/exfil".to_string());
+        assert_eq!(pick_base(env.clone(), cfg.clone()), "https://mirror/a/");
+        assert_eq!(pick_base(None, cfg.clone()), "file:///srv/exfil/");
+        assert_eq!(pick_base(Some(String::new()), cfg), "file:///srv/exfil/");
+        assert_eq!(pick_base(None, None), exfil_source::published::DEFAULT_BASE);
+    }
+
+    #[test]
+    fn published_osv_all_installs_eleven_ecosystems_not_ubuntu() {
+        let names = published_names(&resolve("osv://all").unwrap());
+        assert_eq!(names.len(), 11);
+        assert!(names.contains(&"osv/npm".to_string()));
+        assert!(!names.iter().any(|n| n == "osv/ubuntu"));
+        assert_eq!(
+            published_names(&resolve("osv://ubuntu").unwrap()),
+            ["osv/ubuntu"]
+        );
+        assert_eq!(published_names(&resolve("mitre://cwe").unwrap()), ["cwe"]);
+        assert_eq!(published_names(&resolve("cisa://kev").unwrap()), ["kev"]);
+        assert_eq!(published_names(&resolve("first://epss").unwrap()), ["epss"]);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_publisher_fails_each_entry_and_names_from_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = catalog_store(dir.path()).await;
+        let mut env = Env::local(dir.path(), SourceUrls::default());
+        env.base = "http://127.0.0.1:9/".into();
+        let out = update_with("cisa://kev", Origin::Published, &store, &env)
+            .await
+            .unwrap();
+        assert!(!out[0].ok);
+        assert!(
+            out[0]
+                .line
+                .contains("exfil dataset update --from-source cisa://kev"),
+            "{}",
+            out[0].line
+        );
     }
 }

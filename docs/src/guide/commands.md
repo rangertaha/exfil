@@ -196,8 +196,42 @@ over [`exfil mcp`](#mcp), not as CLI commands.
 
 | Command | What it does |
 |---|---|
+| `exfil init` | Install exfil's published, signed datasets (OSV, CWE, CISA KEV, FIRST EPSS) |
 | `exfil sources` | List the available dataset source plugins |
 | `exfil dataset` | Manage catalog datasets (`list` default; `add`/`get`/`remove`/`update`) |
+
+### `exfil init`: published datasets
+
+```sh
+exfil init                # OSV for every default ecosystem, CWE, KEV and EPSS
+exfil init --ubuntu       # …plus Ubuntu's OSV data (large)
+exfil init --browser      # …plus the headless Chrome rendered crawls use
+```
+
+A daily GitHub workflow builds exfil's datasets and publishes them, with a
+signed manifest, as the `datasets` release of
+[rangertaha/exfil](https://github.com/rangertaha/exfil/releases/tag/datasets).
+`init` fetches the manifest, checks its ed25519 signature against keys built
+into exfil, then downloads each dataset whose files changed, checks every
+file's sha256 and only then puts it in place. Each dataset installs or fails
+on its own: a failed one keeps its previous data, is named on stderr, and
+makes `init` exit non-zero. A second run downloads nothing new. Nothing is
+installed from a manifest whose signature does not verify, and no flag skips
+the check.
+
+Mirror the release's files anywhere (an internal web server, a shared
+directory) and point exfil at the copy with `EXFIL_DATASETS_URL` or
+`[datasets] url` (the environment wins); `file:///path/` works for an offline
+copy. Keep the `.sig` file beside the manifest.
+
+With **CISA KEV** and **FIRST EPSS** installed, a vulnerability finding says
+whether the CVE is known to be exploited and how likely exploitation is:
+
+```text
+lodash@4.17.15 — GHSA-p6mc-m468-83gw (CVE-2020-8203): Prototype Pollution in lodash — known exploited (CISA KEV since 2021-12-10) — EPSS 0.94 (97th percentile) — fix: …
+```
+
+Neither changes the finding's severity, so `--fail-on` behaves the same.
 
 `exfil dataset add <name> <reference>` is how a dataset enters the catalog from
 the CLI; `exfil dataset update` re-fetches what is already configured:
@@ -211,12 +245,20 @@ exfil dataset update osv://all          # OSV vulnerability data, every ecosyste
 exfil dataset update osv://PyPI         # …or one: npm, PyPI, crates.io, Go, RubyGems, Packagist,
                                         # Debian, Alpine, Rocky Linux, AlmaLinux, Red Hat
 exfil dataset update osv://ubuntu       # Ubuntu (large; not part of osv://all)
+exfil dataset update cisa://kev         # CISA Known Exploited Vulnerabilities
+exfil dataset update first://epss       # FIRST EPSS exploitation scores
+exfil dataset update --from-source osv://all   # build it here from OSV.dev instead
 exfil dataset update browser://chrome   # the headless Chrome rendered crawls use
 exfil dataset prune-browser             # …and delete it again
 ```
 
-`osv://` downloads OSV.dev's published advisories and builds a local index in
-the catalog directory (`osv/`). This is the only step that goes online; scans
+`osv://`, `mitre://cwe`, `cisa://kev` and `first://epss` install exfil's
+published, signed copies, the same files `exfil init` installs. If they can't
+be fetched the entry fails and says so; nothing quietly falls back.
+`--from-source` instead downloads from OSV.dev, MITRE, CISA and FIRST and
+builds the data on this machine, as the publishing workflow itself does. The
+OSV index lives in the catalog directory (`osv/`), KEV and EPSS in `threat/`.
+This is the only step that goes online; scans
 match lockfiles and image packages against the index offline. Re-run it regularly — a scan warns
 when the data is older than `[plugins.vuln] max-age` (7 days by default), and
 an update makes the next scan re-check every lockfile, changed or not.
