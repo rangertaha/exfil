@@ -44,6 +44,18 @@ pub const PLUGIN_SCHEMA: exfil_config::PluginSchema = exfil_config::PluginSchema
             kind: exfil_config::FieldKind::Number { min: 1, max: 32 },
             default: "2",
         },
+        exfil_config::FieldSchema {
+            key: "render",
+            description: "render pages in headless Chrome (false: plain HTTP, like --static)",
+            kind: exfil_config::FieldKind::Bool,
+            default: "true",
+        },
+        exfil_config::FieldSchema {
+            key: "browser",
+            description: "Chrome/Chromium executable to render with (empty: download one)",
+            kind: exfil_config::FieldKind::Text,
+            default: "",
+        },
     ],
 };
 

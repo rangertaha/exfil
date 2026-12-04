@@ -89,7 +89,8 @@
   shape of `target`: a local path or nothing scans the directory tree,
   `processes` scans running processes, one or more `host:port` grabs TCP
   banners, a host/CIDR with `--ports` sweeps and grabs banners, and an
-  `http(s)://` URL crawls the site (`--driver` for JS-rendered pages). `-a`/`-p`
+  `http(s)://` URL crawls the site, rendered in headless Chrome by default
+  (`--static` for plain HTTP, `--driver` for your own WebDriver server). `-a`/`-p`
   label the summary active/passive; it's otherwise inferred from the target.
 - **Plugin architecture** — scanners, dataset sources, and reporters are traits;
   regex, supply-chain, archive/SQLite expansion, tree-sitter AST, taint, IOC,

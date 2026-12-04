@@ -27,6 +27,8 @@ pub enum FieldKind {
     Select(&'static [&'static str]),
     /// True or false, shown as a two-item select menu.
     Bool,
+    /// Any non-empty text, such as a path.
+    Text,
 }
 
 /// One configurable setting on a plugin.
@@ -69,6 +71,8 @@ impl FieldSchema {
                 "false" | "no" | "n" | "0" => Ok("false".to_string()),
                 _ => Err(format!("{raw:?} is not true/false")),
             },
+            FieldKind::Text if raw.is_empty() => Err("enter a value".to_string()),
+            FieldKind::Text => Ok(raw.to_string()),
         }
     }
 }
@@ -111,6 +115,21 @@ mod tests {
         assert_eq!(f.validate("yes").unwrap(), "true");
         assert_eq!(f.validate("N").unwrap(), "false");
         assert!(f.validate("maybe").is_err());
+    }
+
+    #[test]
+    fn text_accepts_any_non_empty_string() {
+        let f = FieldSchema {
+            key: "t",
+            description: "",
+            kind: FieldKind::Text,
+            default: "",
+        };
+        assert_eq!(
+            f.validate("  /usr/bin/chromium ").unwrap(),
+            "/usr/bin/chromium"
+        );
+        assert!(f.validate("   ").is_err());
     }
 
     #[test]

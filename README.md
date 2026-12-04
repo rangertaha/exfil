@@ -33,7 +33,7 @@ flowchart LR
   Alma) against the distro's advisories
 - **Archives** — zip/jar/war/tar/tar.gz/gz, unpacked and scanned in place
 - **Hosts** — the local filesystem and running processes
-- **Web & network** — crawled sites (incl. JavaScript-rendered pages via WebDriver) and TCP service banners
+- **Web & network** — crawled sites, rendered in a headless Chrome exfil downloads on first use (scripts, API responses and source maps included; `--static` for plain HTTP), and TCP service banners
 
 **What it finds** — leaked credentials, vulnerable dependencies (with the fix), code-injection flows, supply-chain
 risks (malicious & typosquatted dependencies), malware signatures (YARA ·

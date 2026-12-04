@@ -21,7 +21,7 @@ Every scanner is one command, `exfil scan [TARGET] [OPTIONS]` — the **shape of
 | `host:port`, or `host1:port1,host2:port2,…` | Grab and scan TCP service banners — active *(authorized testing only)* |
 | a host or IPv4 CIDR + `--ports <list\|ranges\|common>` | Sweep those ports across the host/CIDR, grab banners, and scan them — active *(authorized testing only)*. `common` sweeps the top N ports by real-world frequency (default 100 — see [Plugin settings](#plugin-settings)) |
 | `image://REF` (`image://nginx:1.27`, `image://ghcr.io/org/app@sha256:…`) | Pull the image from its registry and scan every layer's files plus its OS packages; `--platform os/arch[/variant]` picks one platform of a multi-platform image (default: this machine's). Needs no `--active` — the scheme is the opt-in — but `--passive` refuses it |
-| an `http://` or `https://` URL | Crawl the site and scan the pages; the `web` plugin's `max-pages`/`max-depth` bound the crawl (`exfil plugin get web`), `--driver <webdriver-url>` renders JS-heavy sites — active *(authorized testing only)* |
+| an `http://` or `https://` URL | Crawl the site in headless Chrome and scan the rendered pages plus the scripts, API responses and source maps they load ([Rendered crawling](#rendered-crawling)); the `web` plugin's `max-pages`/`max-depth` bound the crawl (`exfil plugin get web`); `--static` crawls with plain HTTP, `--driver <webdriver-url>` renders through your own WebDriver server — active *(authorized testing only)* |
 
 **`-a`/`--active` is a permission, not a label.** Every target above marked
 *active* is **refused** without it — exfil never reaches the network because a
@@ -211,6 +211,8 @@ exfil dataset update osv://all          # OSV vulnerability data, every ecosyste
 exfil dataset update osv://PyPI         # …or one: npm, PyPI, crates.io, Go, RubyGems, Packagist,
                                         # Debian, Alpine, Rocky Linux, AlmaLinux, Red Hat
 exfil dataset update osv://ubuntu       # Ubuntu (large; not part of osv://all)
+exfil dataset update browser://chrome   # the headless Chrome rendered crawls use
+exfil dataset prune-browser             # …and delete it again
 ```
 
 `osv://` downloads OSV.dev's published advisories and builds a local index in
@@ -360,9 +362,52 @@ exfil completions fish > ~/.config/fish/completions/exfil.fish
 > intended for **authorized security testing only**. The core filesystem, code,
 > and archive scanning is fully offline.
 
-### Dynamic sites (WebDriver)
+### Rendered crawling
 
-Static crawling misses content that JavaScript builds at runtime. Point
+`exfil scan -a https://app.example.com` crawls the site the way a browser sees
+it. Each page is loaded in headless Chrome and stored as its HTML after
+JavaScript has run. Everything the page loads while it renders is scanned too,
+from any host (bundles often come from a CDN):
+- scripts, stylesheets and sub-frame documents;
+- XHR/fetch API responses;
+- the source maps scripts point to (`sourceMappingURL` or a `SourceMap`
+  header), fetched over plain HTTP.
+
+Navigation stays on the seed's host. Each page gets up to 30 s and is done once
+the network has been quiet for 500 ms. One response is kept up to 8 MiB and a
+crawl up to 256 MiB; anything larger is counted in the summary, not scanned.
+
+**The browser.** The first rendered crawl downloads a pinned Chrome for Testing
+`chrome-headless-shell` (~100 MB), checks it against the sha256 exfil carries,
+and keeps it in the catalog directory under `browser/`. Later runs reuse it,
+and `exfil store clean` leaves it alone. In CI, fetch it ahead of time and
+cache that directory:
+
+```sh
+exfil dataset update browser://chrome   # prints the path; does nothing if cached
+```
+
+Run as root (most CI containers), Chrome is started with `--no-sandbox`, since
+it will not start sandboxed as root; otherwise the sandbox stays on.
+
+**Fallbacks.** Each one is announced; none is silent.
+- `[plugins.web] browser = "/path/to/chrome"` (or `EXFIL_CHROME`) uses that
+  browser instead. A path that does not exist is an error.
+- No pinned build for this platform (e.g. FreeBSD, 32-bit Linux): a Chrome or
+  Chromium on PATH is used; with none, the crawl runs without JavaScript and
+  says so.
+- The downloaded build will not start (Alpine/musl, or a slim image missing
+  `libnss3`): a Chrome or Chromium on PATH is used. With none, the scan fails
+  with the reason and both remedies: `--static`, or set `[plugins.web] browser`
+  (e.g. `apk add chromium`).
+
+`--static` crawls with plain HTTP and no browser: pages and the scripts they
+link, as before. `[plugins.web] render = false` makes that the default; the
+flag still wins. MCP `scan` takes `static: true` likewise.
+
+### Your own WebDriver server
+
+Point
 `exfil scan <url>` at a running WebDriver server (geckodriver/chromedriver) to
 render each page in a headless browser first:
 

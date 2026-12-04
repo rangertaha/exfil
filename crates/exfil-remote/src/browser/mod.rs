@@ -79,6 +79,22 @@ pub async fn choose(explicit: Option<PathBuf>, root: &Path) -> Result<Chosen> {
     })
 }
 
+/// Fetch a browser ahead of time (`browser://chrome`, for CI images and
+/// caches). Idempotent: a cached build is returned as it is.
+pub async fn install_named(name: &str) -> Result<install::Installed> {
+    if name != "chrome" {
+        bail!("unknown browser {name:?}: the only one is browser://chrome");
+    }
+    let platform = install::host_platform().with_context(|| {
+        format!(
+            "no headless Chrome build for {}/{}; set [plugins.web] browser to an installed Chrome/Chromium",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    })?;
+    install::ensure(&install::cache_root()?, install::BASE_URL, platform).await
+}
+
 /// Crawl `url` with the chosen browser. Returns the crawled site and the
 /// lines to show the person running the scan.
 pub async fn crawl_with_fallback(
