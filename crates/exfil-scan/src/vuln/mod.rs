@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use exfil_core::Severity;
 use serde::{Deserialize, Serialize};
 
+pub mod lockfile;
 pub mod range;
 pub mod version;
 
