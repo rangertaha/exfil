@@ -816,6 +816,62 @@ pub trait RemoteFs: Send + Sync {
 
     /// Read one remote file's bytes.
     async fn read(&self, path: &str) -> Result<Vec<u8>>;
+
+    /// Whether each *occurrence* of a file is its own record. File records
+    /// are normally keyed by content alone, so identical bytes at two paths
+    /// share one record and its findings. A container image shares base
+    /// layers with other images, and a file can exist in an earlier layer
+    /// and again in the final view; keyed by content, scanning image B would
+    /// overwrite image A's paths and findings. When true, a record's id is
+    /// `blake3(path \0 content-hash)` instead.
+    fn occurrence_keyed(&self) -> bool {
+        false
+    }
+
+    /// Provenance appended to every finding's snippet for `path` (and for
+    /// files expanded out of it), as `<snippet> — <note>`.
+    fn annotate(&self, _path: &str) -> Option<String> {
+        None
+    }
+
+    /// Whether dependency-vulnerability rules apply to `path`. False for
+    /// files that exist only in an image's earlier layers: they cannot run,
+    /// so their packages are not the image's packages — but a secret in one
+    /// is still a leak, so every other scanner still runs.
+    fn dependency_checks(&self, _path: &str) -> bool {
+        true
+    }
+
+    /// Findings the source itself has for `path`, appended after the
+    /// pipeline's (an image's OS package matches, which need the image's
+    /// distribution and so cannot come from a per-file scanner).
+    fn extra_matches(&self, _path: &str, _content: &[u8]) -> Vec<Match> {
+        Vec::new()
+    }
+}
+
+/// The rules dependency-vulnerability matching produces; dropped for files a
+/// [`RemoteFs`] says are not subject to dependency checks.
+const DEPENDENCY_RULES: [&str; 5] = [
+    exfil_scan::vuln::scanner::RULE_VULNERABLE,
+    exfil_scan::vuln::scanner::RULE_MALWARE,
+    exfil_scan::vuln::scanner::RULE_DATA_MISSING,
+    exfil_scan::vuln::scanner::RULE_INCOMPLETE,
+    exfil_scan::vuln::scanner::RULE_OS_UNCHECKED,
+];
+
+/// The record id for `content_hash` at `path`: the content hash itself, or,
+/// for occurrence-keyed sources, one derived from the path too.
+fn record_id(content_hash: &str, path: &str, keyed: bool) -> String {
+    if keyed {
+        let mut h = blake3::Hasher::new();
+        h.update(path.as_bytes());
+        h.update(b"\0");
+        h.update(content_hash.as_bytes());
+        h.finalize().to_hex().to_string()
+    } else {
+        content_hash.to_string()
+    }
 }
 
 /// Scan a remote host's files with `pipeline`, persisting file and finding
@@ -850,7 +906,9 @@ pub async fn scan_remote(
                 continue;
             }
         };
-        let hash = blake3::hash(&content).to_hex().to_string();
+        let keyed = fs.occurrence_keyed();
+        let hash = record_id(&blake3::hash(&content).to_hex(), &path, keyed);
+        let extra = fs.extra_matches(&path, &content);
         let meta = FileMeta {
             path: path.clone(),
             abs: format!("{host}:{path}"),
@@ -879,15 +937,30 @@ pub async fn scan_remote(
         } else {
             run_pipeline(Path::new(&path), content, pipeline)
         };
+        let mut matches = processed.matches;
+        matches.extend(extra);
         results.push(FileResult {
             meta,
             examined: examined_state(oversize, processed.failed),
-            matches: processed.matches,
+            matches,
             ast: processed.ast,
             indicators: processed.indicators,
             contained_in: None,
         });
-        expand_into(&hash, processed.expanded, &host, pipeline, 1, &mut results);
+        expand_into(&hash, processed.expanded, &host, pipeline, 1, &mut results, keyed);
+
+        let dependency_checks = fs.dependency_checks(&path);
+        let note = fs.annotate(&path);
+        for fr in &mut results {
+            if !dependency_checks {
+                fr.matches.retain(|m| !DEPENDENCY_RULES.contains(&m.rule.as_str()));
+            }
+            if let Some(note) = &note {
+                for m in &mut fr.matches {
+                    m.snippet = exfil_core::Snippet::describe(format!("{} — {note}", m.snippet.as_str()));
+                }
+            }
+        }
 
         for fr in results {
             if let Some(ev) = &events {
@@ -1010,7 +1083,7 @@ fn process_file(
         indicators: processed.indicators,
         contained_in: None,
     });
-    expand_into(&hash, processed.expanded, host, pipeline, 1, &mut results);
+    expand_into(&hash, processed.expanded, host, pipeline, 1, &mut results, false);
 
     Ok(WalkOutcome::Scanned(results))
 }
@@ -1080,12 +1153,13 @@ fn expand_into(
     pipeline: &Pipeline,
     depth: u32,
     out: &mut Vec<FileResult>,
+    keyed: bool,
 ) {
     if depth > MAX_EXPAND_DEPTH {
         return;
     }
     for vf in expanded {
-        let hash = blake3::hash(&vf.content).to_hex().to_string();
+        let hash = record_id(&blake3::hash(&vf.content).to_hex(), &vf.path, keyed);
         let size = vf.content.len() as u64;
         let vpath = PathBuf::from(&vf.path);
         let processed = run_pipeline(&vpath, vf.content, pipeline);
@@ -1109,7 +1183,7 @@ fn expand_into(
             indicators: processed.indicators,
             contained_in: Some(container_hash.to_string()),
         });
-        expand_into(&hash, processed.expanded, host, pipeline, depth + 1, out);
+        expand_into(&hash, processed.expanded, host, pipeline, depth + 1, out, keyed);
     }
 }
 
@@ -1515,6 +1589,126 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("no such remote file {path}"))
         }
+    }
+
+    /// A MemoryFs with the image-style hooks switched on.
+    struct ImageLikeFs {
+        inner: MemoryFs,
+        note: Option<String>,
+        leak_only: Vec<String>,
+        extra: Vec<(String, Match)>,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteFs for ImageLikeFs {
+        fn host(&self) -> &str {
+            self.inner.host()
+        }
+        async fn list(&self, root: &str) -> Result<Vec<String>> {
+            let mut v = self.inner.list(root).await?;
+            v.sort();
+            Ok(v)
+        }
+        async fn read(&self, path: &str) -> Result<Vec<u8>> {
+            self.inner.read(path).await
+        }
+        fn occurrence_keyed(&self) -> bool {
+            true
+        }
+        fn annotate(&self, _path: &str) -> Option<String> {
+            self.note.clone()
+        }
+        fn dependency_checks(&self, path: &str) -> bool {
+            !self.leak_only.iter().any(|p| p == path)
+        }
+        fn extra_matches(&self, path: &str, _content: &[u8]) -> Vec<Match> {
+            self.extra
+                .iter()
+                .filter(|(p, _)| p == path)
+                .map(|(_, m)| m.clone())
+                .collect()
+        }
+    }
+
+    fn image_fs(host: &str, files: &[(&str, &[u8])]) -> ImageLikeFs {
+        ImageLikeFs {
+            inner: MemoryFs {
+                host: host.into(),
+                files: files.iter().map(|(p, b)| (p.to_string(), b.to_vec())).collect(),
+            },
+            note: None,
+            leak_only: vec![],
+            extra: vec![],
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn identical_files_in_two_images_keep_their_own_findings() {
+        let base = tempfile::tempdir().unwrap();
+        let pipeline = default_pipeline().unwrap();
+        let store = Store::open_findings(base.path()).await.unwrap();
+        let env: &[u8] = b"AWS=AKIA0123456789ABCDEF\n";
+        let a = image_fs("img-a", &[("a@sha256:1!/app/.env", env)]);
+        let b = image_fs("img-b", &[("b@sha256:2!/app/.env", env)]);
+        scan_remote(&a, "", &pipeline, &store, None).await.unwrap();
+        scan_remote(&b, "", &pipeline, &store, None).await.unwrap();
+        let mut paths: Vec<String> = store
+            .search_findings("aws-access-key-id")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.path)
+            .collect();
+        paths.sort();
+        assert_eq!(paths, ["a@sha256:1!/app/.env", "b@sha256:2!/app/.env"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn image_hooks_annotate_suppress_and_add_findings() {
+        let base = tempfile::tempdir().unwrap();
+        let empty_osv = tempfile::tempdir().unwrap();
+        let (pipeline, _) = exfil_scan::pipeline_with_rules(
+            exfil_scan::builtin_rules(),
+            "",
+            "",
+            Default::default(),
+            Some(exfil_scan::VulnScanner::new(empty_osv.path().to_path_buf())),
+        )
+        .unwrap();
+        let store = Store::open_findings(base.path()).await.unwrap();
+        let lock: &[u8] = br#"{"lockfileVersion":3,"packages":{"node_modules/x":{"version":"1.0.0"}}}"#;
+        let mut fs = image_fs(
+            "img",
+            &[
+                ("i@sha256:1!/app/.env", b"AWS=AKIA0123456789ABCDEF\n"),
+                ("i@sha256:1!layer-1!/old/package-lock.json", lock),
+                ("i@sha256:1!/var/lib/dpkg/status", b"Package: x\n"),
+            ],
+        );
+        fs.note = Some("layer 2: RUN echo".into());
+        fs.leak_only = vec!["i@sha256:1!layer-1!/old/package-lock.json".into()];
+        fs.extra = vec![(
+            "i@sha256:1!/var/lib/dpkg/status".into(),
+            Match {
+                rule: "vulnerable-dependency".into(),
+                path: "i@sha256:1!/var/lib/dpkg/status".into(),
+                line: 1,
+                col: 1,
+                snippet: exfil_core::Snippet::describe("x 1.0 — CVE-1"),
+                severity: Some(exfil_core::Severity::High),
+                cwe: None,
+                cve: Some("CVE-1".into()),
+            },
+        )];
+        scan_remote(&fs, "", &pipeline, &store, None).await.unwrap();
+        let all = store.search_findings("").await.unwrap();
+        assert!(all.iter().all(|m| m.snippet.ends_with(" — layer 2: RUN echo")), "{all:?}");
+        assert!(
+            !all.iter().any(|m| m.rule == "vulnerability-data-missing"),
+            "dependency rules must not run on earlier-layer files: {all:?}"
+        );
+        assert!(all.iter().any(|m| m.rule == "vulnerable-dependency" && m.cve.as_deref() == Some("CVE-1")));
+        assert!(all.iter().any(|m| m.rule == "aws-access-key-id"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
