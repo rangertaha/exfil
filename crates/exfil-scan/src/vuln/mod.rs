@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use exfil_core::Severity;
 use serde::{Deserialize, Serialize};
 
+pub mod range;
 pub mod version;
 
 /// A package ecosystem exfil can match, named as OSV names it.
