@@ -547,7 +547,7 @@ async fn main() -> Result<()> {
             model,
             name,
         } => {
-            cmd_scan(
+            let scan = cmd_scan(
                 &store_dir,
                 cfg,
                 target,
@@ -565,8 +565,31 @@ async fn main() -> Result<()> {
                 ranked,
                 &model,
                 name,
-            )
-            .await?
+            );
+            // Ctrl-C stops a rendered crawl properly, so its Chrome and
+            // temporary profile are not left behind; a second Ctrl-C, or any
+            // other scan, exits at once.
+            tokio::pin!(scan);
+            let finished = tokio::select! {
+                result = &mut scan => Some(result),
+                _ = tokio::signal::ctrl_c() => None,
+            };
+            match finished {
+                Some(result) => result?,
+                None => {
+                    if exfil_remote::browser::crawling() {
+                        eprintln!("interrupted; closing headless Chrome\u{2026}");
+                        exfil_remote::browser::interrupt();
+                        tokio::select! {
+                            _ = tokio::time::timeout(std::time::Duration::from_secs(15), &mut scan) => {}
+                            _ = tokio::signal::ctrl_c() => {}
+                        }
+                    } else {
+                        eprintln!("interrupted");
+                    }
+                    std::process::exit(130);
+                }
+            }
         }
         Command::Search { query, limit } => cmd_search(&store_dir, cfg, query, limit).await?,
         Command::Analyze { query, name } => {

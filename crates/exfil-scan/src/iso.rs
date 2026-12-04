@@ -225,8 +225,10 @@ fn parse_record(b: &[u8], ucs2: bool) -> Option<Record> {
 /// an untrusted disc should not cost us the file's contents.
 fn decode_ucs2(raw: &[u8]) -> String {
     let units: Vec<u16> = raw
-        .chunks_exact(2)
-        .map(|p| u16::from_be_bytes([p[0], p[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| u16::from_be_bytes(*p))
         .collect();
     String::from_utf16_lossy(&units)
 }

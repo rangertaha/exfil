@@ -240,19 +240,24 @@ pub struct RunEnv {
     pub ignore_unfixed: bool,
 }
 
-/// The browser the person chose: `[plugins.web] browser` in config, else
-/// `EXFIL_CHROME`. Empty values count as unset.
+/// The browser the person chose: `EXFIL_CHROME`, else `[plugins.web]
+/// browser` in config.
 fn configured_browser(config: Option<&Path>) -> Option<PathBuf> {
-    exfil_config::load(config)
-        .ok()
-        .and_then(|c| c.plugin_field("web", "browser"))
-        .filter(|s| !s.trim().is_empty())
+    pick_browser(
+        std::env::var_os("EXFIL_CHROME"),
+        exfil_config::load(config)
+            .ok()
+            .and_then(|c| c.plugin_field("web", "browser")),
+    )
+}
+
+/// The environment beats the config: a CI job sets `EXFIL_CHROME` for the
+/// machine it runs on, while a config file is committed and shared. Empty
+/// values count as unset.
+fn pick_browser(env: Option<std::ffi::OsString>, config: Option<String>) -> Option<PathBuf> {
+    env.filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("EXFIL_CHROME")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        })
+        .or_else(|| config.filter(|s| !s.trim().is_empty()).map(PathBuf::from))
 }
 
 /// Run `target` through `pipeline`, persisting into `store`. `store_dir` is
@@ -420,6 +425,26 @@ mod tests {
         };
         assert_eq!((max_pages, max_depth), (3, 1));
         assert_eq!(render, Render::Driver("http://localhost:4444".into()));
+    }
+
+    #[test]
+    fn the_environment_beats_the_config_for_the_browser() {
+        let env = Some(std::ffi::OsString::from("/env/chrome"));
+        let cfg = Some("/cfg/chrome".to_string());
+        assert_eq!(
+            pick_browser(env, cfg.clone()),
+            Some(PathBuf::from("/env/chrome"))
+        );
+        assert_eq!(
+            pick_browser(None, cfg.clone()),
+            Some(PathBuf::from("/cfg/chrome"))
+        );
+        // An empty value is unset, so CI can blank it without unsetting.
+        assert_eq!(
+            pick_browser(Some("".into()), cfg),
+            Some(PathBuf::from("/cfg/chrome"))
+        );
+        assert_eq!(pick_browser(None, Some("  ".into())), None);
     }
 
     #[test]

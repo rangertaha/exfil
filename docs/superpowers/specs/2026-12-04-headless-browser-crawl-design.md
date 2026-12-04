@@ -64,10 +64,13 @@ Decided by the user:
 Chrome is looked for in this order:
 
 1. `[plugins.web] browser = "/path/to/chrome"` in config, or the
-   `EXFIL_CHROME` environment variable. An explicit path is used as given and
+   `EXFIL_CHROME` environment variable (*user, after review:* the environment
+   variable wins over config). An explicit path is used as given and
    is an error if missing.
 2. The cached download: `catalog_dir()/browser/<version>/<platform>/…/chrome-headless-shell`.
-3. Otherwise, download it.
+3. Otherwise, download it. *(User, after review)* If the download fails, a
+   Chrome/Chromium on PATH is used, announced; with none, the scan fails with
+   both remedies.
 
 Download details:
 - Exactly one Chrome for Testing version is pinned in the source, with a
