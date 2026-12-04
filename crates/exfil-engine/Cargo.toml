@@ -12,6 +12,7 @@ exfil-model = { workspace = true }
 exfil-task = { workspace = true }
 exfil-store = { workspace = true }
 exfil-report = { workspace = true }
+exfil-source = { workspace = true }
 anyhow = { workspace = true }
 serde_json = { workspace = true }
 async-trait = "0.1"
@@ -24,6 +25,7 @@ tokio = { workspace = true }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 tempfile = "3"
+tiny_http = "0.12"
 
 [lints]
 workspace = true

@@ -272,7 +272,13 @@ pub fn ecosystems_for(which: &str) -> Result<Vec<Ecosystem>> {
 
 /// Download `eco`'s advisories and write its index under `dir`.
 pub async fn update(eco: Ecosystem, dir: &Path) -> Result<IndexMeta> {
-    let url = format!("{BASE_URL}/{}/all.zip", eco.osv_name().replace(' ', "%20"));
+    update_from(BASE_URL, eco, dir).await
+}
+
+/// [`update`] from an OSV export mirror at `base` instead of OSV.dev's.
+pub async fn update_from(base: &str, eco: Ecosystem, dir: &Path) -> Result<IndexMeta> {
+    let base = base.trim_end_matches('/');
+    let url = format!("{base}/{}/all.zip", eco.osv_name().replace(' ', "%20"));
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30 * 60))
         .build()
