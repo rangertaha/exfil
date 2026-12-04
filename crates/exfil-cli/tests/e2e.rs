@@ -1639,3 +1639,118 @@ fn dataset_update_names_from_source_when_published_fails() {
     assert!(o.status.success(), "{}", err(&o));
     assert!(err(&o).contains("--from-source"), "{}", err(&o));
 }
+
+#[test]
+fn keygen_never_prints_the_private_key() {
+    let j = Journey::new("keygen");
+    let file = j.base.join("signing.key");
+    let o = exfil(&j, &["dataset", "keygen", file.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", err(&o));
+    let secret = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(secret.trim().len(), 64, "32 bytes of hex");
+    assert!(!out(&o).contains(secret.trim()));
+    assert!(!err(&o).contains(secret.trim()));
+    assert!(out(&o).contains("public key: "), "{}", out(&o));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // Never overwrites a key.
+    let again = exfil(&j, &["dataset", "keygen", file.to_str().unwrap()]);
+    assert!(!again.status.success());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), secret);
+}
+
+#[test]
+fn publish_then_init_round_trips() {
+    // A catalog with everything a build publishes: installed from the
+    // fixture, plus Ubuntu (which init leaves out).
+    let j = Journey::new("publish");
+    let (site, key) = publish_fixture(&j);
+    let o = exfil_published(&j, &serve_dir(site), &key, &["init"]);
+    assert!(o.status.success(), "{}", err(&o));
+    {
+        use exfil_scan::vuln::{write_index, Ecosystem, Index, IndexMeta};
+        let index = Index {
+            ecosystem: Ecosystem::Ubuntu,
+            by_package: Default::default(),
+        };
+        let meta = IndexMeta {
+            ecosystem: "Ubuntu".into(),
+            downloaded_unix: 1_764_900_000,
+            advisories: 0,
+        };
+        write_index(&j.catalog.join("osv"), &index, &meta).unwrap();
+    }
+
+    let keyfile = j.base.join("signing.key");
+    let o = exfil(&j, &["dataset", "keygen", keyfile.to_str().unwrap()]);
+    let public = out(&o)
+        .lines()
+        .find_map(|l| l.strip_prefix("public key: "))
+        .unwrap()
+        .trim()
+        .to_string();
+    let dist = j.base.join("dist");
+
+    // No key, no publish.
+    let o = exfil(
+        &j,
+        &[
+            "dataset",
+            "publish",
+            "--out",
+            dist.to_str().unwrap(),
+            "--date",
+            "20261206",
+        ],
+    );
+    assert!(!o.status.success());
+    assert!(err(&o).contains("EXFIL_SIGNING_KEY"), "{}", err(&o));
+
+    let o = Command::new(env!("CARGO_BIN_EXE_exfil"))
+        .arg("--store")
+        .arg(&j.store)
+        .args([
+            "dataset",
+            "publish",
+            "--out",
+            dist.to_str().unwrap(),
+            "--date",
+            "20261206",
+        ])
+        .env("EXFIL_CATALOG_DIR", &j.catalog)
+        .env(
+            "EXFIL_SIGNING_KEY",
+            std::fs::read_to_string(&keyfile).unwrap(),
+        )
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(dist.join("manifest-v1.json.sig").exists());
+    assert!(dist.join("osv-npm-20261206.json.gz").exists());
+    assert!(dist.join("osv-ubuntu-20261206.json.gz").exists());
+    assert!(dist.join("cwe-20261206.json.gz").exists());
+    assert!(dist.join("kev-20261206.meta.json").exists());
+
+    // A fresh machine installs what was published, verified with that key.
+    let fresh = Journey::new("publish-fresh");
+    let o = exfil_published(&fresh, &serve_dir(dist), &public, &["init", "--ubuntu"]);
+    assert!(o.status.success(), "{}\n{}", out(&o), err(&o));
+    for name in ["osv/npm", "osv/ubuntu", "kev", "epss", "cwe"] {
+        assert!(
+            out(&o).contains(&format!("installed {name} ")),
+            "{name}: {}",
+            out(&o)
+        );
+    }
+    let cwe = exfil_published(&fresh, "http://127.0.0.1:9/", &public, &["cwe", "CWE-1321"]);
+    assert!(
+        out(&cwe).contains("Prototype Pollution"),
+        "{}{}",
+        out(&cwe),
+        err(&cwe)
+    );
+}
