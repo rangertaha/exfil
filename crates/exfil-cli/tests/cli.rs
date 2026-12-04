@@ -816,3 +816,24 @@ fn fail_on_gates_only_the_scanned_tree_and_exits_two() {
     let out = exfil(&sb.store, &["search", "bogus=1"]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
 }
+
+/// The gate's tree and the stored paths must be compared in the same form.
+/// Scanning through a symlink (macOS's `/var` → `/private/var`, where every
+/// temp dir lives) stores the paths as walked, so a gate scoped to the
+/// canonical path saw nothing and passed.
+#[cfg(unix)]
+#[test]
+fn fail_on_gates_a_tree_scanned_through_a_symlink() {
+    let sb = Sandbox::new("failon-symlink");
+    let real = sb.base.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(real.join("leak.env"), SECRET_LINE).unwrap();
+    let link = sb.base.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let out = exfil(
+        &sb.store,
+        &["scan", link.to_str().unwrap(), "--fail-on", "critical"],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+}

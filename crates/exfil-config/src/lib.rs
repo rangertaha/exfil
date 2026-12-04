@@ -357,10 +357,12 @@ mod tests {
         assert!(err.to_string().contains("regex"), "{err}");
     }
 
+    // `dirs` honors XDG_CONFIG_HOME only on Linux and the BSDs; macOS and
+    // Windows take the config dir from the OS, which a test can't redirect.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn first_run_writes_default_into_config_dir() {
         // Point the config dir at a temp location so the real one is untouched.
-        // (`dirs` honors XDG_CONFIG_HOME on Linux.)
         let home = tmp("xdg-home");
         let _ = std::fs::remove_dir_all(&home);
         std::env::set_var("XDG_CONFIG_HOME", &home);

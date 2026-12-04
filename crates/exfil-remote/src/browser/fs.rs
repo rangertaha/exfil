@@ -205,18 +205,23 @@ impl BrowserFs {
             maps: Vec::new(),
             notes,
         };
-        let result = {
+        let (result, interrupted) = {
             let _running = super::Running::start();
             tokio::select! {
-                result = crawl.pages(&browser, seed, max_pages.max(1), max_depth) => result,
-                // Ctrl-C: stop here, but still close Chrome properly below,
-                // so it and its profile are not left behind.
-                _ = super::interrupted() => Err(anyhow::anyhow!("interrupted")),
+                result = crawl.pages(&browser, seed, max_pages.max(1), max_depth) => (result, false),
+                // Ctrl-C: stop here, but still end Chrome below, so it and
+                // its profile are not left behind.
+                _ = super::interrupted() => (Err(anyhow::anyhow!("interrupted")), true),
             }
         };
-        shut_down(&mut browser).await;
+        if interrupted {
+            // The user is waiting: no polite close, just end it.
+            kill(&mut browser).await;
+        } else {
+            shut_down(&mut browser).await;
+        }
         events.abort();
-        drop(profile); // only once Chrome is gone
+        remove_profile(profile).await; // only once Chrome is gone
         result?;
 
         fetch_maps(&crawl.client, &crawl.maps, &limits, &mut crawl.cap).await;
@@ -279,10 +284,16 @@ async fn launch(
         .into_iter()
         .map(|a| a.trim_start_matches("--").to_string())
         .collect();
+    // Chrome's own temp files (`com.google.Chrome.*`) go inside the profile
+    // too, so they are removed with it even when Chrome is killed.
+    let tmp = profile.join("tmp");
+    std::fs::create_dir_all(&tmp).context("create Chrome's temp directory")?;
+    let tmp = tmp.display().to_string();
     let config = BrowserConfig::builder()
         .chrome_executable(chrome)
         .with_head() // `--headless` comes from launch_args
         .user_data_dir(profile)
+        .envs([("TMPDIR", &tmp), ("TMP", &tmp), ("TEMP", &tmp)])
         .args(args)
         .launch_timeout(Duration::from_secs(30))
         .request_timeout(limits.page_timeout)
@@ -301,8 +312,27 @@ async fn shut_down(browser: &mut Browser) {
         .await
         .is_err()
     {
-        let _ = browser.kill().await;
-        let _ = tokio::time::timeout(Duration::from_secs(5), browser.wait()).await;
+        kill(browser).await;
+    }
+}
+
+async fn kill(browser: &mut Browser) {
+    let _ = browser.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), browser.wait()).await;
+}
+
+/// Delete Chrome's profile. Its helper processes (crash handler, zygote)
+/// can outlive the main process by a moment and keep writing into it, so
+/// one `remove_dir_all` may fail; try for a few seconds.
+async fn remove_profile(profile: tempfile::TempDir) {
+    let dir = profile.keep();
+    for _ in 0..30 {
+        match std::fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            _ => return,
+        }
     }
 }
 

@@ -239,7 +239,7 @@ impl Unchecked {
 pub async fn unchecked_lockfiles(
     store: &Store,
     config: Option<&Path>,
-    scope: Option<&str>,
+    scope: Option<&[String]>,
 ) -> Result<Unchecked> {
     use exfil_scan::vuln::scanner::{RULE_DATA_MISSING, RULE_OS_UNCHECKED};
     use exfil_scan::vuln::Ecosystem;
@@ -257,7 +257,7 @@ pub async fn unchecked_lockfiles(
     );
     for m in found {
         let wanted = m.rule == RULE_DATA_MISSING || m.rule == RULE_OS_UNCHECKED;
-        if !wanted || !scope.is_none_or(|root| under(&m.path, root)) {
+        if !wanted || !scope.is_none_or(|roots| under_any(&m.path, roots)) {
             continue;
         }
         if out.lockfiles.contains(&m.path) {
@@ -291,6 +291,30 @@ pub async fn unchecked_lockfiles(
         .sort_unstable_by_key(|u| (u != "osv://all", u.clone()));
     out.updates.dedup();
     Ok(out)
+}
+
+/// The forms a scanned tree's paths can be stored under: as given, made
+/// absolute, and canonical.
+///
+/// A finding keeps the path as the walk reached it, while a scope built only
+/// from the canonical path misses every finding reached through a symlink,
+/// which on macOS is every temp dir (`/var` → `/private/var`), and on Windows
+/// any path with a short name (`RUNNER~1`) or without the `\\?\` prefix.
+pub fn scope_forms(path: &Path) -> Vec<String> {
+    let mut forms = vec![path.display().to_string()];
+    if let Ok(abs) = std::path::absolute(path) {
+        forms.push(abs.display().to_string());
+    }
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        forms.push(canonical.display().to_string());
+    }
+    forms.dedup();
+    forms
+}
+
+/// Whether finding path `path` lies inside any of `roots`.
+pub fn under_any(path: &str, roots: &[String]) -> bool {
+    roots.iter().any(|root| under(path, root))
 }
 
 /// Whether finding path `path` lies inside directory `root` (whole path
@@ -521,7 +545,7 @@ mod tests {
         )
         .await;
 
-        let one = unchecked_lockfiles(&store, Some(&cfg), Some("img@sha256:1"))
+        let one = unchecked_lockfiles(&store, Some(&cfg), Some(&["img@sha256:1".to_string()]))
             .await
             .unwrap();
         assert_eq!(one.lockfiles, ["img@sha256:1!/var/lib/dpkg/status"]);
@@ -536,7 +560,7 @@ mod tests {
             "run: exfil dataset update osv://all and osv://ubuntu"
         );
 
-        let os = unchecked_lockfiles(&store, Some(&cfg), Some("img2@sha256:2"))
+        let os = unchecked_lockfiles(&store, Some(&cfg), Some(&["img2@sha256:2".to_string()]))
             .await
             .unwrap();
         assert_eq!(
