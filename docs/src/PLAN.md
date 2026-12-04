@@ -270,6 +270,14 @@ release.
 - **Plugin orchestration** — evaluate a pipeline/DAG model where plugins
   declare inputs/outputs (bytes, AST, graph records) and the engine schedules
   them in dependency order; see discussion in session notes.
+- **Remote package targets** — scan a published package by name without
+  downloading it by hand: `npm://lodash@4.17.15`, `pypi://requests==2.31.0`,
+  `crates://serde@1.0.200` (and Maven, NuGet, RubyGems…). Fetch the artifact
+  from its registry, then scan it like an archive. Same fetch-then-scan shape
+  as the `image://` target.
+- **Remote code repository targets** — `git://`/`github://` (and GitLab,
+  Bitbucket) targets that clone a repository and scan it, including **secrets
+  in git history** (committed then deleted), which a working-tree scan misses.
 
 ## Resolved
 
