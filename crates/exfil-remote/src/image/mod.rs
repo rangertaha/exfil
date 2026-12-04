@@ -6,3 +6,8 @@
 //!   layers deleted (still in the image, still extractable).
 
 pub mod layers;
+pub mod auth;
+pub mod reference;
+pub mod registry;
+#[cfg(any(test, feature = "testreg"))]
+pub mod testreg;
