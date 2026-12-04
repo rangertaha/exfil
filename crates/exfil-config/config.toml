@@ -73,9 +73,19 @@
 # checked against a local copy of the OSV.dev database — download it with
 # `exfil dataset update osv://all` (see the [[update]] entry below). Scans
 # never go online. Data older than `max-age` gets a warning.
+# Container images (`exfil scan image://REF`) also have their OS packages
+# (dpkg, apk, rpm) checked against the distro's advisories. `ignore-unfixed`
+# leaves out vulnerabilities with no fixed version yet (as --ignore-unfixed).
 # [plugins.vuln]
 # enabled = true
 # max-age = "7d"
+# ignore-unfixed = false
+
+# Container images pulled by `exfil scan image://REF`. Layers are cached
+# under the catalog's images/ directory (`exfil dataset prune-images` empties
+# it); an image whose layers would take more than `max-size` is refused.
+# [plugins.image]
+# max-size = "10GiB"
 
 # ── Datasets to download ─────────────────────────────────────────────────────
 # `exfil pull` with no argument (re)downloads every [[update]] entry. The
@@ -85,11 +95,13 @@ name = "security"
 ref = "builtin://security"
 
 # OSV.dev vulnerability data for npm, PyPI, crates.io, Go, RubyGems and
-# Packagist (several hundred MB in total, from
+# Packagist, plus Debian, Alpine, Rocky Linux, AlmaLinux and Red Hat for
+# image scans (several hundred MB in total, from
 # osv-vulnerabilities.storage.googleapis.com). Uncomment to have
 # `exfil dataset update` fetch it; once enabled (or once any OSV data has been
 # downloaded), `exfil scan --fail-on` fails when a lockfile could not be
-# checked. Use `osv://npm` etc. for a single ecosystem.
+# checked. Use `osv://npm` etc. for a single ecosystem; Ubuntu is large and
+# opt-in: add a second entry with `osv://ubuntu`.
 # [[update]]
 # name = "osv"
 # ref = "osv://all"

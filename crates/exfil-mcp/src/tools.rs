@@ -167,6 +167,11 @@ const TOOLS: &[Tool] = &[
             ("max_depth", "integer", "max link depth when crawling"),
             ("driver", "string", "WebDriver URL to render JS-heavy pages"),
             (
+                "platform",
+                "string",
+                "os/arch[/variant] to pull from a multi-platform image:// target",
+            ),
+            (
                 "ignore_unfixed",
                 "boolean",
                 "leave out vulnerabilities with no fixed version yet",
@@ -423,12 +428,14 @@ pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<Str
         "scan" => {
             let ports = text("ports");
             let driver = text("driver");
+            let platform = text("platform");
             let opts = Options {
                 ports: (!ports.is_empty()).then_some(ports),
                 max_pages: number("max_pages"),
                 max_depth: number("max_depth"),
                 driver: (!driver.is_empty()).then_some(driver),
                 top_ports: 100,
+                platform: (!platform.is_empty()).then_some(platform),
             };
             let raw = text("budget");
             let budget = if raw.is_empty() {

@@ -267,8 +267,12 @@ pub async fn scan(
     let target = target::parse(Some(spec), opts)?;
     // Always redacting: an agent surface hands findings to a model and into a
     // transcript, which is the last place a live credential should travel.
-    let built =
-        build_pipeline(ctx.config(), exfil_core::SnippetPolicy::Redact, ignore_unfixed).await?;
+    let built = build_pipeline(
+        ctx.config(),
+        exfil_core::SnippetPolicy::Redact,
+        ignore_unfixed,
+    )
+    .await?;
     let store = ctx.findings().await?;
     // A local walk must exclude the store itself; remote targets have no
     // directory to skip.
@@ -292,7 +296,7 @@ pub async fn scan(
 
     let ignored_budget = budget.is_some() && !target.honors_plan();
     // The tree whose stored findings this scan speaks for (local paths only).
-    let scope = match &target {
+    let mut scope = match &target {
         Target::Path(p) => Some(
             std::fs::canonicalize(p)
                 .unwrap_or_else(|_| p.clone())
@@ -301,7 +305,24 @@ pub async fn scan(
         ),
         _ => None,
     };
-    let outcome = target::run(target, &built.pipeline, &store, skip, None, None, &plan).await?;
+    let env = target::RunEnv {
+        config: ctx.config().map(std::path::Path::to_path_buf),
+        ignore_unfixed,
+    };
+    let outcome = target::run(
+        target,
+        &built.pipeline,
+        &store,
+        skip,
+        None,
+        None,
+        &plan,
+        &env,
+    )
+    .await?;
+    if let Some(root) = &outcome.scope {
+        scope = Some(root.clone());
+    }
     let s = &outcome.summary;
     let mut out = format!(
         "scanned {} {} ({} unchanged): {} matches, {} unreadable ({})",
@@ -328,6 +349,10 @@ pub async fn scan(
             s.skipped,
         ));
     }
+    for note in &outcome.notes {
+        out.push('\n');
+        out.push_str(note);
+    }
     if ignored_budget {
         out.push_str(
             "\nNOTE: budget ignored — it applies only to a local path scan. \
@@ -343,7 +368,9 @@ pub async fn scan(
              for known vulnerabilities ({}) \u{2014} {}.",
             unchecked.lockfiles.len(),
             unchecked.ecosystems.join(", "),
-            unchecked.remedy().replace("run: exfil dataset update", "run the pull tool with")
+            unchecked
+                .remedy()
+                .replace("run: exfil dataset update", "run the pull tool with")
         ));
     }
     for line in exfil_engine::setup::stale_vuln_warnings(ctx.config()) {

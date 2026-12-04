@@ -67,7 +67,8 @@ fn config_files() -> Vec<PathBuf> {
     match std::env::var_os("DOCKER_CONFIG") {
         Some(dir) => out.push(PathBuf::from(dir).join("config.json")),
         None => {
-            if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+            {
                 out.push(PathBuf::from(home).join(".docker").join("config.json"));
             }
         }
@@ -81,7 +82,9 @@ fn config_files() -> Vec<PathBuf> {
 /// `base64(user:pass)` → `(user, pass)`.
 fn decode_auth(auth: &str) -> Option<Credentials> {
     use base64::Engine;
-    let raw = base64::engine::general_purpose::STANDARD.decode(auth.trim()).ok()?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(auth.trim())
+        .ok()?;
     let text = String::from_utf8(raw).ok()?;
     let (user, pass) = text.split_once(':')?;
     Some((user.to_string(), pass.to_string()))
@@ -99,7 +102,11 @@ fn run_helper(name: &str, server: &str) -> Option<Credentials> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    child.stdin.take()?.write_all(format!("{server}\n").as_bytes()).ok()?;
+    child
+        .stdin
+        .take()?
+        .write_all(format!("{server}\n").as_bytes())
+        .ok()?;
     let out = child.wait_with_output().ok()?;
     if !out.status.success() {
         return None;
@@ -121,7 +128,10 @@ mod tests {
 
     fn with_env<T>(vars: &[(&str, &std::path::Path)], f: impl FnOnce() -> T) -> T {
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        let saved: Vec<_> = vars.iter().map(|(k, _)| (*k, std::env::var_os(k))).collect();
+        let saved: Vec<_> = vars
+            .iter()
+            .map(|(k, _)| (*k, std::env::var_os(k)))
+            .collect();
         for (k, v) in vars {
             // SAFETY-free: set_var is safe in edition 2021; serialised by ENV.
             std::env::set_var(k, v);
@@ -146,14 +156,23 @@ mod tests {
         )
         .unwrap();
         let empty = tempfile::tempdir().unwrap();
-        with_env(&[("DOCKER_CONFIG", dir.path()), ("XDG_RUNTIME_DIR", empty.path())], || {
-            assert_eq!(
-                credentials_for("ghcr.io").unwrap(),
-                (Some(("user".into(), "pass".into())), None)
-            );
-            assert_eq!(credentials_for("docker.io").unwrap().0, Some(("hub".into(), "hub".into())));
-            assert_eq!(credentials_for("quay.io").unwrap(), (None, None));
-        });
+        with_env(
+            &[
+                ("DOCKER_CONFIG", dir.path()),
+                ("XDG_RUNTIME_DIR", empty.path()),
+            ],
+            || {
+                assert_eq!(
+                    credentials_for("ghcr.io").unwrap(),
+                    (Some(("user".into(), "pass".into())), None)
+                );
+                assert_eq!(
+                    credentials_for("docker.io").unwrap().0,
+                    Some(("hub".into(), "hub".into()))
+                );
+                assert_eq!(credentials_for("quay.io").unwrap(), (None, None));
+            },
+        );
     }
 
     #[test]
@@ -172,7 +191,11 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap_or_default());
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
         let path = std::path::PathBuf::from(path);
         with_env(&[("DOCKER_CONFIG", dir.path()), ("PATH", &path)], || {
             assert_eq!(

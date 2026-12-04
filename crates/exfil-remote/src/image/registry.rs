@@ -29,12 +29,21 @@ pub struct Pulled {
 
 /// Pull `r` for `platform`, caching layers under `cache_dir`; refuses before
 /// downloading anything when the layers total more than `max_bytes`.
-pub async fn pull(r: &Reference, platform: &Platform, cache_dir: &Path, max_bytes: u64) -> Result<Pulled> {
+pub async fn pull(
+    r: &Reference,
+    platform: &Platform,
+    cache_dir: &Path,
+    max_bytes: u64,
+) -> Result<Pulled> {
     let (creds, helper_used) = super::auth::credentials_for(&r.registry)?;
     let mut client = Client::new(r, creds)?;
 
     // The tag (or digest) may name an index of per-platform manifests.
-    let wanted = r.digest.clone().or_else(|| r.tag.clone()).unwrap_or_else(|| "latest".into());
+    let wanted = r
+        .digest
+        .clone()
+        .or_else(|| r.tag.clone())
+        .unwrap_or_else(|| "latest".into());
     let (mut body, mut media) = client.manifest(&wanted).await?;
     let mut doc: Value = serde_json::from_slice(&body).context("manifest is not JSON")?;
     let mut digest = r
@@ -42,7 +51,8 @@ pub async fn pull(r: &Reference, platform: &Platform, cache_dir: &Path, max_byte
         .clone()
         .filter(|_| !is_index(&doc, &media))
         .unwrap_or_else(|| sha256_of(&body));
-    if doc.get("schemaVersion").and_then(Value::as_u64) == Some(1) || media.starts_with("application/vnd.docker.distribution.manifest.v1")
+    if doc.get("schemaVersion").and_then(Value::as_u64) == Some(1)
+        || media.starts_with("application/vnd.docker.distribution.manifest.v1")
     {
         bail!("schema 1 manifests are not supported (re-push the image with a current Docker)");
     }
@@ -54,7 +64,11 @@ pub async fn pull(r: &Reference, platform: &Platform, cache_dir: &Path, max_byte
             .unwrap_or_default();
         let matches = |e: &Value, p: &Platform| {
             let pl = e.get("platform");
-            let field = |k: &str| pl.and_then(|v| v.get(k)).and_then(Value::as_str).unwrap_or("");
+            let field = |k: &str| {
+                pl.and_then(|v| v.get(k))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            };
             field("os") == p.os
                 && field("architecture") == p.arch
                 && p.variant.as_deref().is_none_or(|v| field("variant") == v)
@@ -103,7 +117,11 @@ pub async fn pull(r: &Reference, platform: &Platform, cache_dir: &Path, max_byte
         .context("manifest has no layers")?
         .iter()
         .map(|l| {
-            let d = l.get("digest").and_then(Value::as_str).unwrap_or_default().to_string();
+            let d = l
+                .get("digest")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
             let size = l.get("size").and_then(Value::as_u64).unwrap_or(0);
             (d, size)
         })
@@ -229,7 +247,9 @@ impl Client {
             };
             let resp = req.send().await.with_context(|| format!("GET {url}"))?;
             if resp.status() != reqwest::StatusCode::UNAUTHORIZED || attempt == 1 {
-                return resp.error_for_status().with_context(|| format!("GET {url}"));
+                return resp
+                    .error_for_status()
+                    .with_context(|| format!("GET {url}"));
             }
             let challenge = resp
                 .headers()
@@ -407,7 +427,12 @@ mod tests {
     }
 
     fn opts(images: Vec<Image>) -> Options {
-        Options { repo: "test".into(), tag: "1".into(), images, ..Options::default() }
+        Options {
+            repo: "test".into(),
+            tag: "1".into(),
+            images,
+            ..Options::default()
+        }
     }
 
     fn reference(reg: &Registry) -> Reference {
@@ -422,7 +447,9 @@ mod tests {
     async fn pulls_gzip_and_zstd_layers_with_history() {
         let reg = Registry::start(opts(vec![image("amd64")]));
         let cache = tempfile::tempdir().unwrap();
-        let p = pull(&reference(&reg), &amd64(), cache.path(), 1 << 30).await.unwrap();
+        let p = pull(&reference(&reg), &amd64(), cache.path(), 1 << 30)
+            .await
+            .unwrap();
         assert_eq!(p.layers.len(), 2);
         assert!(p.digest.starts_with("sha256:"));
         assert_eq!(p.history, ["ADD rootfs /", "COPY run.sh /app/"]);
@@ -433,15 +460,22 @@ mod tests {
         assert_eq!(s, "amd64");
         // A second pull reuses the cache: no blob requests.
         let before = reg.blob_requests.load(Ordering::SeqCst);
-        pull(&reference(&reg), &amd64(), cache.path(), 1 << 30).await.unwrap();
+        pull(&reference(&reg), &amd64(), cache.path(), 1 << 30)
+            .await
+            .unwrap();
         assert_eq!(reg.blob_requests.load(Ordering::SeqCst), before);
     }
 
     #[tokio::test]
     async fn bearer_token_auth_is_negotiated() {
-        let reg = Registry::start(Options { bearer: true, ..opts(vec![image("amd64")]) });
+        let reg = Registry::start(Options {
+            bearer: true,
+            ..opts(vec![image("amd64")])
+        });
         let cache = tempfile::tempdir().unwrap();
-        pull(&reference(&reg), &amd64(), cache.path(), 1 << 30).await.unwrap();
+        pull(&reference(&reg), &amd64(), cache.path(), 1 << 30)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -449,27 +483,46 @@ mod tests {
         let reg = Registry::start(opts(vec![image("amd64"), image("arm64")]));
         let cache = tempfile::tempdir().unwrap();
         let arm = Platform::parse("linux/arm64").unwrap();
-        let p = pull(&reference(&reg), &arm, cache.path(), 1 << 30).await.unwrap();
+        let p = pull(&reference(&reg), &arm, cache.path(), 1 << 30)
+            .await
+            .unwrap();
         let mut a = tar::Archive::new(std::fs::File::open(&p.layers[1]).unwrap());
         let mut e = a.entries().unwrap().next().unwrap().unwrap();
         let mut s = String::new();
         std::io::Read::read_to_string(&mut e, &mut s).unwrap();
         assert_eq!(s, "arm64");
-        let err = pull(&reference(&reg), &Platform::parse("linux/s390x").unwrap(), cache.path(), 1 << 30)
-            .await
-            .unwrap_err();
+        let err = pull(
+            &reference(&reg),
+            &Platform::parse("linux/s390x").unwrap(),
+            cache.path(),
+            1 << 30,
+        )
+        .await
+        .unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains("linux/amd64") && msg.contains("linux/arm64"), "{msg}");
+        assert!(
+            msg.contains("linux/amd64") && msg.contains("linux/arm64"),
+            "{msg}"
+        );
     }
 
     #[tokio::test]
     async fn a_corrupt_blob_is_rejected_and_not_cached() {
-        let reg = Registry::start(Options { corrupt_blobs: true, ..opts(vec![image("amd64")]) });
+        let reg = Registry::start(Options {
+            corrupt_blobs: true,
+            ..opts(vec![image("amd64")])
+        });
         let cache = tempfile::tempdir().unwrap();
-        let err = pull(&reference(&reg), &amd64(), cache.path(), 1 << 30).await.unwrap_err();
+        let err = pull(&reference(&reg), &amd64(), cache.path(), 1 << 30)
+            .await
+            .unwrap_err();
         assert!(format!("{err:#}").contains("digest mismatch"), "{err:#}");
         let tars = std::fs::read_dir(cache.path())
-            .map(|d| d.filter_map(|e| e.ok()).filter(|e| e.path().extension().is_some_and(|x| x == "tar")).count())
+            .map(|d| {
+                d.filter_map(|e| e.ok())
+                    .filter(|e| e.path().extension().is_some_and(|x| x == "tar"))
+                    .count()
+            })
             .unwrap_or(0);
         assert_eq!(tars, 0);
     }
@@ -484,15 +537,22 @@ mod tests {
             ..opts(vec![img])
         });
         let cache = tempfile::tempdir().unwrap();
-        pull(&reference(&reg), &amd64(), cache.path(), 1 << 30).await.unwrap();
-        assert!(!store.saw_auth.load(Ordering::SeqCst), "Authorization leaked to blob storage");
+        pull(&reference(&reg), &amd64(), cache.path(), 1 << 30)
+            .await
+            .unwrap();
+        assert!(
+            !store.saw_auth.load(Ordering::SeqCst),
+            "Authorization leaked to blob storage"
+        );
     }
 
     #[tokio::test]
     async fn an_image_over_the_size_limit_downloads_nothing() {
         let reg = Registry::start(opts(vec![image("amd64")]));
         let cache = tempfile::tempdir().unwrap();
-        let err = pull(&reference(&reg), &amd64(), cache.path(), 10).await.unwrap_err();
+        let err = pull(&reference(&reg), &amd64(), cache.path(), 10)
+            .await
+            .unwrap_err();
         assert!(format!("{err:#}").contains("over the"), "{err:#}");
         assert_eq!(reg.blob_requests.load(Ordering::SeqCst), 0);
     }

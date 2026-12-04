@@ -310,11 +310,7 @@ impl VulnScanner {
             snippet: Snippet::describe(text),
             severity: Some(group_severity(g)),
             cwe: g.advisories.iter().find_map(|a| a.cwe.first().cloned()),
-            cve: Some(
-                g.cve
-                    .clone()
-                    .unwrap_or_else(|| g.advisories[0].id.clone()),
-            ),
+            cve: Some(g.cve.clone().unwrap_or_else(|| g.advisories[0].id.clone())),
         }
     }
 }
@@ -379,7 +375,12 @@ impl VulnScanner {
     }
 
     /// Match already-parsed OS `packages` of `release` against its index.
-    pub fn match_os(&self, db_path: &str, release: &OsRelease, packages: &[OsPackage]) -> Vec<Match> {
+    pub fn match_os(
+        &self,
+        db_path: &str,
+        release: &OsRelease,
+        packages: &[OsPackage],
+    ) -> Vec<Match> {
         let path = Path::new(db_path);
         let eco = release.eco;
         let index = match self.index(eco) {
@@ -395,7 +396,10 @@ impl VulnScanner {
         };
         // Debian, Ubuntu and Alpine publish per source package; the rpm
         // distributions per binary package.
-        let by_source = matches!(eco, Ecosystem::Debian | Ecosystem::Ubuntu | Ecosystem::Alpine);
+        let by_source = matches!(
+            eco,
+            Ecosystem::Debian | Ecosystem::Ubuntu | Ecosystem::Alpine
+        );
         let mut out = Vec::new();
         for pkg in packages {
             let (name, version) = if by_source {
@@ -785,7 +789,8 @@ mod tests {
         let m = scan(&s, "package-lock.json", &lock("4.17.15"));
         assert_eq!(m.len(), 1, "{m:?}");
         assert!(
-            m[0].snippet.contains("GHSA-p6mc-m468-83gw, RUSTSEC-2020-0001 (CVE-2020-8203)"),
+            m[0].snippet
+                .contains("GHSA-p6mc-m468-83gw, RUSTSEC-2020-0001 (CVE-2020-8203)"),
             "{}",
             m[0].snippet
         );
@@ -799,7 +804,13 @@ mod tests {
         assert!(scan(&s, "package-lock.json", &lock("4.17.15")).is_empty());
     }
 
-    fn os_adv(id: &str, cve: &str, fixed: Option<&str>, severity: Option<Severity>, cvss: Option<&str>) -> Advisory {
+    fn os_adv(
+        id: &str,
+        cve: &str,
+        fixed: Option<&str>,
+        severity: Option<Severity>,
+        cvss: Option<&str>,
+    ) -> Advisory {
         let mut events = vec![Event::Introduced("0".into())];
         if let Some(f) = fixed {
             events.push(Event::Fixed(f.into()));
@@ -811,7 +822,10 @@ mod tests {
             severity,
             cvss: cvss.map(Into::into),
             cwe: vec![],
-            ranges: vec![Range { kind: RangeKind::Ecosystem, events }],
+            ranges: vec![Range {
+                kind: RangeKind::Ecosystem,
+                events,
+            }],
             versions: vec![],
         }
     }
@@ -819,9 +833,16 @@ mod tests {
     fn os_index(dir: &Path, eco: Ecosystem, entries: Vec<(&str, Vec<Advisory>)>) {
         let index = Index {
             ecosystem: eco,
-            by_package: entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+            by_package: entries
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
         };
-        let meta = IndexMeta { ecosystem: eco.osv_name().into(), downloaded_unix: 1, advisories: 1 };
+        let meta = IndexMeta {
+            ecosystem: eco.osv_name().into(),
+            downloaded_unix: 1,
+            advisories: 1,
+        };
         write_index(dir, &index, &meta).unwrap();
     }
 
@@ -829,19 +850,38 @@ mod tests {
     const DB: &str = "img@sha256:1!/var/lib/dpkg/status";
 
     fn debian12() -> OsRelease {
-        OsRelease { eco: Ecosystem::Debian, release: "12".into(), pretty: "Debian 12".into() }
+        OsRelease {
+            eco: Ecosystem::Debian,
+            release: "12".into(),
+            pretty: "Debian 12".into(),
+        }
     }
 
     fn debian_scanner() -> (tempfile::TempDir, VulnScanner) {
         let dir = tempfile::tempdir().unwrap();
-        os_index(dir.path(), Ecosystem::Debian, vec![(
-            "12|openssl",
-            vec![
-                os_adv("DSA-5532-1", "CVE-2023-5363", Some("3.0.11-1~deb12u2"), None, None),
-                os_adv("DEBIAN-CVE-2023-5363", "CVE-2023-5363", Some("3.0.11-1~deb12u2"), None,
-                       Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N")),
-            ],
-        )]);
+        os_index(
+            dir.path(),
+            Ecosystem::Debian,
+            vec![(
+                "12|openssl",
+                vec![
+                    os_adv(
+                        "DSA-5532-1",
+                        "CVE-2023-5363",
+                        Some("3.0.11-1~deb12u2"),
+                        None,
+                        None,
+                    ),
+                    os_adv(
+                        "DEBIAN-CVE-2023-5363",
+                        "CVE-2023-5363",
+                        Some("3.0.11-1~deb12u2"),
+                        None,
+                        Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"),
+                    ),
+                ],
+            )],
+        );
         let s = VulnScanner::new(dir.path().to_path_buf());
         (dir, s)
     }
@@ -856,19 +896,37 @@ mod tests {
         assert!(m[0].snippet.contains(
             "libssl3 3.0.11-1~deb12u1 (source openssl) — DSA-5532-1, DEBIAN-CVE-2023-5363 (CVE-2023-5363)"
         ), "{}", m[0].snippet);
-        assert!(m[0].snippet.contains("fix: upgrade to 3.0.11-1~deb12u2 (apt-get install --only-upgrade libssl3)"), "{}", m[0].snippet);
+        assert!(
+            m[0].snippet.contains(
+                "fix: upgrade to 3.0.11-1~deb12u2 (apt-get install --only-upgrade libssl3)"
+            ),
+            "{}",
+            m[0].snippet
+        );
         let fixed = STATUS.replace("deb12u1", "deb12u2");
-        assert!(s.scan_os(DB, DbKind::Dpkg, Ok(&debian12()), fixed.as_bytes()).is_empty());
+        assert!(s
+            .scan_os(DB, DbKind::Dpkg, Ok(&debian12()), fixed.as_bytes())
+            .is_empty());
     }
 
     #[test]
     fn os_unrecognised_distro_is_reported_not_checked() {
         let (_d, s) = debian_scanner();
-        let m = s.scan_os(DB, DbKind::Dpkg, Err("unrecognised distribution: Fedora Linux 40"), STATUS.as_bytes());
+        let m = s.scan_os(
+            DB,
+            DbKind::Dpkg,
+            Err("unrecognised distribution: Fedora Linux 40"),
+            STATUS.as_bytes(),
+        );
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].rule, RULE_OS_UNCHECKED);
         assert!(m[0].snippet.contains("Fedora Linux 40"));
-        let m = s.scan_os("x!/var/lib/rpm/Packages", DbKind::RpmBdb, Ok(&debian12()), b"");
+        let m = s.scan_os(
+            "x!/var/lib/rpm/Packages",
+            DbKind::RpmBdb,
+            Ok(&debian12()),
+            b"",
+        );
         assert_eq!(m[0].rule, RULE_OS_UNCHECKED);
         assert!(m[0].snippet.contains("unsupported rpm database"));
     }
@@ -877,44 +935,102 @@ mod tests {
     fn os_missing_ubuntu_data_names_its_own_update() {
         let dir = tempfile::tempdir().unwrap();
         let s = VulnScanner::new(dir.path().to_path_buf());
-        let rel = OsRelease { eco: Ecosystem::Ubuntu, release: "22.04:LTS".into(), pretty: String::new() };
+        let rel = OsRelease {
+            eco: Ecosystem::Ubuntu,
+            release: "22.04:LTS".into(),
+            pretty: String::new(),
+        };
         let m = s.scan_os(DB, DbKind::Dpkg, Ok(&rel), STATUS.as_bytes());
         assert_eq!(m[0].rule, RULE_DATA_MISSING);
-        assert!(m[0].snippet.ends_with("exfil dataset update osv://ubuntu"), "{}", m[0].snippet);
+        assert!(
+            m[0].snippet.ends_with("exfil dataset update osv://ubuntu"),
+            "{}",
+            m[0].snippet
+        );
     }
 
     #[test]
     fn os_rocky_borrows_severity_from_red_hat() {
         let dir = tempfile::tempdir().unwrap();
-        os_index(dir.path(), Ecosystem::RockyLinux, vec![(
-            "9|openssl-libs",
-            vec![os_adv("RLSA-2024:0310", "CVE-2023-5363", Some("1:3.0.7-25.el9_3"), None, None)],
-        )]);
-        os_index(dir.path(), Ecosystem::RedHat, vec![(
-            "9|openssl",
-            vec![os_adv("RHSA-2024:0310", "CVE-2023-5363", Some("1:3.0.7-25.el9_3"), Some(Severity::High), None)],
-        )]);
+        os_index(
+            dir.path(),
+            Ecosystem::RockyLinux,
+            vec![(
+                "9|openssl-libs",
+                vec![os_adv(
+                    "RLSA-2024:0310",
+                    "CVE-2023-5363",
+                    Some("1:3.0.7-25.el9_3"),
+                    None,
+                    None,
+                )],
+            )],
+        );
+        os_index(
+            dir.path(),
+            Ecosystem::RedHat,
+            vec![(
+                "9|openssl",
+                vec![os_adv(
+                    "RHSA-2024:0310",
+                    "CVE-2023-5363",
+                    Some("1:3.0.7-25.el9_3"),
+                    Some(Severity::High),
+                    None,
+                )],
+            )],
+        );
         let s = VulnScanner::new(dir.path().to_path_buf());
-        let rel = OsRelease { eco: Ecosystem::RockyLinux, release: "9".into(), pretty: String::new() };
-        let pkgs = vec![OsPackage { name: "openssl-libs".into(), version: "1:3.0.7-24.el9".into(),
-            source: "openssl".into(), source_version: "1:3.0.7-24.el9".into(), line: 0 }];
+        let rel = OsRelease {
+            eco: Ecosystem::RockyLinux,
+            release: "9".into(),
+            pretty: String::new(),
+        };
+        let pkgs = vec![OsPackage {
+            name: "openssl-libs".into(),
+            version: "1:3.0.7-24.el9".into(),
+            source: "openssl".into(),
+            source_version: "1:3.0.7-24.el9".into(),
+            line: 0,
+        }];
         let m = s.match_os(DB, &rel, &pkgs);
         assert_eq!(m.len(), 1, "{m:?}");
         assert_eq!(m[0].severity, Some(Severity::High));
-        assert!(m[0].snippet.contains("dnf upgrade openssl-libs"), "{}", m[0].snippet);
+        assert!(
+            m[0].snippet.contains("dnf upgrade openssl-libs"),
+            "{}",
+            m[0].snippet
+        );
         assert_eq!(m[0].line, 1);
     }
 
     #[test]
     fn os_no_fix_says_no_fix_released_yet_unless_ignored() {
         let dir = tempfile::tempdir().unwrap();
-        os_index(dir.path(), Ecosystem::Debian, vec![(
-            "12|openssl", vec![os_adv("DEBIAN-CVE-2024-1", "CVE-2024-1", None, Some(Severity::Low), None)],
-        )]);
+        os_index(
+            dir.path(),
+            Ecosystem::Debian,
+            vec![(
+                "12|openssl",
+                vec![os_adv(
+                    "DEBIAN-CVE-2024-1",
+                    "CVE-2024-1",
+                    None,
+                    Some(Severity::Low),
+                    None,
+                )],
+            )],
+        );
         let s = VulnScanner::new(dir.path().to_path_buf());
         let m = s.scan_os(DB, DbKind::Dpkg, Ok(&debian12()), STATUS.as_bytes());
-        assert!(m[0].snippet.contains("no fix released yet"), "{}", m[0].snippet);
+        assert!(
+            m[0].snippet.contains("no fix released yet"),
+            "{}",
+            m[0].snippet
+        );
         let s = s.with_ignore_unfixed(true);
-        assert!(s.scan_os(DB, DbKind::Dpkg, Ok(&debian12()), STATUS.as_bytes()).is_empty());
+        assert!(s
+            .scan_os(DB, DbKind::Dpkg, Ok(&debian12()), STATUS.as_bytes())
+            .is_empty());
     }
 }

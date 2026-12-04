@@ -56,7 +56,13 @@ mod tests {
         let p = parse(db);
         assert_eq!(p.len(), 2);
         assert_eq!(
-            (p[0].name.as_str(), p[0].version.as_str(), p[0].source.as_str(), p[0].source_version.as_str(), p[0].line),
+            (
+                p[0].name.as_str(),
+                p[0].version.as_str(),
+                p[0].source.as_str(),
+                p[0].source_version.as_str(),
+                p[0].line
+            ),
             ("libcrypto3", "3.3.2-r0", "openssl", "3.3.2-r0", 2)
         );
         assert_eq!((p[1].source.as_str(), p[1].line), ("musl", 8));

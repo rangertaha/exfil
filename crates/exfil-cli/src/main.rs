@@ -200,6 +200,10 @@ enum Command {
         /// JavaScript-heavy, dynamic sites.
         #[arg(long, value_name = "URL")]
         driver: Option<String>,
+        /// The platform to pull from a multi-platform `image://` target
+        /// (`linux/arm64`, `linux/arm/v7`). Defaults to this machine's.
+        #[arg(long, value_name = "OS/ARCH[/VARIANT]")]
+        platform: Option<String>,
         /// Permit reaching remote systems (authorized testing only). Targets
         /// that leave this machine — `host:port` banners, a host/CIDR sweep,
         /// an `http(s)://` crawl — are refused without it, so a scan never
@@ -488,6 +492,9 @@ enum DatasetCmd {
         /// An `[[update]]` entry's name, or a source reference. Omit for all.
         target: Option<String>,
     },
+    /// Delete the cache of container image layers that `image://` scans
+    /// pulled, and print how much space that freed.
+    PruneImages,
 }
 
 #[tokio::main]
@@ -512,6 +519,7 @@ async fn main() -> Result<()> {
             target,
             ports,
             driver,
+            platform,
             active,
             passive,
             fail_on,
@@ -529,6 +537,7 @@ async fn main() -> Result<()> {
                 target,
                 ports,
                 driver.as_deref(),
+                platform,
                 explicit_scan_mode(active, passive),
                 fail_on,
                 budget,
@@ -871,6 +880,7 @@ async fn cmd_scan(
     spec: Option<String>,
     ports: Option<String>,
     driver: Option<&str>,
+    platform: Option<String>,
     mode: Option<ScanMode>,
     fail_on: Option<exfil_core::Severity>,
     budget: Option<exfil_engine::Budget>,
@@ -904,6 +914,7 @@ async fn cmd_scan(
         max_depth: Some(setting(config, "web", "max-depth", 2).await),
         driver: driver.map(String::from),
         top_ports: setting(config, "scan", "top-ports", 100).await as u16,
+        platform,
     };
     let target = target::parse(spec.as_deref(), &opts)?;
 
@@ -920,7 +931,9 @@ async fn cmd_scan(
     // this, a colon in the target string was enough to put exfil on the
     // network — `exfil scan example.com:22` looked like a typo for a path and
     // behaved like a port scan. `--active` has to be asked for, and
-    // `--passive` is how a CI job asserts it will never happen.
+    // `--passive` is how a CI job asserts it will never happen. An
+    // `image://` target reaches a registry too, but its scheme is already the
+    // explicit opt-in, so only `--passive` refuses it.
     let reaches_out = !matches!(target, Target::Path(_) | Target::Processes);
     if reaches_out {
         let what = spec.as_deref().unwrap_or("this target");
@@ -929,7 +942,7 @@ async fn cmd_scan(
         if mode == Some(ScanMode::Passive) {
             anyhow::bail!("--passive was given, but {what} is not local");
         }
-        if mode != Some(ScanMode::Active) {
+        if target.needs_active_flag() && mode != Some(ScanMode::Active) {
             anyhow::bail!(
                 "{what} would reach a remote system; pass --active to permit \
                  it (authorized testing only)"
@@ -970,7 +983,7 @@ async fn cmd_scan(
     let skip = matches!(target, Target::Path(_)).then_some(store_dir);
     // Captured before the run consumes `target`: the tree a `--fail-on` gate
     // is allowed to consider. `None` for targets with no directory to bound.
-    let gate_scope = match &target {
+    let mut gate_scope = match &target {
         Target::Path(p) => Some(
             std::fs::canonicalize(p)
                 .unwrap_or_else(|_| p.clone())
@@ -1062,12 +1075,31 @@ async fn cmd_scan(
 
     let (tx, rx) = std::sync::mpsc::channel();
     let renderer = progress::spawn(rx);
-    let result = target::run(target, &built.pipeline, &store, skip, Some(tx), mode, &plan).await;
+    let env = target::RunEnv {
+        config: config.map(std::path::Path::to_path_buf),
+        ignore_unfixed,
+    };
+    let result = target::run(
+        target,
+        &built.pipeline,
+        &store,
+        skip,
+        Some(tx),
+        mode,
+        &plan,
+        &env,
+    )
+    .await;
     // The scan dropped its sender, so the renderer is finishing; wait for it
     // before printing the summary under the (now final) progress bar. Joining
     // yields the per-severity counts of the matches it just streamed.
     let counts = renderer.join().unwrap_or_default();
     let outcome = result?;
+    // A target that names its own root (an image's `<ref>@<digest>`) is gated
+    // on exactly that, so findings from other tags of it do not count.
+    if let Some(scope) = &outcome.scope {
+        gate_scope = Some(scope.clone());
+    }
     println!("{}", summary_line(&outcome));
     print_tally(&counts);
     // A budgeted scan looked at part of the tree. Say so on its own line, in
@@ -1089,6 +1121,9 @@ async fn cmd_scan(
         hint("Run without `--budget` for full coverage.");
     }
     scan_hints(&outcome);
+    for note in &outcome.notes {
+        eprintln!("{note}");
+    }
 
     // Dependency vulnerability coverage. Read from the store, not from this
     // run: an unchanged lockfile is not re-read, but the note that it could
@@ -1193,6 +1228,7 @@ fn announce(target: &Target, swept: bool) {
             ..
         } => eprintln!("rendering {url} via WebDriver {driver}\u{2026}"),
         Target::Web { url, .. } => eprintln!("crawling {url}\u{2026}"),
+        Target::Image { reference, .. } => eprintln!("pulling {reference}\u{2026}"),
         _ => {}
     }
 }
@@ -1228,6 +1264,10 @@ fn summary_line(outcome: &target::Outcome) -> String {
             "crawled {} page(s): {} matches, {} unreadable ({mode})",
             s.files, s.matches, s.errors
         ),
+        Target::Image { .. } => format!(
+            "scanned {} image file(s): {} matches, {} unreadable ({mode})",
+            s.files, s.matches, s.errors
+        ),
     }
 }
 
@@ -1259,6 +1299,15 @@ fn cmd_sources() {
 
 /// Manage catalog datasets: list (default), show, add, or remove.
 async fn cmd_datasets(config: Option<&std::path::Path>, action: Option<DatasetCmd>) -> Result<()> {
+    // Pruning touches only the layer cache; it needs no catalog.
+    if matches!(action, Some(DatasetCmd::PruneImages)) {
+        let freed = exfil_remote::image::prune_cache()?;
+        println!(
+            "removed the image layer cache ({:.1} MiB freed)",
+            freed as f64 / (1u64 << 20) as f64
+        );
+        return Ok(());
+    }
     let catalog = open_catalog(config).await?;
 
     match action.unwrap_or(DatasetCmd::List) {
@@ -1309,6 +1358,7 @@ async fn cmd_datasets(config: Option<&std::path::Path>, action: Option<DatasetCm
             }
         }
         DatasetCmd::Update { target } => cmd_datasets_update(config, &catalog, target).await?,
+        DatasetCmd::PruneImages => unreachable!("handled before the catalog opens"),
     }
     Ok(())
 }
