@@ -36,7 +36,10 @@ impl Reference {
         // A tag is a `:` after the last `/` (a `:` before it is a port).
         let last_slash = name.rfind('/').map_or(0, |i| i + 1);
         let (name, tag) = match name[last_slash..].rfind(':') {
-            Some(i) => (&name[..last_slash + i], Some(name[last_slash + i + 1..].to_string())),
+            Some(i) => (
+                &name[..last_slash + i],
+                Some(name[last_slash + i + 1..].to_string()),
+            ),
             None => (name, None),
         };
         // The first component is a registry when it looks like a host.
@@ -88,7 +91,10 @@ impl Reference {
 
     /// `http` for a registry on this machine, `https` everywhere else.
     pub fn scheme(&self) -> &'static str {
-        let host = self.registry.rsplit_once(':').map_or(self.registry.as_str(), |(h, _)| h);
+        let host = self
+            .registry
+            .rsplit_once(':')
+            .map_or(self.registry.as_str(), |(h, _)| h);
         if host == "localhost" || host == "127.0.0.1" || host == "[::1]" {
             "http"
         } else {
@@ -171,7 +177,10 @@ mod tests {
     #[test]
     fn other_registries_digests_and_ports() {
         let r = Reference::parse("ghcr.io/o/a:1.4").unwrap();
-        assert_eq!((r.registry.as_str(), r.repository.as_str(), r.tag.as_deref()), ("ghcr.io", "o/a", Some("1.4")));
+        assert_eq!(
+            (r.registry.as_str(), r.repository.as_str(), r.tag.as_deref()),
+            ("ghcr.io", "o/a", Some("1.4"))
+        );
         let d = format!("sha256:{}", "a".repeat(64));
         let r = Reference::parse(&format!("localhost:5000/a@{d}")).unwrap();
         assert_eq!(r.registry, "localhost:5000");
@@ -179,7 +188,10 @@ mod tests {
         assert_eq!(r.tag, None);
         assert_eq!(r.display(), "localhost:5000/a");
         assert_eq!(r.scheme(), "http");
-        assert_eq!(Reference::parse("127.0.0.1:9/x/y:2").unwrap().scheme(), "http");
+        assert_eq!(
+            Reference::parse("127.0.0.1:9/x/y:2").unwrap().scheme(),
+            "http"
+        );
         assert!(Reference::parse("").is_err());
         assert!(Reference::parse("a@sha256:short").is_err());
     }
@@ -187,7 +199,10 @@ mod tests {
     #[test]
     fn platforms_parse_and_default_to_the_host() {
         let p = Platform::parse("linux/arm64/v8").unwrap();
-        assert_eq!((p.os.as_str(), p.arch.as_str(), p.variant.as_deref()), ("linux", "arm64", Some("v8")));
+        assert_eq!(
+            (p.os.as_str(), p.arch.as_str(), p.variant.as_deref()),
+            ("linux", "arm64", Some("v8"))
+        );
         assert!(Platform::parse("linux").is_err());
         let h = Platform::host();
         assert_eq!(h.os, "linux");

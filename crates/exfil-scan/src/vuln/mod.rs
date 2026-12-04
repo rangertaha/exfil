@@ -452,7 +452,10 @@ mod tests {
             assert_eq!(Ecosystem::from_osv_name(e.osv_name()), Some(e));
             assert_eq!(Ecosystem::from_ref(e.file_stem()), Some(e));
         }
-        assert_eq!(Ecosystem::from_ref("Rocky Linux"), Some(Ecosystem::RockyLinux));
+        assert_eq!(
+            Ecosystem::from_ref("Rocky Linux"),
+            Some(Ecosystem::RockyLinux)
+        );
         assert!(!Ecosystem::DEFAULT_UPDATE.contains(&Ecosystem::Ubuntu));
         assert_eq!(Ecosystem::Ubuntu.update_ref(), "osv://ubuntu");
         assert_eq!(Ecosystem::Npm.update_ref(), "osv://npm");

@@ -167,7 +167,10 @@ impl Registry {
             }));
             manifests.insert(
                 md,
-                ("application/vnd.oci.image.manifest.v1+json".into(), manifest),
+                (
+                    "application/vnd.oci.image.manifest.v1+json".into(),
+                    manifest,
+                ),
             );
         }
         let tagged = if opts.images.len() == 1 {
@@ -190,9 +193,10 @@ impl Registry {
         std::thread::spawn(move || {
             for req in s.incoming_requests() {
                 let url = req.url().to_string();
-                let authed = req.headers().iter().any(|h| {
-                    h.field.equiv("Authorization") && h.value.as_str() == "Bearer abc"
-                });
+                let authed = req
+                    .headers()
+                    .iter()
+                    .any(|h| h.field.equiv("Authorization") && h.value.as_str() == "Bearer abc");
                 if url.starts_with("/token") {
                     let _ = req.respond(tiny_http::Response::from_string(r#"{"token":"abc"}"#));
                     continue;

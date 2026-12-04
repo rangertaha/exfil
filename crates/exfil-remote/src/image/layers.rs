@@ -63,7 +63,11 @@ impl LayerIndex {
             };
             let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
             if name == ".wh..wh..opq" {
-                out.opaque.push(if dir.is_empty() { "/".into() } else { dir.to_string() });
+                out.opaque.push(if dir.is_empty() {
+                    "/".into()
+                } else {
+                    dir.to_string()
+                });
                 continue;
             }
             if let Some(gone) = name.strip_prefix(".wh.") {
@@ -72,7 +76,9 @@ impl LayerIndex {
             }
             let header = entry.header();
             match header.entry_type() {
-                tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => {
+                tar::EntryType::Regular
+                | tar::EntryType::Continuous
+                | tar::EntryType::GNUSparse => {
                     out.entries.push((
                         path,
                         Entry {
@@ -90,7 +96,12 @@ impl LayerIndex {
                         .unwrap_or_default();
                     out.entries.push((
                         path,
-                        Entry { layer, offset: 0, size: 0, kind: EntryKind::Symlink(target) },
+                        Entry {
+                            layer,
+                            offset: 0,
+                            size: 0,
+                            kind: EntryKind::Symlink(target),
+                        },
                     ));
                 }
                 tar::EntryType::Link => {
@@ -105,7 +116,13 @@ impl LayerIndex {
             }
         }
         for (path, target) in hardlinks {
-            if let Some(e) = out.entries.iter().rev().find(|(p, _)| *p == target).map(|(_, e)| e.clone()) {
+            if let Some(e) = out
+                .entries
+                .iter()
+                .rev()
+                .find(|(p, _)| *p == target)
+                .map(|(_, e)| e.clone())
+            {
                 out.entries.push((path, e));
             }
         }
@@ -126,10 +143,14 @@ impl View {
         let mut view = View::default();
         for (n, layer) in layers.into_iter().enumerate() {
             let by = n + 1; // 1-based layer doing the deleting
-            // Opaque directories and whiteouts apply to the layers *below*,
-            // so they run before this layer's own entries go in.
+                            // Opaque directories and whiteouts apply to the layers *below*,
+                            // so they run before this layer's own entries go in.
             for dir in &layer.opaque {
-                let prefix = if dir == "/" { "/".to_string() } else { format!("{dir}/") };
+                let prefix = if dir == "/" {
+                    "/".to_string()
+                } else {
+                    format!("{dir}/")
+                };
                 view.remove_where(|p| p.starts_with(&prefix), by);
             }
             for gone in &layer.whiteouts {
@@ -149,7 +170,12 @@ impl View {
 
     /// Move every final path matching `pred` to the earlier set.
     fn remove_where(&mut self, pred: impl Fn(&str) -> bool, by: usize) {
-        let gone: Vec<String> = self.final_view.keys().filter(|p| pred(p)).cloned().collect();
+        let gone: Vec<String> = self
+            .final_view
+            .keys()
+            .filter(|p| pred(p))
+            .cloned()
+            .collect();
         for p in gone {
             if let Some(e) = self.final_view.remove(&p) {
                 if e.kind == EntryKind::File {
@@ -208,7 +234,11 @@ impl View {
                             format!("{parent}/{target}")
                         };
                         let rest = comps[k + 1..].join("/");
-                        let next = if rest.is_empty() { joined } else { format!("{joined}/{rest}") };
+                        let next = if rest.is_empty() {
+                            joined
+                        } else {
+                            format!("{joined}/{rest}")
+                        };
                         path = normalize_within_root(&next);
                         continue 'restart;
                     }
@@ -405,9 +435,16 @@ mod tests {
         ]]);
         assert_eq!(read(&v, &t, "/etc/os-release").unwrap(), b"ID=debian");
         assert_eq!(read(&v, &t, "/lib/os-release").unwrap(), b"ID=debian");
-        assert!(v.resolve("/escape").is_none(), "no /etc/passwd in this image");
+        assert!(
+            v.resolve("/escape").is_none(),
+            "no /etc/passwd in this image"
+        );
         assert!(v.resolve("/loop1").is_none());
-        assert_eq!(finals(&v), ["/usr/lib/os-release"], "symlinks are not files to scan");
+        assert_eq!(
+            finals(&v),
+            ["/usr/lib/os-release"],
+            "symlinks are not files to scan"
+        );
     }
 
     #[test]

@@ -60,7 +60,11 @@ pub enum DbKind {
 
 /// The package database `path` is, judged by its path inside the image.
 pub fn db_kind(path: &str) -> Option<DbKind> {
-    let p = path.rsplit('!').next().unwrap_or(path).trim_start_matches('/');
+    let p = path
+        .rsplit('!')
+        .next()
+        .unwrap_or(path)
+        .trim_start_matches('/');
     if p == "var/lib/dpkg/status" {
         return Some(DbKind::Dpkg);
     }
@@ -94,14 +98,23 @@ mod tests {
 
     #[test]
     fn database_paths_are_recognised_inside_images() {
-        assert_eq!(db_kind("img@sha256:1!/var/lib/dpkg/status"), Some(DbKind::Dpkg));
+        assert_eq!(
+            db_kind("img@sha256:1!/var/lib/dpkg/status"),
+            Some(DbKind::Dpkg)
+        );
         assert_eq!(
             db_kind("img@sha256:1!/var/lib/dpkg/status.d/libssl3"),
             Some(DbKind::DpkgStatusD)
         );
-        assert_eq!(db_kind("img@sha256:1!/var/lib/dpkg/status.d/libssl3.md5sums"), None);
+        assert_eq!(
+            db_kind("img@sha256:1!/var/lib/dpkg/status.d/libssl3.md5sums"),
+            None
+        );
         assert_eq!(db_kind("/lib/apk/db/installed"), Some(DbKind::Apk));
-        assert_eq!(db_kind("x!/var/lib/rpm/rpmdb.sqlite"), Some(DbKind::RpmSqlite));
+        assert_eq!(
+            db_kind("x!/var/lib/rpm/rpmdb.sqlite"),
+            Some(DbKind::RpmSqlite)
+        );
         assert_eq!(db_kind("x!/var/lib/rpm/Packages"), Some(DbKind::RpmBdb));
         assert_eq!(db_kind("x!/etc/passwd"), None);
     }

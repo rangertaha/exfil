@@ -79,9 +79,9 @@ fn decode(blob: &[u8]) -> Option<Option<OsPackage>> {
         return Some(None);
     }
     let epoch = tags.get(&TAG_EPOCH).and_then(|&(ty, off)| {
-        (ty == TYPE_INT32).then(|| data.get(off..off + 4))?.map(|b| {
-            u32::from_be_bytes(b.try_into().unwrap_or_default())
-        })
+        (ty == TYPE_INT32)
+            .then(|| data.get(off..off + 4))?
+            .map(|b| u32::from_be_bytes(b.try_into().unwrap_or_default()))
     });
     let evr = match epoch {
         Some(e) if e > 0 => format!("{e}:{version}-{release}"),
@@ -147,10 +147,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rpmdb.sqlite");
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute("CREATE TABLE Packages (hnum INTEGER PRIMARY KEY, blob BLOB)", [])
-            .unwrap();
+        conn.execute(
+            "CREATE TABLE Packages (hnum INTEGER PRIMARY KEY, blob BLOB)",
+            [],
+        )
+        .unwrap();
         for b in blobs {
-            conn.execute("INSERT INTO Packages (blob) VALUES (?1)", [b]).unwrap();
+            conn.execute("INSERT INTO Packages (blob) VALUES (?1)", [b])
+                .unwrap();
         }
         drop(conn);
         std::fs::read(&path).unwrap()
@@ -179,10 +183,17 @@ mod tests {
         let p = parse_sqlite(&db(&[ssl, key, bash, vec![1, 2, 3]])).unwrap();
         assert_eq!(p.len(), 2, "{p:?}");
         assert_eq!(
-            (p[0].name.as_str(), p[0].version.as_str(), p[0].source.as_str()),
+            (
+                p[0].name.as_str(),
+                p[0].version.as_str(),
+                p[0].source.as_str()
+            ),
             ("openssl-libs", "1:3.0.7-24.el9", "openssl")
         );
-        assert_eq!((p[1].version.as_str(), p[1].source.as_str()), ("5.1.8-9.el9", "bash"));
+        assert_eq!(
+            (p[1].version.as_str(), p[1].source.as_str()),
+            ("5.1.8-9.el9", "bash")
+        );
     }
 
     #[test]

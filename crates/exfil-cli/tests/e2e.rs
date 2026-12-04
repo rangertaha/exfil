@@ -875,5 +875,200 @@ fn an_unknown_osv_ecosystem_is_a_command_error_listing_the_known_ones() {
     assert!(!out.status.success(), "a mistyped ecosystem must fail");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("unknown OSV ecosystem"), "{err}");
-    assert!(err.contains("ubuntu") && err.contains("rocky-linux"), "{err}");
+    assert!(
+        err.contains("ubuntu") && err.contains("rocky-linux"),
+        "{err}"
+    );
+}
+
+// ── Container images ─────────────────────────────────────────────────────────
+
+/// Run `exfil` with `cfg`, with registry credentials isolated: a developer's
+/// `~/.docker/config.json` must never decide how a test registry is reached.
+fn exfil_img(sb: &Journey, cfg: &std::path::Path, args: &[&str]) -> Output {
+    let docker = sb.base.join("docker");
+    std::fs::create_dir_all(&docker).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_exfil"))
+        .arg("--store")
+        .arg(&sb.store)
+        .arg("--config")
+        .arg(cfg)
+        .args(args)
+        .env("EXFIL_CATALOG_DIR", &sb.catalog)
+        .env("DOCKER_CONFIG", &docker)
+        .env("XDG_RUNTIME_DIR", &docker)
+        .output()
+        .expect("run exfil")
+}
+
+/// A fixture Debian index: openssl before 3.0.11-1~deb12u2 is vulnerable in
+/// Debian 12 (DSA-5532-1 / CVE-2023-5363).
+fn write_debian_index(sb: &Journey) {
+    use exfil_scan::vuln::{
+        os_key, write_index, Advisory, Ecosystem, Event, Index, IndexMeta, Range, RangeKind,
+    };
+    let index = Index {
+        ecosystem: Ecosystem::Debian,
+        by_package: std::collections::HashMap::from([(
+            os_key("12", "openssl"),
+            vec![Advisory {
+                id: "DSA-5532-1".into(),
+                aliases: vec!["CVE-2023-5363".into()],
+                summary: "openssl security update".into(),
+                severity: Some(exfil_core::Severity::High),
+                cvss: None,
+                cwe: vec![],
+                ranges: vec![Range {
+                    kind: RangeKind::Ecosystem,
+                    events: vec![
+                        Event::Introduced("0".into()),
+                        Event::Fixed("3.0.11-1~deb12u2".into()),
+                    ],
+                }],
+                versions: vec![],
+            }],
+        )]),
+    };
+    let meta = IndexMeta {
+        ecosystem: "Debian".into(),
+        downloaded_unix: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        advisories: 1,
+    };
+    write_index(&sb.catalog.join("osv"), &index, &meta).unwrap();
+}
+
+const DPKG_STATUS: &[u8] = b"Package: libssl3\nStatus: install ok installed\nVersion: 3.0.11-1~deb12u1\nSource: openssl (3.0.11-1~deb12u1)\nArchitecture: amd64\n\n";
+
+/// A two-layer image: layer 1 is a distro with a vulnerable libssl3 and an
+/// AWS key; layer 2 deletes the key (which stays in layer 1).
+fn image_registry(os_release: &'static [u8]) -> exfil_remote::image::testreg::Registry {
+    use exfil_remote::image::testreg::{Image, Layer, Options, Registry};
+    Registry::start(Options {
+        repo: "test".into(),
+        tag: "1".into(),
+        images: vec![Image {
+            os: "linux",
+            arch: "amd64",
+            layers: vec![
+                Layer::gz(&[
+                    ("etc/os-release", os_release),
+                    ("var/lib/dpkg/status", DPKG_STATUS),
+                    (
+                        "root/.aws/credentials",
+                        b"aws_access_key_id = AKIA0123456789ABCDEF\n",
+                    ),
+                ]),
+                Layer::gz(&[("root/.aws/.wh.credentials", b"")]),
+            ],
+            history: vec!["ADD rootfs.tar /", "RUN rm /root/.aws/credentials"],
+        }],
+        ..Options::default()
+    })
+}
+
+const DEBIAN_12: &[u8] =
+    b"ID=debian\nVERSION_ID=\"12\"\nPRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\n";
+
+#[test]
+fn an_image_from_a_registry_is_scanned_offline_for_os_packages_and_secrets() {
+    let j = Journey::new("image-scan");
+    let cfg = write_config(&j, true);
+    write_debian_index(&j);
+    let reg = image_registry(DEBIAN_12);
+    let spec = format!("image://{}/test:1", reg.addr);
+
+    let o = exfil_img(
+        &j,
+        &cfg,
+        &[
+            "scan",
+            &spec,
+            "--platform",
+            "linux/amd64",
+            "--fail-on",
+            "high",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(2), "{}\n{}", out(&o), err(&o));
+    let root = format!("{}/test:1@sha256:", reg.addr);
+    assert!(
+        err(&o).contains(&format!("image {root}")) && err(&o).contains("1 packages checked"),
+        "{}",
+        err(&o)
+    );
+
+    let v = exfil_img(&j, &cfg, &["search", "rule=vulnerable-dependency"]);
+    assert_eq!(finding_count(&out(&v)), 1, "{}", out(&v));
+    assert!(
+        out(&v).contains(&root) && out(&v).contains("!/var/lib/dpkg/status"),
+        "{}",
+        out(&v)
+    );
+
+    // The key itself is masked in the store, so look at every finding.
+    let s = exfil_img(&j, &cfg, &["search", ""]);
+    assert!(
+        out(&s).contains("!layer-1!/root/.aws/credentials"),
+        "{}",
+        out(&s)
+    );
+    assert!(out(&s).contains("deleted in layer 2"), "{}", out(&s));
+}
+
+#[test]
+fn an_unknown_distro_fails_the_gate_once_opted_in() {
+    let j = Journey::new("image-unknown-distro");
+    let cfg = write_config(&j, true);
+    write_debian_index(&j);
+    let reg = image_registry(b"ID=fedora\nVERSION_ID=40\nPRETTY_NAME=\"Fedora Linux 40\"\n");
+    let spec = format!("image://{}/test:1", reg.addr);
+
+    // Only the gate decides here: the AWS key is High, so gate on Critical.
+    let o = exfil_img(&j, &cfg, &["scan", &spec, "--fail-on", "critical"]);
+    assert_eq!(o.status.code(), Some(2), "{}\n{}", out(&o), err(&o));
+    assert!(err(&o).contains("OS packages"), "{}", err(&o));
+}
+
+#[test]
+fn image_scans_do_not_need_active_but_refuse_passive() {
+    let j = Journey::new("image-modes");
+    let cfg = write_config(&j, false);
+    let reg = image_registry(DEBIAN_12);
+    let spec = format!("image://{}/test:1", reg.addr);
+
+    let o = exfil_img(&j, &cfg, &["scan", &spec, "--passive"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("is not local"), "{}", err(&o));
+    assert_eq!(
+        reg.blob_requests.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    let o = exfil_img(&j, &cfg, &["scan", &spec]);
+    assert!(o.status.success(), "{}", err(&o));
+}
+
+#[test]
+fn prune_images_empties_the_layer_cache() {
+    let j = Journey::new("image-prune");
+    let cfg = write_config(&j, false);
+    let reg = image_registry(DEBIAN_12);
+    let spec = format!("image://{}/test:1", reg.addr);
+    let o = exfil_img(&j, &cfg, &["scan", &spec]);
+    assert!(o.status.success(), "{}", err(&o));
+    let cache = j.catalog.join("images");
+    assert!(cache
+        .join("blobs/sha256")
+        .read_dir()
+        .unwrap()
+        .next()
+        .is_some());
+
+    let p = exfil_img(&j, &cfg, &["dataset", "prune-images"]);
+    assert!(p.status.success(), "{}", err(&p));
+    assert!(out(&p).contains("freed"), "{}", out(&p));
+    assert!(!cache.exists() || cache.read_dir().unwrap().next().is_none());
 }

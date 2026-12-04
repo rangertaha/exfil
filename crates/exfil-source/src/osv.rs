@@ -87,7 +87,9 @@ struct OsvRange {
 /// `Red Hat:enterprise_linux:9::appstream` → `9` (EUS/AUS/E4S/SAP streams are
 /// dropped: their fixes are not available to a plain RHEL/UBI image).
 pub fn release_of(eco: Ecosystem, osv_ecosystem: &str) -> Option<String> {
-    let rest = osv_ecosystem.strip_prefix(eco.osv_name())?.strip_prefix(':')?;
+    let rest = osv_ecosystem
+        .strip_prefix(eco.osv_name())?
+        .strip_prefix(':')?;
     if rest.is_empty() {
         return None;
     }
@@ -219,8 +221,7 @@ pub fn parse_advisory(json: &[u8], eco: Ecosystem) -> Result<Vec<(String, Adviso
 /// document is skipped rather than failing the whole export; a download that
 /// is not a zip at all is an error.
 pub fn index_from_zip<R: Read + Seek>(reader: R, eco: Ecosystem) -> Result<(Index, usize)> {
-    let mut archive = zip::ZipArchive::new(reader)
-        .context("OSV download is not a zip archive")?;
+    let mut archive = zip::ZipArchive::new(reader).context("OSV download is not a zip archive")?;
     let mut by_package: HashMap<String, Vec<Advisory>> = HashMap::new();
     let mut advisories = 0;
     let mut buf = Vec::new();
@@ -403,7 +404,8 @@ mod tests {
             }
             w.finish().unwrap();
         }
-        let (index, advisories) = index_from_zip(std::io::Cursor::new(&zip_bytes), Ecosystem::Npm).unwrap();
+        let (index, advisories) =
+            index_from_zip(std::io::Cursor::new(&zip_bytes), Ecosystem::Npm).unwrap();
         assert_eq!(advisories, 3);
         assert_eq!(index.ecosystem, Ecosystem::Npm);
         assert_eq!(index.by_package["lodash"].len(), 2);
@@ -423,14 +425,17 @@ mod tests {
             w.write_all(GHSA.as_bytes()).unwrap();
             w.finish().unwrap();
         }
-        let (index, advisories) = index_from_zip(std::io::Cursor::new(&zip_bytes), Ecosystem::Npm).unwrap();
+        let (index, advisories) =
+            index_from_zip(std::io::Cursor::new(&zip_bytes), Ecosystem::Npm).unwrap();
         assert_eq!(advisories, 1);
         assert!(index.by_package.contains_key("lodash"));
     }
 
     #[test]
     fn a_non_zip_download_is_an_error() {
-        assert!(index_from_zip(std::io::Cursor::new(b"<html>error</html>"), Ecosystem::Npm).is_err());
+        assert!(
+            index_from_zip(std::io::Cursor::new(b"<html>error</html>"), Ecosystem::Npm).is_err()
+        );
     }
 
     #[test]
@@ -465,7 +470,10 @@ mod tests {
             release_of(Ecosystem::RedHat, "Red Hat:enterprise_linux:9::appstream").as_deref(),
             Some("9")
         );
-        assert_eq!(release_of(Ecosystem::RedHat, "Red Hat:rhel_eus:9.2::baseos"), None);
+        assert_eq!(
+            release_of(Ecosystem::RedHat, "Red Hat:rhel_eus:9.2::baseos"),
+            None
+        );
         assert_eq!(
             release_of(Ecosystem::Alpine, "Alpine:v3.20").as_deref(),
             Some("v3.20")

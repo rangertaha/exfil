@@ -947,17 +947,27 @@ pub async fn scan_remote(
             indicators: processed.indicators,
             contained_in: None,
         });
-        expand_into(&hash, processed.expanded, &host, pipeline, 1, &mut results, keyed);
+        expand_into(
+            &hash,
+            processed.expanded,
+            &host,
+            pipeline,
+            1,
+            &mut results,
+            keyed,
+        );
 
         let dependency_checks = fs.dependency_checks(&path);
         let note = fs.annotate(&path);
         for fr in &mut results {
             if !dependency_checks {
-                fr.matches.retain(|m| !DEPENDENCY_RULES.contains(&m.rule.as_str()));
+                fr.matches
+                    .retain(|m| !DEPENDENCY_RULES.contains(&m.rule.as_str()));
             }
             if let Some(note) = &note {
                 for m in &mut fr.matches {
-                    m.snippet = exfil_core::Snippet::describe(format!("{} — {note}", m.snippet.as_str()));
+                    m.snippet =
+                        exfil_core::Snippet::describe(format!("{} — {note}", m.snippet.as_str()));
                 }
             }
         }
@@ -1083,7 +1093,15 @@ fn process_file(
         indicators: processed.indicators,
         contained_in: None,
     });
-    expand_into(&hash, processed.expanded, host, pipeline, 1, &mut results, false);
+    expand_into(
+        &hash,
+        processed.expanded,
+        host,
+        pipeline,
+        1,
+        &mut results,
+        false,
+    );
 
     Ok(WalkOutcome::Scanned(results))
 }
@@ -1183,7 +1201,15 @@ fn expand_into(
             indicators: processed.indicators,
             contained_in: Some(container_hash.to_string()),
         });
-        expand_into(&hash, processed.expanded, host, pipeline, depth + 1, out, keyed);
+        expand_into(
+            &hash,
+            processed.expanded,
+            host,
+            pipeline,
+            depth + 1,
+            out,
+            keyed,
+        );
     }
 }
 
@@ -1634,7 +1660,10 @@ mod tests {
         ImageLikeFs {
             inner: MemoryFs {
                 host: host.into(),
-                files: files.iter().map(|(p, b)| (p.to_string(), b.to_vec())).collect(),
+                files: files
+                    .iter()
+                    .map(|(p, b)| (p.to_string(), b.to_vec()))
+                    .collect(),
             },
             note: None,
             leak_only: vec![],
@@ -1676,7 +1705,8 @@ mod tests {
         )
         .unwrap();
         let store = Store::open_findings(base.path()).await.unwrap();
-        let lock: &[u8] = br#"{"lockfileVersion":3,"packages":{"node_modules/x":{"version":"1.0.0"}}}"#;
+        let lock: &[u8] =
+            br#"{"lockfileVersion":3,"packages":{"node_modules/x":{"version":"1.0.0"}}}"#;
         let mut fs = image_fs(
             "img",
             &[
@@ -1702,12 +1732,18 @@ mod tests {
         )];
         scan_remote(&fs, "", &pipeline, &store, None).await.unwrap();
         let all = store.search_findings("").await.unwrap();
-        assert!(all.iter().all(|m| m.snippet.ends_with(" — layer 2: RUN echo")), "{all:?}");
+        assert!(
+            all.iter()
+                .all(|m| m.snippet.ends_with(" — layer 2: RUN echo")),
+            "{all:?}"
+        );
         assert!(
             !all.iter().any(|m| m.rule == "vulnerability-data-missing"),
             "dependency rules must not run on earlier-layer files: {all:?}"
         );
-        assert!(all.iter().any(|m| m.rule == "vulnerable-dependency" && m.cve.as_deref() == Some("CVE-1")));
+        assert!(all
+            .iter()
+            .any(|m| m.rule == "vulnerable-dependency" && m.cve.as_deref() == Some("CVE-1")));
         assert!(all.iter().any(|m| m.rule == "aws-access-key-id"));
     }
 

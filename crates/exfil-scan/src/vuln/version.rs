@@ -40,9 +40,7 @@ fn nonempty(v: &str) -> Option<&str> {
 fn compare_dpkg(a: &str, b: &str) -> Ordering {
     fn split(v: &str) -> (u64, &str, &str) {
         let (epoch, rest) = match v.split_once(':') {
-            Some((e, r)) if e.chars().all(|c| c.is_ascii_digit()) => {
-                (e.parse().unwrap_or(0), r)
-            }
+            Some((e, r)) if e.chars().all(|c| c.is_ascii_digit()) => (e.parse().unwrap_or(0), r),
             _ => (0, v),
         };
         match rest.rsplit_once('-') {
@@ -160,8 +158,12 @@ fn compare_apk(a: &str, b: &str) -> Ordering {
                 }
                 let name = &v[st..i];
                 let n = digits(s, &mut i);
-                let pre = ["alpha", "beta", "pre", "rc"].iter().position(|x| *x == name);
-                let post = ["cvs", "svn", "git", "hg", "p"].iter().position(|x| *x == name);
+                let pre = ["alpha", "beta", "pre", "rc"]
+                    .iter()
+                    .position(|x| *x == name);
+                let post = ["cvs", "svn", "git", "hg", "p"]
+                    .iter()
+                    .position(|x| *x == name);
                 match (pre, post) {
                     (Some(p), _) => out.push(Tok::PreSuffix(p as u8, n)),
                     (_, Some(p)) => out.push(Tok::PostSuffix(p as u8, n)),
@@ -203,9 +205,7 @@ fn compare_apk(a: &str, b: &str) -> Ordering {
 fn compare_rpm(a: &str, b: &str) -> Ordering {
     fn split(v: &str) -> (u64, &str, &str) {
         let (epoch, rest) = match v.split_once(':') {
-            Some((e, r)) if e.chars().all(|c| c.is_ascii_digit()) => {
-                (e.parse().unwrap_or(0), r)
-            }
+            Some((e, r)) if e.chars().all(|c| c.is_ascii_digit()) => (e.parse().unwrap_or(0), r),
             _ => (0, v),
         };
         match rest.rsplit_once('-') {
@@ -275,7 +275,11 @@ fn rpmvercmp(a: &str, b: &str) -> Ordering {
         let take = |s: &[u8], k: &mut usize| {
             let st = *k;
             while *k < s.len()
-                && if numeric { s[*k].is_ascii_digit() } else { s[*k].is_ascii_alphabetic() }
+                && if numeric {
+                    s[*k].is_ascii_digit()
+                } else {
+                    s[*k].is_ascii_alphabetic()
+                }
             {
                 *k += 1;
             }
@@ -285,7 +289,11 @@ fn rpmvercmp(a: &str, b: &str) -> Ordering {
         let sj = take(b, &mut j);
         if sj == j {
             // b's segment is of the other kind: numeric beats alphabetic.
-            return if numeric { Ordering::Greater } else { Ordering::Less };
+            return if numeric {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            };
         }
         let o = if numeric {
             cmp_digits(&a[si..i], &b[sj..j])

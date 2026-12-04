@@ -20,7 +20,10 @@ pub fn parse(text: &str) -> Vec<OsPackage> {
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
-        let s = cur.get_or_insert_with(|| Stanza { line: n, ..Stanza::default() });
+        let s = cur.get_or_insert_with(|| Stanza {
+            line: n,
+            ..Stanza::default()
+        });
         let value = value.trim().to_string();
         match key {
             "Package" => {
@@ -115,9 +118,15 @@ Version: 2.36-9+deb12u4
         assert_eq!(p[0].source_version, "3.0.11-1~deb12u1");
         assert_eq!(p[0].version, "3.0.11-1~deb12u1+b1");
         assert_eq!(p[0].line, 1);
-        assert_eq!((p[1].source.as_str(), p[1].source_version.as_str()), ("bash", "5.2.15-2+b2"));
+        assert_eq!(
+            (p[1].source.as_str(), p[1].source_version.as_str()),
+            ("bash", "5.2.15-2+b2")
+        );
         assert_eq!(p[1].line, 7);
-        assert_eq!((p[2].source.as_str(), p[2].source_version.as_str()), ("glibc", "2.36-9+deb12u4"));
+        assert_eq!(
+            (p[2].source.as_str(), p[2].source_version.as_str()),
+            ("glibc", "2.36-9+deb12u4")
+        );
     }
 
     #[test]

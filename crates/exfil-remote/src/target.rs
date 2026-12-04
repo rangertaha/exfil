@@ -47,6 +47,13 @@ pub enum Target {
         /// WebDriver server URL, to render JavaScript-heavy pages.
         driver: Option<String>,
     },
+    /// A container image pulled from its registry (`image://REF`).
+    Image {
+        /// The reference after `image://`, as typed.
+        reference: String,
+        /// `os/arch[/variant]` to pull from a multi-platform image.
+        platform: Option<String>,
+    },
 }
 
 /// Whether a target reaches a remote system (active) or stays local (passive).
@@ -73,8 +80,17 @@ impl Target {
     pub fn default_mode(&self) -> Mode {
         match self {
             Target::Path(_) | Target::Processes => Mode::Passive,
-            Target::Tcp(_) | Target::Web { .. } => Mode::Active,
+            Target::Tcp(_) | Target::Web { .. } | Target::Image { .. } => Mode::Active,
         }
+    }
+
+    /// Whether reaching out needs an explicit `--active`. Banner grabs,
+    /// sweeps and crawls do: a colon or a URL in a target string must never be
+    /// enough to put exfil on the network. An image pull does not: the
+    /// `image://` scheme is itself the explicit request, and fetching a
+    /// published image is a download, not a probe of someone else's system.
+    pub fn needs_active_flag(&self) -> bool {
+        matches!(self, Target::Tcp(_) | Target::Web { .. })
     }
 
     /// Whether a [`ScanPlan`](exfil_engine::ScanPlan) means anything for this
@@ -97,6 +113,7 @@ impl Target {
             Target::Processes => "processes",
             Target::Tcp(_) => "banner(s)",
             Target::Web { .. } => "page(s)",
+            Target::Image { .. } => "file(s)",
         }
     }
 }
@@ -120,6 +137,8 @@ pub struct Options {
     pub driver: Option<String>,
     /// How many ports `ports = "common"` expands to.
     pub top_ports: u16,
+    /// Platform (`os/arch[/variant]`) to pull when the target is an image.
+    pub platform: Option<String>,
 }
 
 /// Parse `spec` as one or more comma-separated `host:port` banner-grab
@@ -155,6 +174,12 @@ pub fn parse(spec: Option<&str>, opts: &Options) -> Result<Target> {
             usize::from(top_n),
         )?));
     }
+    if let Some(reference) = spec.strip_prefix("image://") {
+        return Ok(Target::Image {
+            reference: reference.to_string(),
+            platform: opts.platform.clone(),
+        });
+    }
     if spec.starts_with("http://") || spec.starts_with("https://") {
         return Ok(Target::Web {
             url: spec.to_string(),
@@ -181,6 +206,21 @@ pub struct Outcome {
     pub target: Target,
     /// Active or passive, after any caller override.
     pub mode: Mode,
+    /// The path prefix every finding of this run sits under, when it is not
+    /// the target as typed: an image's `<reference>@<digest>`.
+    pub scope: Option<String>,
+    /// Lines for the person running the scan: what was scanned and how.
+    pub notes: Vec<String>,
+}
+
+/// Settings a run reads beyond the pipeline: the config file (for plugin
+/// limits and vulnerability matching) and `--ignore-unfixed`.
+#[derive(Debug, Clone, Default)]
+pub struct RunEnv {
+    /// `--config`, when given.
+    pub config: Option<PathBuf>,
+    /// Leave out vulnerabilities with no fixed version.
+    pub ignore_unfixed: bool,
 }
 
 /// Run `target` through `pipeline`, persisting into `store`. `store_dir` is
@@ -191,6 +231,7 @@ pub struct Outcome {
 /// remote sources enumerate a bounded set they have already fetched — a crawl's
 /// pages, a sweep's banners — so there is nothing to rank or cut short; their
 /// equivalent knobs are the `web` plugin's `max-pages` setting and `--ports`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     target: Target,
     pipeline: &Pipeline,
@@ -199,8 +240,11 @@ pub async fn run(
     events: Option<Sender<ScanEvent>>,
     mode: Option<Mode>,
     plan: &exfil_engine::ScanPlan,
+    env: &RunEnv,
 ) -> Result<Outcome> {
     let mode = mode.unwrap_or_else(|| target.default_mode());
+    let mut scope = None;
+    let mut notes = Vec::new();
     let summary = match &target {
         Target::Path(path) => {
             exfil_engine::scan_with_plan(path, pipeline, store, store_dir, events, plan).await?
@@ -232,11 +276,38 @@ pub async fn run(
                 exfil_engine::scan_remote(&fs, "/", pipeline, store, events).await?
             }
         },
+        Target::Image {
+            reference,
+            platform,
+        } => {
+            use crate::image;
+            let r = image::reference::Reference::parse(reference)?;
+            let platform = match platform {
+                Some(p) => image::reference::Platform::parse(p)?,
+                None => image::reference::Platform::host(),
+            };
+            let config = env.config.as_deref();
+            let cache = image::cache_root()?.join("blobs").join("sha256");
+            let pulled = image::registry::pull(&r, &platform, &cache, image::max_bytes(config)?)
+                .await
+                .with_context(|| format!("pull {}", r.display()))?;
+            let vuln = exfil_engine::setup::vuln_scanner(config, env.ignore_unfixed);
+            let fs = image::fs::ImageFs::open(pulled, vuln)?;
+            let summary = exfil_engine::scan_remote(&fs, "", pipeline, store, events).await?;
+            notes.push(fs.summary_line());
+            if let Some(helper) = fs.helper_used() {
+                notes.push(format!("credentials from docker-credential-{helper}"));
+            }
+            scope = Some(fs.root().to_string());
+            summary
+        }
     };
     Ok(Outcome {
         summary,
         target,
         mode,
+        scope,
+        notes,
     })
 }
 
@@ -351,5 +422,39 @@ mod tests {
             driver: None,
         }
         .honors_plan());
+    }
+
+    #[test]
+    fn image_specs_are_image_targets() {
+        let o = Options::default();
+        assert_eq!(
+            parse(Some("image://nginx"), &o).unwrap(),
+            Target::Image {
+                reference: "nginx".into(),
+                platform: None
+            }
+        );
+        let o = Options {
+            platform: Some("linux/arm64".into()),
+            ..Options::default()
+        };
+        assert_eq!(
+            parse(Some("image://ghcr.io/o/a:1"), &o).unwrap(),
+            Target::Image {
+                reference: "ghcr.io/o/a:1".into(),
+                platform: Some("linux/arm64".into())
+            }
+        );
+        let t = parse(Some("image://x"), &Options::default()).unwrap();
+        assert_eq!(t.default_mode(), Mode::Active);
+        assert!(!t.honors_plan());
+        assert!(!t.needs_active_flag());
+        assert!(Target::Web {
+            url: "https://a".into(),
+            max_pages: 1,
+            max_depth: 1,
+            driver: None
+        }
+        .needs_active_flag());
     }
 }

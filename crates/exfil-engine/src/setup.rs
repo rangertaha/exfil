@@ -95,16 +95,26 @@ pub async fn build_pipeline(
     );
     // Dependency vulnerability matching reads the local OSV index only; a
     // scan never downloads anything.
-    let vuln = match osv_dir() {
+    let vuln = vuln_scanner(config, ignore_unfixed);
+    let (pipeline, skipped) =
+        exfil_scan::pipeline_with_rules(rules, &clamav_signatures, &yara_rules, policy, vuln)?;
+    Ok(BuiltPipeline { pipeline, skipped })
+}
+
+/// A vulnerability matcher over the local OSV indexes, as configured; `None`
+/// when `[plugins.vuln] enabled = false`. `ignore_unfixed` adds to the
+/// config's own setting.
+pub fn vuln_scanner(
+    config: Option<&Path>,
+    ignore_unfixed: bool,
+) -> Option<exfil_scan::VulnScanner> {
+    match osv_dir() {
         Ok(dir) if vuln_enabled(config) => Some(
             exfil_scan::VulnScanner::new(dir)
                 .with_ignore_unfixed(ignore_unfixed || vuln_ignore_unfixed(config)),
         ),
         _ => None,
-    };
-    let (pipeline, skipped) =
-        exfil_scan::pipeline_with_rules(rules, &clamav_signatures, &yara_rules, policy, vuln)?;
-    Ok(BuiltPipeline { pipeline, skipped })
+    }
 }
 
 /// Where the OSV vulnerability indexes live: the catalog's `osv/` directory.
@@ -237,8 +247,14 @@ pub async fn unchecked_lockfiles(
     if !vuln_enabled(config) {
         return Ok(out);
     }
-    let mut found = store.search_findings(&format!("rule={RULE_DATA_MISSING}")).await?;
-    found.extend(store.search_findings(&format!("rule={RULE_OS_UNCHECKED}")).await?);
+    let mut found = store
+        .search_findings(&format!("rule={RULE_DATA_MISSING}"))
+        .await?;
+    found.extend(
+        store
+            .search_findings(&format!("rule={RULE_OS_UNCHECKED}"))
+            .await?,
+    );
     for m in found {
         let wanted = m.rule == RULE_DATA_MISSING || m.rule == RULE_OS_UNCHECKED;
         if !wanted || !scope.is_none_or(|root| under(&m.path, root)) {
@@ -271,7 +287,8 @@ pub async fn unchecked_lockfiles(
     }
     out.ecosystems.sort_unstable();
     out.ecosystems.dedup();
-    out.updates.sort_unstable_by_key(|u| (u != "osv://all", u.clone()));
+    out.updates
+        .sort_unstable_by_key(|u| (u != "osv://all", u.clone()));
     out.updates.dedup();
     Ok(out)
 }
@@ -454,33 +471,59 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("c.toml");
         std::fs::write(&cfg, "").unwrap();
-        let store = Store::open_findings(&dir.path().join("store")).await.unwrap();
+        let store = Store::open_findings(&dir.path().join("store"))
+            .await
+            .unwrap();
         let add = |path: &str, rule: &str, text: &str| {
             let (path, rule, text) = (path.to_string(), rule.to_string(), text.to_string());
             let store = &store;
             async move {
                 let hash = blake3::hash(path.as_bytes()).to_hex().to_string();
                 let meta = exfil_core::FileMeta {
-                    path: path.clone(), abs: path.clone(), host: "h".into(), mode: 0, uid: 0, gid: 0,
-                    user: String::new(), group: String::new(), size: 0, mtime: String::new(), hash: hash.clone(),
+                    path: path.clone(),
+                    abs: path.clone(),
+                    host: "h".into(),
+                    mode: 0,
+                    uid: 0,
+                    gid: 0,
+                    user: String::new(),
+                    group: String::new(),
+                    size: 0,
+                    mtime: String::new(),
+                    hash: hash.clone(),
                 };
                 store.upsert_file(&meta).await.unwrap();
                 let m = exfil_core::Match {
-                    rule, path, line: 1, col: 1,
+                    rule,
+                    path,
+                    line: 1,
+                    col: 1,
                     snippet: exfil_core::Snippet::describe(text),
-                    severity: Some(exfil_core::Severity::Info), cwe: None, cve: None,
+                    severity: Some(exfil_core::Severity::Info),
+                    cwe: None,
+                    cve: None,
                 };
                 store.add_finding(&m, &hash).await.unwrap();
             }
         };
-        add("img@sha256:1!/var/lib/dpkg/status", RULE_DATA_MISSING,
-            "no Ubuntu vulnerability data — run: exfil dataset update osv://ubuntu").await;
+        add(
+            "img@sha256:1!/var/lib/dpkg/status",
+            RULE_DATA_MISSING,
+            "no Ubuntu vulnerability data — run: exfil dataset update osv://ubuntu",
+        )
+        .await;
         add("img2@sha256:2!/var/lib/rpm/Packages", RULE_OS_UNCHECKED,
             "OS packages not checked for vulnerabilities: unsupported rpm database (BerkeleyDB Packages)").await;
-        add("/repo/package-lock.json", RULE_DATA_MISSING,
-            "no npm vulnerability data — run: exfil dataset update osv://npm").await;
+        add(
+            "/repo/package-lock.json",
+            RULE_DATA_MISSING,
+            "no npm vulnerability data — run: exfil dataset update osv://npm",
+        )
+        .await;
 
-        let one = unchecked_lockfiles(&store, Some(&cfg), Some("img@sha256:1")).await.unwrap();
+        let one = unchecked_lockfiles(&store, Some(&cfg), Some("img@sha256:1"))
+            .await
+            .unwrap();
         assert_eq!(one.lockfiles, ["img@sha256:1!/var/lib/dpkg/status"]);
         assert_eq!(one.ecosystems, ["Ubuntu"]);
         assert_eq!(one.remedy(), "run: exfil dataset update osv://ubuntu");
@@ -488,10 +531,18 @@ mod tests {
         let all = unchecked_lockfiles(&store, Some(&cfg), None).await.unwrap();
         assert_eq!(all.lockfiles.len(), 3);
         assert_eq!(all.ecosystems, ["OS packages", "Ubuntu", "npm"]);
-        assert_eq!(all.remedy(), "run: exfil dataset update osv://all and osv://ubuntu");
+        assert_eq!(
+            all.remedy(),
+            "run: exfil dataset update osv://all and osv://ubuntu"
+        );
 
-        let os = unchecked_lockfiles(&store, Some(&cfg), Some("img2@sha256:2")).await.unwrap();
-        assert_eq!(os.remedy(), "the image's OS package database cannot be checked");
+        let os = unchecked_lockfiles(&store, Some(&cfg), Some("img2@sha256:2"))
+            .await
+            .unwrap();
+        assert_eq!(
+            os.remedy(),
+            "the image's OS package database cannot be checked"
+        );
     }
 
     #[test]

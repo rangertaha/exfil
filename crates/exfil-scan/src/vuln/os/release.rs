@@ -14,11 +14,14 @@ pub fn detect(os_release: &str) -> Result<OsRelease, String> {
     };
     let id = field("ID").unwrap_or_default();
     let version = field("VERSION_ID").unwrap_or_default();
-    let pretty = field("PRETTY_NAME").unwrap_or_else(|| {
-        format!("{id} {version}").trim().to_string()
-    });
+    let pretty =
+        field("PRETTY_NAME").unwrap_or_else(|| format!("{id} {version}").trim().to_string());
     let unrecognised = || {
-        let name = if pretty.is_empty() { "unknown" } else { pretty.as_str() };
+        let name = if pretty.is_empty() {
+            "unknown"
+        } else {
+            pretty.as_str()
+        };
         format!("unrecognised distribution: {name}")
     };
     if version.is_empty() {
@@ -32,7 +35,11 @@ pub fn detect(os_release: &str) -> Result<OsRelease, String> {
         "debian" if numeric(&major) => (Ecosystem::Debian, major),
         "ubuntu" if numeric(&major) && numeric(&minor) => {
             let lts = major.parse::<u32>().unwrap_or(1) % 2 == 0 && minor == "04";
-            let r = if lts { format!("{major}.{minor}:LTS") } else { format!("{major}.{minor}") };
+            let r = if lts {
+                format!("{major}.{minor}:LTS")
+            } else {
+                format!("{major}.{minor}")
+            };
             (Ecosystem::Ubuntu, r)
         }
         "alpine" if numeric(&major) && numeric(&minor) => {
@@ -43,7 +50,11 @@ pub fn detect(os_release: &str) -> Result<OsRelease, String> {
         "rhel" if numeric(&major) => (Ecosystem::RedHat, major),
         _ => return Err(unrecognised()),
     };
-    Ok(OsRelease { eco, release, pretty })
+    Ok(OsRelease {
+        eco,
+        release,
+        pretty,
+    })
 }
 
 #[cfg(test)]
@@ -65,12 +76,32 @@ mod tests {
             rel("ID=ubuntu\nVERSION_ID=\"22.04\"\n"),
             (Ecosystem::Ubuntu, "22.04:LTS".into())
         );
-        assert_eq!(rel("ID=ubuntu\nVERSION_ID=\"24.10\"\n"), (Ecosystem::Ubuntu, "24.10".into()));
-        assert_eq!(rel("ID=alpine\nVERSION_ID=3.20.3\n"), (Ecosystem::Alpine, "v3.20".into()));
-        assert_eq!(rel("ID=\"rocky\"\nVERSION_ID=\"9.4\"\n"), (Ecosystem::RockyLinux, "9".into()));
-        assert_eq!(rel("ID=almalinux\nVERSION_ID=\"8.10\"\n"), (Ecosystem::AlmaLinux, "8".into()));
-        assert_eq!(rel("ID=\"rhel\"\nVERSION_ID=\"9.4\"\n"), (Ecosystem::RedHat, "9".into()));
-        assert_eq!(detect("ID=debian\nVERSION_ID=\"12\"\nPRETTY_NAME=\"D 12\"\n").unwrap().pretty, "D 12");
+        assert_eq!(
+            rel("ID=ubuntu\nVERSION_ID=\"24.10\"\n"),
+            (Ecosystem::Ubuntu, "24.10".into())
+        );
+        assert_eq!(
+            rel("ID=alpine\nVERSION_ID=3.20.3\n"),
+            (Ecosystem::Alpine, "v3.20".into())
+        );
+        assert_eq!(
+            rel("ID=\"rocky\"\nVERSION_ID=\"9.4\"\n"),
+            (Ecosystem::RockyLinux, "9".into())
+        );
+        assert_eq!(
+            rel("ID=almalinux\nVERSION_ID=\"8.10\"\n"),
+            (Ecosystem::AlmaLinux, "8".into())
+        );
+        assert_eq!(
+            rel("ID=\"rhel\"\nVERSION_ID=\"9.4\"\n"),
+            (Ecosystem::RedHat, "9".into())
+        );
+        assert_eq!(
+            detect("ID=debian\nVERSION_ID=\"12\"\nPRETTY_NAME=\"D 12\"\n")
+                .unwrap()
+                .pretty,
+            "D 12"
+        );
     }
 
     #[test]
