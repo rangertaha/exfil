@@ -36,5 +36,22 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # `--no-fail-fast` so one failing test binary does not hide the
+      # others. The output is kept for the step below.
       - name: Test
-        run: cargo test --workspace
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never # plain text for the annotations below
+        run: |
+          set -o pipefail
+          cargo test --workspace --no-fail-fast 2>&1 | tee test.log
+
+      # Job logs are readable only with access to the repository; annotations
+      # are public. Surface each failed test and its output as an annotation,
+      # so a failure can be read from the run page or the API by anyone.
+      - name: Annotate test failures
+        if: failure()
+        shell: bash
+        run: |
+          [ -f test.log ] || exit 0 # an earlier step failed; nothing ran
+          awk -f .github/scripts/annotate-test-failures.awk test.log
