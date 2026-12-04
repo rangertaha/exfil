@@ -278,6 +278,11 @@ release.
 - **Remote code repository targets** — `git://`/`github://` (and GitLab,
   Bitbucket) targets that clone a repository and scan it, including **secrets
   in git history** (committed then deleted), which a working-tree scan misses.
+- **Ship an initial trained dataset** — exfil ships no trained model today:
+  `exfil train` fits a path model from the user's own scan history, so
+  `--budget`/`--ranked` start in walk order on a fresh install. Ship a
+  starter model (and training data) built from public repositories so
+  "find the likely leaks first" works on day one.
 
 ## Resolved
 
