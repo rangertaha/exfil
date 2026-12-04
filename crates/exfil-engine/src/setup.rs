@@ -199,38 +199,80 @@ pub fn stale_osv(
 /// against, and the ecosystems they belong to.
 #[derive(Debug, Default)]
 pub struct Unchecked {
-    /// Paths of the unchecked lockfiles.
+    /// Paths of the unchecked lockfiles and OS package databases.
     pub lockfiles: Vec<String>,
-    /// Their ecosystems' OSV names, sorted, without repeats.
-    pub ecosystems: Vec<&'static str>,
+    /// What went unchecked: ecosystems' OSV names, plus `OS packages` for
+    /// images whose package database cannot be checked at all. Sorted,
+    /// without repeats.
+    pub ecosystems: Vec<String>,
+    /// The `osv://` references that would fill the gaps, `osv://all` first.
+    pub updates: Vec<String>,
 }
 
-/// Stored `vulnerability-data-missing` findings under `scope` (all of them
-/// when `scope` is `None`). Read from the store rather than from one run: an
-/// unchanged lockfile is not re-read, but the note that it could not be
-/// checked is still true. Empty when dependency matching is turned off.
+impl Unchecked {
+    /// What the user can do about it: the downloads that would fill the
+    /// gaps, or — when only unsupported package databases are left — that
+    /// nothing will.
+    pub fn remedy(&self) -> String {
+        if self.updates.is_empty() {
+            "the image's OS package database cannot be checked".to_string()
+        } else {
+            format!("run: exfil dataset update {}", self.updates.join(" and "))
+        }
+    }
+}
+
+/// Stored `vulnerability-data-missing` and `os-packages-not-checked`
+/// findings under `scope` (all of them when `scope` is `None`). Read from the
+/// store rather than from one run: an unchanged lockfile is not re-read, but
+/// the note that it could not be checked is still true and still stored.
 pub async fn unchecked_lockfiles(
     store: &Store,
     config: Option<&Path>,
     scope: Option<&str>,
 ) -> Result<Unchecked> {
+    use exfil_scan::vuln::scanner::{RULE_DATA_MISSING, RULE_OS_UNCHECKED};
+    use exfil_scan::vuln::Ecosystem;
     let mut out = Unchecked::default();
     if !vuln_enabled(config) {
         return Ok(out);
     }
-    let rule = exfil_scan::vuln::scanner::RULE_DATA_MISSING;
-    for m in store.search_findings(&format!("rule={rule}")).await? {
-        if m.rule != rule || !scope.is_none_or(|root| under(&m.path, root)) {
+    let mut found = store.search_findings(&format!("rule={RULE_DATA_MISSING}")).await?;
+    found.extend(store.search_findings(&format!("rule={RULE_OS_UNCHECKED}")).await?);
+    for m in found {
+        let wanted = m.rule == RULE_DATA_MISSING || m.rule == RULE_OS_UNCHECKED;
+        if !wanted || !scope.is_none_or(|root| under(&m.path, root)) {
             continue;
         }
-        if let Some(eco) = exfil_scan::vuln::lockfile::detect(Path::new(&m.path)) {
-            if !out.ecosystems.contains(&eco.osv_name()) {
-                out.ecosystems.push(eco.osv_name());
+        if out.lockfiles.contains(&m.path) {
+            continue;
+        }
+        if m.rule == RULE_OS_UNCHECKED {
+            out.ecosystems.push("OS packages".to_string());
+        } else {
+            // The missing-data note ends with the download that fills it.
+            let eco = m
+                .snippet
+                .as_str()
+                .rsplit_once("osv://")
+                .and_then(|(_, name)| Ecosystem::from_ref(name.trim()))
+                .or_else(|| exfil_scan::vuln::lockfile::detect(Path::new(&m.path)));
+            if let Some(eco) = eco {
+                out.ecosystems.push(eco.osv_name().to_string());
+                let update = if Ecosystem::DEFAULT_UPDATE.contains(&eco) {
+                    "osv://all".to_string()
+                } else {
+                    eco.update_ref()
+                };
+                out.updates.push(update);
             }
         }
         out.lockfiles.push(m.path);
     }
     out.ecosystems.sort_unstable();
+    out.ecosystems.dedup();
+    out.updates.sort_unstable_by_key(|u| (u != "osv://all", u.clone()));
+    out.updates.dedup();
     Ok(out)
 }
 
@@ -241,7 +283,7 @@ fn under(path: &str, root: &str) -> bool {
     path == root
         || path
             .strip_prefix(root)
-            .is_some_and(|rest| rest.starts_with(['/', '\\']))
+            .is_some_and(|rest| rest.starts_with(['/', '\\', '!']))
 }
 
 /// One warning line per ecosystem whose downloaded vulnerability data is
@@ -404,6 +446,59 @@ mod tests {
         );
         assert!(vuln_ignore_unfixed(Some(&cfg)));
         assert!(!vuln_ignore_unfixed(Some(&plain)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unchecked_counts_os_package_lists_and_names_their_update() {
+        use exfil_scan::vuln::scanner::{RULE_DATA_MISSING, RULE_OS_UNCHECKED};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("c.toml");
+        std::fs::write(&cfg, "").unwrap();
+        let store = Store::open_findings(&dir.path().join("store")).await.unwrap();
+        let add = |path: &str, rule: &str, text: &str| {
+            let (path, rule, text) = (path.to_string(), rule.to_string(), text.to_string());
+            let store = &store;
+            async move {
+                let hash = blake3::hash(path.as_bytes()).to_hex().to_string();
+                let meta = exfil_core::FileMeta {
+                    path: path.clone(), abs: path.clone(), host: "h".into(), mode: 0, uid: 0, gid: 0,
+                    user: String::new(), group: String::new(), size: 0, mtime: String::new(), hash: hash.clone(),
+                };
+                store.upsert_file(&meta).await.unwrap();
+                let m = exfil_core::Match {
+                    rule, path, line: 1, col: 1,
+                    snippet: exfil_core::Snippet::describe(text),
+                    severity: Some(exfil_core::Severity::Info), cwe: None, cve: None,
+                };
+                store.add_finding(&m, &hash).await.unwrap();
+            }
+        };
+        add("img@sha256:1!/var/lib/dpkg/status", RULE_DATA_MISSING,
+            "no Ubuntu vulnerability data — run: exfil dataset update osv://ubuntu").await;
+        add("img2@sha256:2!/var/lib/rpm/Packages", RULE_OS_UNCHECKED,
+            "OS packages not checked for vulnerabilities: unsupported rpm database (BerkeleyDB Packages)").await;
+        add("/repo/package-lock.json", RULE_DATA_MISSING,
+            "no npm vulnerability data — run: exfil dataset update osv://npm").await;
+
+        let one = unchecked_lockfiles(&store, Some(&cfg), Some("img@sha256:1")).await.unwrap();
+        assert_eq!(one.lockfiles, ["img@sha256:1!/var/lib/dpkg/status"]);
+        assert_eq!(one.ecosystems, ["Ubuntu"]);
+        assert_eq!(one.remedy(), "run: exfil dataset update osv://ubuntu");
+
+        let all = unchecked_lockfiles(&store, Some(&cfg), None).await.unwrap();
+        assert_eq!(all.lockfiles.len(), 3);
+        assert_eq!(all.ecosystems, ["OS packages", "Ubuntu", "npm"]);
+        assert_eq!(all.remedy(), "run: exfil dataset update osv://all and osv://ubuntu");
+
+        let os = unchecked_lockfiles(&store, Some(&cfg), Some("img2@sha256:2")).await.unwrap();
+        assert_eq!(os.remedy(), "the image's OS package database cannot be checked");
+    }
+
+    #[test]
+    fn image_scopes_end_at_the_container_marker() {
+        assert!(under("x@sha256:1!/etc/a", "x@sha256:1"));
+        assert!(!under("x@sha256:12!/etc/a", "x@sha256:1"));
+        assert!(under("/repo/a.txt", "/repo"));
     }
 
     #[test]

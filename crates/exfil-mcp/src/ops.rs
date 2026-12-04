@@ -339,10 +339,11 @@ pub async fn scan(
         exfil_engine::setup::unchecked_lockfiles(&store, ctx.config(), scope.as_deref()).await?;
     if !unchecked.lockfiles.is_empty() {
         out.push_str(&format!(
-            "\nVULNERABILITY DATA MISSING: {} lockfile(s) not checked for known \
-             vulnerabilities (no data for {}) \u{2014} run the pull tool with osv://all.",
+            "\nVULNERABILITY DATA MISSING: {} lockfile(s) or package list(s) not checked \
+             for known vulnerabilities ({}) \u{2014} {}.",
             unchecked.lockfiles.len(),
-            unchecked.ecosystems.join(", ")
+            unchecked.ecosystems.join(", "),
+            unchecked.remedy().replace("run: exfil dataset update", "run the pull tool with")
         ));
     }
     for line in exfil_engine::setup::stale_vuln_warnings(ctx.config()) {

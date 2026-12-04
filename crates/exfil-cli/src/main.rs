@@ -55,7 +55,7 @@ fn path_is_under(path: &str, root: &str) -> bool {
     path == root
         || path
             .strip_prefix(root)
-            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
+            .is_some_and(|rest| rest.starts_with(['/', '\\', '!']))
 }
 
 /// Exit quietly when the reader of our stdout goes away.
@@ -1097,8 +1097,9 @@ async fn cmd_scan(
         exfil_engine::setup::unchecked_lockfiles(&store, config, gate_scope.as_deref()).await?;
     if !unchecked.lockfiles.is_empty() {
         eprintln!(
-            "vulnerability data missing for {} \u{2014} run: exfil dataset update osv://all",
-            unchecked.ecosystems.join(", ")
+            "vulnerability data missing for {} \u{2014} {}",
+            unchecked.ecosystems.join(", "),
+            unchecked.remedy()
         );
     }
     for line in exfil_engine::setup::stale_vuln_warnings(config) {
@@ -1153,14 +1154,16 @@ async fn cmd_scan(
             let ecos = unchecked.ecosystems.join(", ");
             if exfil_engine::setup::vuln_opted_in(config) {
                 eprintln!(
-                    "\u{2717} gate not passed: lockfiles were not checked for vulnerabilities \
-                     (no data for {ecos}) \u{2014} run: exfil dataset update osv://all"
+                    "\u{2717} gate not passed: dependencies were not checked for vulnerabilities \
+                     (no data for {ecos}) \u{2014} {}",
+                    unchecked.remedy()
                 );
                 std::process::exit(2);
             }
             eprintln!(
                 "! gate passed, but {n} lockfile(s) not checked for vulnerabilities \
-                 (no data for {ecos}) \u{2014} run: exfil dataset update osv://all"
+                 (no data for {ecos}) \u{2014} {}",
+                unchecked.remedy()
             );
         }
         if breaching > 0 {
