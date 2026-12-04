@@ -14,6 +14,8 @@ use anyhow::{Context, Result};
 use exfil_core::Severity;
 use serde::{Deserialize, Serialize};
 
+pub mod version;
+
 /// A package ecosystem exfil can match, named as OSV names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Ecosystem {
@@ -334,9 +336,15 @@ mod tests {
             Ecosystem::PyPI.normalize("Django_Rest.Framework"),
             "django-rest-framework"
         );
-        assert_eq!(Ecosystem::PyPI.normalize("zope..interface"), "zope-interface");
+        assert_eq!(
+            Ecosystem::PyPI.normalize("zope..interface"),
+            "zope-interface"
+        );
         assert_eq!(Ecosystem::Npm.normalize("@scope/Pkg"), "@scope/Pkg");
-        assert_eq!(Ecosystem::Packagist.normalize("Symfony/HTTP-Kernel"), "symfony/http-kernel");
+        assert_eq!(
+            Ecosystem::Packagist.normalize("Symfony/HTTP-Kernel"),
+            "symfony/http-kernel"
+        );
     }
 
     #[test]
@@ -344,7 +352,10 @@ mod tests {
         for e in Ecosystem::ALL {
             assert_eq!(Ecosystem::from_osv_name(e.osv_name()), Some(e));
         }
-        assert_eq!(Ecosystem::from_osv_name("crates.io"), Some(Ecosystem::CratesIo));
+        assert_eq!(
+            Ecosystem::from_osv_name("crates.io"),
+            Some(Ecosystem::CratesIo)
+        );
         assert_eq!(Ecosystem::from_osv_name("pypi"), None);
     }
 }

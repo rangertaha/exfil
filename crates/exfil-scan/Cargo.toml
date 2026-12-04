@@ -42,6 +42,8 @@ yara-x = "1.19"
 serde = { workspace = true, features = ["derive"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 tempfile = "3"
+semver = "1"
+pep440_rs = "0.7.3"
 
 [lints]
 workspace = true
