@@ -262,11 +262,13 @@ pub async fn scan(
     opts: &Options,
     budget: Option<exfil_engine::Budget>,
     name: &str,
+    ignore_unfixed: bool,
 ) -> Result<String> {
     let target = target::parse(Some(spec), opts)?;
     // Always redacting: an agent surface hands findings to a model and into a
     // transcript, which is the last place a live credential should travel.
-    let built = build_pipeline(ctx.config(), exfil_core::SnippetPolicy::Redact).await?;
+    let built =
+        build_pipeline(ctx.config(), exfil_core::SnippetPolicy::Redact, ignore_unfixed).await?;
     let store = ctx.findings().await?;
     // A local walk must exclude the store itself; remote targets have no
     // directory to skip.
@@ -281,7 +283,7 @@ pub async fn scan(
             None
         },
         budget,
-        ruleset: exfil_engine::setup::ruleset_fingerprint(ctx.config()).await,
+        ruleset: exfil_engine::setup::ruleset_fingerprint_with(ctx.config(), ignore_unfixed).await,
         name: name.to_string(),
         // The default policy: ignore files do not narrow a scan. An agent
         // asking exfil to scan a tree gets the whole tree, same as the CLI.

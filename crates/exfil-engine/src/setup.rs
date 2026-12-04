@@ -72,6 +72,7 @@ pub struct BuiltPipeline {
 pub async fn build_pipeline(
     config: Option<&Path>,
     policy: exfil_core::SnippetPolicy,
+    ignore_unfixed: bool,
 ) -> Result<BuiltPipeline> {
     let mut rules = exfil_scan::builtin_rules();
     // YARA rules from feeds are stored as `yara:<source>` in the catalog;
@@ -95,7 +96,10 @@ pub async fn build_pipeline(
     // Dependency vulnerability matching reads the local OSV index only; a
     // scan never downloads anything.
     let vuln = match osv_dir() {
-        Ok(dir) if vuln_enabled(config) => Some(exfil_scan::VulnScanner::new(dir)),
+        Ok(dir) if vuln_enabled(config) => Some(
+            exfil_scan::VulnScanner::new(dir)
+                .with_ignore_unfixed(ignore_unfixed || vuln_ignore_unfixed(config)),
+        ),
         _ => None,
     };
     let (pipeline, skipped) =
@@ -115,6 +119,15 @@ pub fn vuln_enabled(config: Option<&Path>) -> bool {
         .ok()
         .and_then(|c| c.plugin_field("vuln", "enabled"))
         .is_none_or(|v| v != "false")
+}
+
+/// `[plugins.vuln] ignore-unfixed`: leave out vulnerabilities with no fixed
+/// version yet. Off unless set to `true`.
+pub fn vuln_ignore_unfixed(config: Option<&Path>) -> bool {
+    exfil_config::load(config)
+        .ok()
+        .and_then(|c| c.plugin_field("vuln", "ignore-unfixed"))
+        .is_some_and(|v| v == "true")
 }
 
 /// The fingerprint entries for the OSV indexes under `dir`: which ecosystems
@@ -265,6 +278,13 @@ pub fn stale_vuln_warnings(config: Option<&Path>) -> Vec<String> {
 /// those rules have never seen that file. Order-independent, so merely
 /// reordering a dataset doesn't force a full rescan.
 pub async fn ruleset_fingerprint(config: Option<&Path>) -> String {
+    ruleset_fingerprint_with(config, false).await
+}
+
+/// [`ruleset_fingerprint`] for a run that may also pass `--ignore-unfixed`:
+/// whether unfixed vulnerabilities are reported changes what a lockfile's
+/// findings should be, so flipping it must re-read unchanged lockfiles.
+pub async fn ruleset_fingerprint_with(config: Option<&Path>, ignore_unfixed: bool) -> String {
     let mut entries: Vec<String> = exfil_scan::builtin_rules()
         .iter()
         .map(|r| format!("{}={}", r.name, r.pattern))
@@ -280,6 +300,10 @@ pub async fn ruleset_fingerprint(config: Option<&Path>) -> String {
     // Turning matching on (or off) changes what a lockfile's findings should
     // be, so unchanged lockfiles must be re-read either way.
     entries.push(format!("vuln:enabled={}", vuln_enabled(config)));
+    entries.push(format!(
+        "vuln:ignore-unfixed={}",
+        ignore_unfixed || vuln_ignore_unfixed(config)
+    ));
     entries.sort();
     entries.dedup();
     blake3::hash(entries.join("\n").as_bytes()).to_hex()[..16].to_string()
@@ -365,6 +389,23 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ignoring_unfixed_moves_the_fingerprint_from_config_or_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.toml");
+        std::fs::write(&plain, "").unwrap();
+        let cfg = dir.path().join("ign.toml");
+        std::fs::write(&cfg, "[plugins.vuln]\nignore-unfixed = true\n").unwrap();
+        let base = ruleset_fingerprint_with(Some(&plain), false).await;
+        assert_ne!(base, ruleset_fingerprint_with(Some(&plain), true).await);
+        assert_eq!(
+            ruleset_fingerprint_with(Some(&cfg), false).await,
+            ruleset_fingerprint_with(Some(&plain), true).await
+        );
+        assert!(vuln_ignore_unfixed(Some(&cfg)));
+        assert!(!vuln_ignore_unfixed(Some(&plain)));
+    }
+
     #[test]
     fn max_age_parses_days() {
         assert_eq!(parse_days("7d"), Some(7));
@@ -436,7 +477,7 @@ mod tests {
         let cfg = dir.join("config.toml");
         std::fs::write(&cfg, "store = \".exfil\"\n").unwrap();
 
-        let built = build_pipeline(Some(&cfg), Default::default())
+        let built = build_pipeline(Some(&cfg), Default::default(), false)
             .await
             .unwrap();
         let names: Vec<&str> = built.pipeline.tasks().iter().map(|t| t.name()).collect();
