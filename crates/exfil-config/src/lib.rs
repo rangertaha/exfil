@@ -42,6 +42,9 @@ pub struct Config {
     /// Optional `[database]` connection settings (embedded by default).
     #[serde(default)]
     pub database: Option<Database>,
+    /// Optional `[datasets]` settings: where published datasets come from.
+    #[serde(default)]
+    pub datasets: Option<Datasets>,
     /// Where this config was loaded from (not part of the file).
     #[serde(skip)]
     pub path: PathBuf,
@@ -63,6 +66,16 @@ pub struct Database {
     /// Root password for a remote server.
     #[serde(default)]
     pub password: String,
+}
+
+/// `[datasets]`: where `exfil init` and `dataset update` fetch exfil's
+/// published, signed datasets. `$EXFIL_DATASETS_URL` beats it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Datasets {
+    /// Base URL of a mirror (`https://…/` or `file:///…/`); empty for
+    /// exfil's GitHub release.
+    #[serde(default)]
+    pub url: String,
 }
 
 /// One `[[update]]` entry.

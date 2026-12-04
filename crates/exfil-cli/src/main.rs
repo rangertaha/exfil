@@ -160,6 +160,18 @@ enum ColorWhen {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Install exfil's published datasets: OSV vulnerability data for every
+    /// default ecosystem, MITRE CWE, CISA KEV and FIRST EPSS, each checked
+    /// against a signed manifest. Only what changed is downloaded. Scans
+    /// never download; run this (or `dataset update`) to refresh.
+    Init {
+        /// Also Ubuntu's OSV data (several hundred MB).
+        #[arg(long)]
+        ubuntu: bool,
+        /// Also download the headless Chrome that rendered crawls use.
+        #[arg(long)]
+        browser: bool,
+    },
     /// List the available dataset source plugins.
     Sources,
     /// Manage catalog datasets (list by default; add/get/remove/update
@@ -521,6 +533,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Config => cmd_config(cli.config.as_deref())?,
         Command::Sources => cmd_sources(),
+        Command::Init { ubuntu, browser } => cmd_init(cfg, ubuntu, browser).await?,
         Command::Dataset { action } => cmd_datasets(cfg, action).await?,
         Command::Scan {
             target,
@@ -1364,6 +1377,35 @@ fn cmd_sources() {
 }
 
 /// Manage catalog datasets: list (default), show, add, or remove.
+/// `exfil init`: install every published dataset, one line each, and fail
+/// (after trying all of them) if any could not be installed.
+async fn cmd_init(config: Option<&std::path::Path>, ubuntu: bool, browser: bool) -> Result<()> {
+    let catalog = open_catalog(config).await?;
+    let opts = exfil_engine::datasets::InitOpts { ubuntu };
+    let mut failed = 0;
+    for outcome in exfil_engine::datasets::init(opts, &catalog, config).await? {
+        if outcome.ok {
+            println!("{}", outcome.line);
+        } else {
+            failed += 1;
+            eprintln!("{}", outcome.line);
+        }
+    }
+    if browser {
+        match exfil_remote::browser::install_named("chrome").await {
+            Ok(got) => println!("headless Chrome {} at {}", got.version, got.path.display()),
+            Err(e) => {
+                failed += 1;
+                eprintln!("failed to install headless Chrome: {e:#}");
+            }
+        }
+    }
+    if failed > 0 {
+        anyhow::bail!("{failed} dataset(s) could not be installed");
+    }
+    Ok(())
+}
+
 async fn cmd_datasets(config: Option<&std::path::Path>, action: Option<DatasetCmd>) -> Result<()> {
     // Pruning touches only the layer cache; it needs no catalog.
     if matches!(action, Some(DatasetCmd::PruneImages)) {

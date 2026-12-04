@@ -725,6 +725,11 @@ fn write_config(sb: &Journey, osv: bool) -> PathBuf {
 /// A fixture OSV index for npm in the sandbox catalog: lodash < 4.17.19 is
 /// vulnerable (GHSA-p6mc-m468-83gw / CVE-2020-8203).
 fn write_npm_index(sb: &Journey) {
+    write_npm_index_at(&sb.catalog.join("osv"));
+}
+
+/// [`write_npm_index`] into any OSV directory.
+fn write_npm_index_at(dir: &std::path::Path) {
     use exfil_scan::vuln::{
         write_index, Advisory, Ecosystem, Event, Index, IndexMeta, Range, RangeKind,
     };
@@ -758,7 +763,7 @@ fn write_npm_index(sb: &Journey) {
             .as_secs(),
         advisories: 1,
     };
-    write_index(&sb.catalog.join("osv"), &index, &meta).unwrap();
+    write_index(dir, &index, &meta).unwrap();
 }
 
 /// A project directory holding a lockfile that pins vulnerable lodash.
@@ -1405,4 +1410,232 @@ fn interrupting_a_rendered_crawl_leaves_no_chrome_behind() {
         "Chrome still running: {}",
         String::from_utf8_lossy(&running.stdout)
     );
+}
+
+// ── Published datasets (`exfil init`) ──────────────────────────────────────
+
+/// Serve the files in `dir` by name from a local HTTP server; a missing file
+/// is a 404. Returns the base URL.
+fn serve_dir(dir: PathBuf) -> String {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", server.server_addr().to_ip().unwrap());
+    std::thread::spawn(move || {
+        for request in server.incoming_requests() {
+            let name = request.url().trim_start_matches('/').to_string();
+            let _ = match std::fs::read(dir.join(&name)) {
+                Ok(b) => request.respond(tiny_http::Response::from_data(b)),
+                Err(_) => request.respond(tiny_http::Response::empty(404)),
+            };
+        }
+    });
+    url
+}
+
+/// Publish a signed build into `<base>/site`: the npm fixture (other default
+/// ecosystems empty), KEV and EPSS naming CVE-2020-8203, and one CWE.
+/// Returns the site directory and the public key that verifies it.
+fn publish_fixture(j: &Journey) -> (PathBuf, String) {
+    use exfil_scan::vuln::threat::{write_epss, write_kev, Epss, KevEntry, ThreatMeta};
+    use exfil_scan::vuln::{write_index, Ecosystem, Index, IndexMeta};
+    use exfil_source::published::*;
+    use std::io::Write;
+
+    let src = j.base.join("src");
+    write_npm_index_at(&src.join("osv"));
+    for eco in Ecosystem::DEFAULT_UPDATE {
+        if eco != Ecosystem::Npm {
+            let index = Index {
+                ecosystem: eco,
+                by_package: Default::default(),
+            };
+            let meta = IndexMeta {
+                ecosystem: eco.osv_name().into(),
+                downloaded_unix: 1_764_900_000,
+                advisories: 0,
+            };
+            write_index(&src.join("osv"), &index, &meta).unwrap();
+        }
+    }
+    let tmeta = ThreatMeta {
+        source: "test".into(),
+        version: "v".into(),
+        downloaded_unix: 1_764_900_000,
+        records: 1,
+    };
+    let kev = KevEntry {
+        cve: "CVE-2020-8203".into(),
+        date_added: "2021-12-10".into(),
+        due_date: "2021-12-24".into(),
+        ransomware: false,
+        name: "lodash".into(),
+    };
+    write_kev(&src.join("threat"), &[kev], &tmeta).unwrap();
+    let scores = std::collections::HashMap::from([(
+        "CVE-2020-8203".to_string(),
+        Epss {
+            score: 0.94,
+            percentile: 0.97,
+        },
+    )]);
+    write_epss(&src.join("threat"), &scores, &tmeta).unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(br#"[{"id":"CWE-1321","name":"Prototype Pollution"}]"#)
+        .unwrap();
+    std::fs::create_dir_all(src.join("cwe")).unwrap();
+    std::fs::write(src.join("cwe/cwe.json.gz"), gz.finish().unwrap()).unwrap();
+
+    let site = j.base.join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    let mut datasets = Vec::new();
+    let mut add = |name: String, files: Vec<(&str, PathBuf)>| {
+        let mut entry = DatasetEntry {
+            name: name.clone(),
+            records: 1,
+            files: Vec::new(),
+        };
+        for (role, path) in files {
+            let bytes = std::fs::read(&path).unwrap();
+            let file = format!(
+                "{}-20261205.{}",
+                name.replace('/', "-"),
+                if role == "data" {
+                    "json.gz"
+                } else {
+                    "meta.json"
+                }
+            );
+            std::fs::write(site.join(&file), &bytes).unwrap();
+            use sha2::Digest;
+            entry.files.push(FileEntry {
+                role: role.into(),
+                file,
+                sha256: hex::encode(sha2::Sha256::digest(&bytes)),
+                size: bytes.len() as u64,
+            });
+        }
+        datasets.push(entry);
+    };
+    for eco in Ecosystem::DEFAULT_UPDATE {
+        let stem = eco.file_stem();
+        add(
+            format!("osv/{stem}"),
+            vec![
+                ("data", src.join(format!("osv/{stem}.json.gz"))),
+                ("meta", src.join(format!("osv/{stem}.meta.json"))),
+            ],
+        );
+    }
+    for name in ["kev", "epss"] {
+        add(
+            name.into(),
+            vec![
+                ("data", src.join(format!("threat/{name}.json.gz"))),
+                ("meta", src.join(format!("threat/{name}.meta.json"))),
+            ],
+        );
+    }
+    add("cwe".into(), vec![("data", src.join("cwe/cwe.json.gz"))]);
+
+    let manifest = Manifest {
+        format: FORMAT,
+        exfil: "0.0.2".into(),
+        built: "2026-12-05T03:00:00Z".into(),
+        datasets,
+    };
+    let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    let (secret, public) = generate_keypair().unwrap();
+    std::fs::write(site.join(manifest_name()), &bytes).unwrap();
+    std::fs::write(site.join(signature_name()), sign(&bytes, &secret).unwrap()).unwrap();
+    (site, public)
+}
+
+/// Run exfil against a published site.
+fn exfil_published(j: &Journey, base: &str, key: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_exfil"))
+        .arg("--store")
+        .arg(&j.store)
+        .arg("--config")
+        .arg(write_config(j, false))
+        .args(args)
+        .env("EXFIL_CATALOG_DIR", &j.catalog)
+        .env("EXFIL_DATASETS_URL", base)
+        .env("EXFIL_DATASETS_TEST_KEY", key)
+        .output()
+        .expect("run exfil")
+}
+
+#[test]
+fn init_then_a_lockfile_scan_finds_the_vulnerability_offline() {
+    let j = Journey::new("init");
+    let (site, key) = publish_fixture(&j);
+    let base = serve_dir(site);
+
+    let o = exfil_published(&j, &base, &key, &["init"]);
+    assert!(o.status.success(), "{}\n{}", out(&o), err(&o));
+    assert!(out(&o).contains("installed osv/npm"), "{}", out(&o));
+    assert!(out(&o).contains("installed kev"), "{}", out(&o));
+    assert!(out(&o).contains("datasets built 2026-12-05"), "{}", out(&o));
+
+    // A second run downloads nothing.
+    let again = exfil_published(&j, &base, &key, &["init"]);
+    assert!(
+        out(&again).contains("osv/npm is up to date"),
+        "{}",
+        out(&again)
+    );
+
+    // The scan itself needs no network: point the publisher nowhere.
+    let app = lockfile_project(&j);
+    let o = exfil_published(
+        &j,
+        "http://127.0.0.1:9/",
+        &key,
+        &["scan", app.to_str().unwrap()],
+    );
+    assert!(o.status.success(), "{}", err(&o));
+    let s = exfil_published(
+        &j,
+        "http://127.0.0.1:9/",
+        &key,
+        &["search", "rule=vulnerable-dependency"],
+    );
+    assert!(
+        out(&s).contains("known exploited (CISA KEV since 2021-12-10)"),
+        "{}",
+        out(&s)
+    );
+    assert!(
+        out(&s).contains("EPSS 0.94 (97th percentile)"),
+        "{}",
+        out(&s)
+    );
+}
+
+#[test]
+fn init_exits_non_zero_when_a_dataset_fails() {
+    let j = Journey::new("init-fail");
+    let (site, key) = publish_fixture(&j);
+    std::fs::write(site.join("kev-20261205.json.gz"), b"tampered").unwrap();
+    let base = serve_dir(site);
+    let o = exfil_published(&j, &base, &key, &["init"]);
+    assert!(!o.status.success(), "{}", out(&o));
+    assert!(
+        err(&o).contains("failed to update cisa://kev"),
+        "{}",
+        err(&o)
+    );
+    assert!(out(&o).contains("installed osv/npm"), "{}", out(&o));
+}
+
+#[test]
+fn dataset_update_names_from_source_when_published_fails() {
+    let j = Journey::new("update-unpublished");
+    let o = exfil_published(
+        &j,
+        "http://127.0.0.1:9/",
+        "00",
+        &["dataset", "update", "cisa://kev"],
+    );
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(err(&o).contains("--from-source"), "{}", err(&o));
 }

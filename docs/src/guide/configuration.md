@@ -74,6 +74,19 @@ ref = "osv://ubuntu"
 Scans never download anything; the data lives under the catalog directory in
 `osv/` and survives `exfil store clean`.
 
+## Published datasets (`[datasets]`)
+
+`exfil init` and `exfil dataset update` install exfil's published, signed
+datasets from its GitHub release. To use a mirror instead:
+
+```toml
+[datasets]
+url = "https://mirror.internal/exfil-datasets/"   # or file:///srv/exfil-datasets/
+```
+
+`EXFIL_DATASETS_URL` beats this. The mirror must hold the manifest's `.sig`
+file too: exfil installs nothing it cannot verify.
+
 ## Container images (`[plugins.image]`)
 
 ```toml

@@ -39,6 +39,8 @@ exfil-remote = { workspace = true, features = ["testreg"] }
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 tiny_http = "0.12"
+flate2 = "1"
+hex = "0.4"
 
 [lints]
 workspace = true
