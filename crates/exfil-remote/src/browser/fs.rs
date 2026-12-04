@@ -56,10 +56,10 @@ impl Default for Limits {
 
 /// Chrome's command line, beyond the defaults chromiumoxide adds.
 ///
-/// `--no-sandbox` only as root: Chrome refuses to start sandboxed as root,
-/// which is how most CI containers run, and a sandbox is worth keeping
-/// everywhere else.
-pub fn launch_args(is_root: bool) -> Vec<String> {
+/// `--no-sandbox` as root: Chrome refuses to start sandboxed as root, which
+/// is how most CI containers run. Elsewhere the sandbox stays on, unless it
+/// cannot start at all (see [`BrowserFs::crawl`]).
+pub fn launch_args(no_sandbox: bool) -> Vec<String> {
     let mut args: Vec<String> = [
         "--headless",
         "--disable-gpu",
@@ -68,7 +68,7 @@ pub fn launch_args(is_root: bool) -> Vec<String> {
     ]
     .map(String::from)
     .to_vec();
-    if is_root {
+    if no_sandbox {
         args.push("--no-sandbox".into());
     }
     args
@@ -169,22 +169,27 @@ impl BrowserFs {
             .prefix("exfil-chrome-")
             .tempdir()
             .context("create a temporary Chrome profile")?;
-        let args: Vec<String> = launch_args(is_root())
-            .into_iter()
-            .map(|a| a.trim_start_matches("--").to_string())
-            .collect();
-        let config = BrowserConfig::builder()
-            .chrome_executable(chrome)
-            .with_head() // `--headless` comes from launch_args
-            .user_data_dir(profile.path())
-            .args(args)
-            .launch_timeout(Duration::from_secs(30))
-            .request_timeout(limits.page_timeout)
-            .build()
-            .map_err(|e| anyhow::anyhow!(e))?;
-        let (mut browser, mut handler) = Browser::launch(config)
+        let mut notes = Vec::new();
+        let (mut browser, mut handler) = match launch(chrome, profile.path(), &limits, is_root())
             .await
-            .with_context(|| format!("launch {}", chrome.display()))?;
+        {
+            Ok(launched) => launched,
+            // Containers without user namespaces (Docker's default seccomp
+            // profile, restricted hosts) leave Chrome no sandbox to start as
+            // a normal user. Try once without one, and say so; if that fails
+            // too, the first error is the one worth reading.
+            Err(first) if !is_root() => match launch(chrome, profile.path(), &limits, true).await {
+                Ok(launched) => {
+                    notes.push(
+                        "headless Chrome could not start its sandbox here; rendering without its sandbox (--no-sandbox)"
+                            .to_string(),
+                    );
+                    launched
+                }
+                Err(_) => return Err(first),
+            },
+            Err(first) => return Err(first),
+        };
         let events = tokio::spawn(async move { while handler.next().await.is_some() {} });
 
         let client = reqwest::Client::builder()
@@ -198,7 +203,7 @@ impl BrowserFs {
             client,
             cap: Capture::default(),
             maps: Vec::new(),
-            notes: Vec::new(),
+            notes,
         };
         let result = crawl
             .pages(&browser, seed, max_pages.max(1), max_depth)
@@ -254,6 +259,31 @@ impl RemoteFs for BrowserFs {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("not captured: {path}"))
     }
+}
+
+/// Start Chrome and its event handler.
+async fn launch(
+    chrome: &Path,
+    profile: &Path,
+    limits: &Limits,
+    no_sandbox: bool,
+) -> Result<(Browser, chromiumoxide::Handler)> {
+    let args: Vec<String> = launch_args(no_sandbox)
+        .into_iter()
+        .map(|a| a.trim_start_matches("--").to_string())
+        .collect();
+    let config = BrowserConfig::builder()
+        .chrome_executable(chrome)
+        .with_head() // `--headless` comes from launch_args
+        .user_data_dir(profile)
+        .args(args)
+        .launch_timeout(Duration::from_secs(30))
+        .request_timeout(limits.page_timeout)
+        .build()
+        .map_err(|e| anyhow::anyhow!(e))?;
+    Browser::launch(config)
+        .await
+        .with_context(|| format!("launch {}", chrome.display()))
 }
 
 /// Close Chrome, killing it if it does not exit in time: a hung browser
@@ -782,6 +812,40 @@ mod tests {
             "{note}"
         );
         assert!(note.contains("1 source maps captured"), "{note}");
+    }
+
+    /// A Chrome that, like one in a container without user namespaces,
+    /// cannot start its sandbox: it starts only with `--no-sandbox`.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_browser_without_a_usable_sandbox_runs_without_it_and_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(chrome) = chrome() else { return };
+        if is_root() {
+            println!("skipped: running as root, where the sandbox is always off");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("chrome");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *--no-sandbox*) exec '{}' \"$@\";; esac\n\
+                 echo 'FATAL: No usable sandbox!' >&2\nexit 1\n",
+                chrome.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let port = serve();
+        let url = format!("http://127.0.0.1:{port}/b");
+        let fs = BrowserFs::crawl(&fake, "test", &url, 1, 0, Limits::default())
+            .await
+            .unwrap();
+        assert!(fs.list("/").await.unwrap().contains(&url));
+        let notes = fs.notes().join("\n");
+        assert!(notes.contains("without its sandbox"), "{notes}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
