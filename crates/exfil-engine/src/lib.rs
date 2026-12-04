@@ -98,6 +98,8 @@ pub struct Summary {
     /// The ruleset changed since the last scan, so the stat fast-path was
     /// bypassed and every file was re-examined under the new rules.
     pub ruleset_changed: bool,
+    /// Wall-clock time spent writing records and findings into the store.
+    pub store_time: std::time::Duration,
 }
 
 /// Content a scan recorded but did not search, by reason.
@@ -769,6 +771,18 @@ async fn persist_file_result(
     summary: &mut Summary,
     hashes: &mut Vec<String>,
 ) -> Result<()> {
+    let started = std::time::Instant::now();
+    let r = persist_file_result_inner(store, fr, summary, hashes).await;
+    summary.store_time += started.elapsed();
+    r
+}
+
+async fn persist_file_result_inner(
+    store: &Store,
+    fr: FileResult,
+    summary: &mut Summary,
+    hashes: &mut Vec<String>,
+) -> Result<()> {
     summary.files += 1;
     summary.matches += fr.matches.len() as u64;
     match fr.examined {
@@ -776,28 +790,28 @@ async fn persist_file_result(
         Examined::Oversize => summary.unexamined.oversize += 1,
         Examined::Failed => summary.unexamined.failed += 1,
     }
-    store.upsert_file(&fr.meta).await?;
-    // Replace, don't append: stale findings from earlier scans of this content
-    // are removed before the fresh ones go in.
-    store.clear_findings(&fr.meta.hash).await?;
-    for m in &fr.matches {
-        store.add_finding(m, &fr.meta.hash).await?;
-    }
-    if let Some(ast) = &fr.ast {
-        if !ast.symbols.is_empty() {
-            let symbols = serde_json::to_value(&ast.symbols).unwrap_or_default();
-            store.upsert_ast(&fr.meta.hash, &ast.lang, &symbols).await?;
-        }
-    }
-    if let Some(ind) = &fr.indicators {
-        if !ind.is_empty() {
-            let value = serde_json::to_value(ind).unwrap_or_default();
-            store.upsert_indicators(&fr.meta.hash, &value).await?;
-        }
-    }
-    if let Some(container) = &fr.contained_in {
-        store.relate_contained_in(&fr.meta.hash, container).await?;
-    }
+    // One transaction per file. Replace, don't append: stale findings from
+    // earlier scans of this content are removed before the fresh ones go in.
+    let ast = fr.ast.as_ref().filter(|a| !a.symbols.is_empty()).map(|a| {
+        (
+            a.lang.as_str(),
+            serde_json::to_value(&a.symbols).unwrap_or_default(),
+        )
+    });
+    let indicators = fr
+        .indicators
+        .as_ref()
+        .filter(|i| !i.is_empty())
+        .map(|i| serde_json::to_value(i).unwrap_or_default());
+    store
+        .write_file(&exfil_store::FileWrite {
+            meta: &fr.meta,
+            matches: &fr.matches,
+            ast,
+            indicators,
+            contained_in: fr.contained_in.as_deref(),
+        })
+        .await?;
     hashes.push(fr.meta.hash);
     Ok(())
 }
@@ -1745,6 +1759,8 @@ mod tests {
             .iter()
             .any(|m| m.rule == "vulnerable-dependency" && m.cve.as_deref() == Some("CVE-1")));
         assert!(all.iter().any(|m| m.rule == "aws-access-key-id"));
+        let s = scan_remote(&fs, "", &pipeline, &store, None).await.unwrap();
+        assert!(s.store_time > std::time::Duration::ZERO, "{s:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

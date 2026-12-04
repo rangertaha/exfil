@@ -240,6 +240,10 @@ enum Command {
         /// reported as "no fix released yet" and count for `--fail-on`.
         #[arg(long)]
         ignore_unfixed: bool,
+        /// After the scan, print where the time went: writing to the store,
+        /// and each scanning task (summed over all threads).
+        #[arg(long)]
+        timings: bool,
         /// Skip files excluded by `.gitignore` (and `.ignore`) rules in the
         /// tree. Off by default: what a project keeps out of version control
         /// and what a security scanner should ignore are different questions,
@@ -527,6 +531,7 @@ async fn main() -> Result<()> {
             respect_gitignore,
             show_secrets,
             ignore_unfixed,
+            timings,
             ranked,
             model,
             name,
@@ -544,6 +549,7 @@ async fn main() -> Result<()> {
                 respect_gitignore,
                 show_secrets,
                 ignore_unfixed,
+                timings,
                 ranked,
                 &model,
                 name,
@@ -887,6 +893,7 @@ async fn cmd_scan(
     respect_gitignore: bool,
     show_secrets: bool,
     ignore_unfixed: bool,
+    timings: bool,
     ranked: bool,
     model_name: &str,
     name: Option<String>,
@@ -1079,6 +1086,7 @@ async fn cmd_scan(
         config: config.map(std::path::Path::to_path_buf),
         ignore_unfixed,
     };
+    let started = std::time::Instant::now();
     let result = target::run(
         target,
         &built.pipeline,
@@ -1090,6 +1098,7 @@ async fn cmd_scan(
         &env,
     )
     .await;
+    let wall = started.elapsed();
     // The scan dropped its sender, so the renderer is finishing; wait for it
     // before printing the summary under the (now final) progress bar. Joining
     // yields the per-severity counts of the matches it just streamed.
@@ -1123,6 +1132,9 @@ async fn cmd_scan(
     scan_hints(&outcome);
     for note in &outcome.notes {
         eprintln!("{note}");
+    }
+    if timings {
+        print_timings(wall, &outcome.summary, &built.pipeline);
     }
 
     // Dependency vulnerability coverage. Read from the store, not from this
@@ -1268,6 +1280,25 @@ fn summary_line(outcome: &target::Outcome) -> String {
             "scanned {} image file(s): {} matches, {} unreadable ({mode})",
             s.files, s.matches, s.errors
         ),
+    }
+}
+
+/// `--timings`: where a scan's time went.
+fn print_timings(wall: std::time::Duration, s: &exfil_engine::Summary, p: &exfil_task::Pipeline) {
+    let secs = |d: std::time::Duration| d.as_secs_f64();
+    eprintln!(
+        "timings: {:.2}s wall, {:.2}s writing to the store",
+        secs(wall),
+        secs(s.store_time)
+    );
+    for t in p.timings().iter().filter(|t| t.calls > 0) {
+        eprintln!(
+            "  {:<24} {:>9.2}s  {:>8} files  {:>9.3}ms/file",
+            t.name,
+            secs(t.total),
+            t.calls,
+            secs(t.total) * 1000.0 / t.calls as f64
+        );
     }
 }
 

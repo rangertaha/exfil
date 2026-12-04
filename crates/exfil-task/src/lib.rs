@@ -193,6 +193,27 @@ pub trait FileTask: Send + Sync {
 /// then executes them for one file.
 pub struct Pipeline {
     tasks: Vec<Box<dyn FileTask>>,
+    /// Per task (same order as `tasks`): time spent in `run` and calls.
+    /// Atomics, because files are processed on several threads at once.
+    stats: Vec<TaskStat>,
+}
+
+#[derive(Default)]
+struct TaskStat {
+    nanos: std::sync::atomic::AtomicU64,
+    calls: std::sync::atomic::AtomicU64,
+}
+
+/// How long one task has spent so far, summed over every file (and every
+/// thread, so the total can exceed the scan's wall-clock time).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskTiming {
+    /// The task's [`FileTask::name`].
+    pub name: String,
+    /// Total time in [`FileTask::run`].
+    pub total: std::time::Duration,
+    /// Files it ran on.
+    pub calls: u64,
 }
 
 impl std::fmt::Debug for Pipeline {
@@ -223,7 +244,28 @@ impl Pipeline {
     /// is a configuration error and returns `Err` here — before any scanning.
     pub fn new(tasks: Vec<Box<dyn FileTask>>) -> Result<Self> {
         let ordered = toposort(tasks)?;
-        Ok(Self { tasks: ordered })
+        let stats = ordered.iter().map(|_| TaskStat::default()).collect();
+        Ok(Self {
+            tasks: ordered,
+            stats,
+        })
+    }
+
+    /// Time spent per task since the pipeline was built, slowest first.
+    pub fn timings(&self) -> Vec<TaskTiming> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut out: Vec<TaskTiming> = self
+            .tasks
+            .iter()
+            .zip(&self.stats)
+            .map(|(t, s)| TaskTiming {
+                name: t.name().to_string(),
+                total: std::time::Duration::from_nanos(s.nanos.load(Relaxed)),
+                calls: s.calls.load(Relaxed),
+            })
+            .collect();
+        out.sort_by_key(|t| std::cmp::Reverse(t.total));
+        out
     }
 
     /// The tasks in execution order.
@@ -255,7 +297,7 @@ impl Pipeline {
         available.insert(ArtifactKind::Bytes, Artifact::Bytes(bytes));
 
         let mut out = FileArtifacts::default();
-        for task in &self.tasks {
+        for (task, stat) in self.tasks.iter().zip(&self.stats) {
             if binary_only && !task.binary_safe() {
                 continue;
             }
@@ -265,8 +307,15 @@ impl Pipeline {
             let Some(input) = available.get(&task.needs()) else {
                 continue; // an upstream task didn't apply; nothing to feed this
             };
-            let produced = task
-                .run(path, input)
+            let started = std::time::Instant::now();
+            let produced = task.run(path, input);
+            stat.nanos.fetch_add(
+                started.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            stat.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let produced = produced
                 .map_err(|e| e.context(format!("task {:?} on {}", task.name(), path.display())))?;
             match produced {
                 Artifact::Matches(mut m) => out.matches.append(&mut m),
@@ -388,6 +437,35 @@ mod tests {
         let ast_pos = names.iter().position(|n| *n == "ast").unwrap();
         let taint_pos = names.iter().position(|n| *n == "taint").unwrap();
         assert!(ast_pos < taint_pos, "ast must precede taint: {names:?}");
+    }
+
+    #[test]
+    fn timings_count_each_task_that_ran() {
+        let pipeline = Pipeline::new(vec![
+            task("regex", ArtifactKind::Bytes, ArtifactKind::Matches),
+            task("ast", ArtifactKind::Bytes, ArtifactKind::Ast),
+        ])
+        .unwrap();
+        for _ in 0..3 {
+            pipeline.run_file(Path::new("a.py"), b"x".to_vec()).unwrap();
+        }
+        let t = pipeline.timings();
+        let regex = t.iter().find(|t| t.name == "regex").unwrap();
+        assert_eq!(regex.calls, 3);
+        assert_eq!(t.iter().find(|t| t.name == "ast").unwrap().calls, 3);
+        // Binary-only runs skip text tasks, so they are not counted.
+        pipeline
+            .run_file_binary_only(Path::new("a.bin"), vec![0])
+            .unwrap();
+        assert_eq!(
+            pipeline
+                .timings()
+                .iter()
+                .find(|t| t.name == "regex")
+                .unwrap()
+                .calls,
+            3
+        );
     }
 
     #[test]
