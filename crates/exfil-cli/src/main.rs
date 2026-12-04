@@ -1082,6 +1082,21 @@ async fn cmd_scan(
     }
     scan_hints(&outcome);
 
+    // Dependency vulnerability coverage. Read from the store, not from this
+    // run: an unchanged lockfile is not re-read, but the note that it could
+    // not be checked is still true and still stored.
+    let unchecked =
+        exfil_engine::setup::unchecked_lockfiles(&store, config, gate_scope.as_deref()).await?;
+    if !unchecked.lockfiles.is_empty() {
+        eprintln!(
+            "vulnerability data missing for {} \u{2014} run: exfil dataset update osv://all",
+            unchecked.ecosystems.join(", ")
+        );
+    }
+    for line in exfil_engine::setup::stale_vuln_warnings(config) {
+        eprintln!("{line}");
+    }
+
     // CI gate. Deliberately checked against the stored state rather than only
     // what this run re-read: an incremental scan re-reads just the changed
     // files, and a critical sitting in a file that did not change is still a
@@ -1123,6 +1138,21 @@ async fn cmd_scan(
                 "! gate passed, but {} file(s) went unsearched ({})",
                 s.unexamined.total() + s.errors + s.skipped,
                 why.join(", ")
+            );
+        }
+        if breaching == 0 && !unchecked.lockfiles.is_empty() {
+            let n = unchecked.lockfiles.len();
+            let ecos = unchecked.ecosystems.join(", ");
+            if exfil_engine::setup::vuln_opted_in(config) {
+                eprintln!(
+                    "\u{2717} gate not passed: lockfiles were not checked for vulnerabilities \
+                     (no data for {ecos}) \u{2014} run: exfil dataset update osv://all"
+                );
+                std::process::exit(2);
+            }
+            eprintln!(
+                "! gate passed, but {n} lockfile(s) not checked for vulnerabilities \
+                 (no data for {ecos}) \u{2014} run: exfil dataset update osv://all"
             );
         }
         if breaching > 0 {
@@ -1317,6 +1347,12 @@ async fn cmd_datasets_update(
             }
             continue;
         }
+        // OSV vulnerability data is an index on disk, not rules in the
+        // catalog: scans read it offline.
+        if let Some(which) = reference.strip_prefix("osv://") {
+            update_osv(which).await;
+            continue;
+        }
         match registry.fetch(&reference).await {
             Ok(mut dataset) => {
                 // A configured entry's name is what it is stored under, so the
@@ -1336,6 +1372,42 @@ async fn cmd_datasets_update(
 
 /// Download a MITRE reference catalog into the local catalog store. Currently
 /// `cwe` (CVE/CPE are planned). These enrich findings; they are not rules.
+/// Download OSV data for one ecosystem (`osv://npm`) or every supported one
+/// (`osv://all`). One ecosystem failing does not stop the others.
+async fn update_osv(which: &str) {
+    use exfil_scan::vuln::Ecosystem;
+    let ecosystems: Vec<Ecosystem> = if which == "all" {
+        Ecosystem::ALL.to_vec()
+    } else if let Some(eco) = Ecosystem::from_osv_name(which) {
+        vec![eco]
+    } else {
+        let known: Vec<&str> = Ecosystem::ALL.iter().map(|e| e.osv_name()).collect();
+        eprintln!(
+            "unknown OSV ecosystem {which:?} (known: all, {})",
+            known.join(", ")
+        );
+        return;
+    };
+    let dir = match exfil_engine::setup::osv_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("failed to locate the catalog directory: {e:#}");
+            return;
+        }
+    };
+    for eco in ecosystems {
+        eprintln!("downloading OSV {} advisories\u{2026}", eco.osv_name());
+        match exfil_source::osv::update(eco, &dir).await {
+            Ok(meta) => println!(
+                "updated OSV {} ({} advisories)",
+                eco.osv_name(),
+                meta.advisories
+            ),
+            Err(e) => eprintln!("failed to update osv://{}: {e:#}", eco.osv_name()),
+        }
+    }
+}
+
 async fn update_mitre(catalog: &exfil_store::Store, kind: &str) -> Result<()> {
     match kind {
         "cwe" => {

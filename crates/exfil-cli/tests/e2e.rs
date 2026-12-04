@@ -694,3 +694,175 @@ fn a_missing_target_is_an_error_not_a_clean_scan() {
     );
     assert!(err(&o).contains("does not exist"), "{}", err(&o));
 }
+
+// ── Dependency vulnerability matching (OSV) ─────────────────────────────────
+
+/// Run `exfil` with an explicit config file, so a developer's real config
+/// (and its `[[update]]` entries) never decides what a test sees.
+fn exfil_cfg(sb: &Journey, cfg: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_exfil"))
+        .arg("--store")
+        .arg(&sb.store)
+        .arg("--config")
+        .arg(cfg)
+        .args(args)
+        .env("EXFIL_CATALOG_DIR", &sb.catalog)
+        .output()
+        .expect("run exfil")
+}
+
+/// A config file in the sandbox; `osv` adds an `[[update]]` entry for OSV.
+fn write_config(sb: &Journey, osv: bool) -> PathBuf {
+    let path = sb.base.join(if osv { "osv.toml" } else { "plain.toml" });
+    let mut text = String::from("[[update]]\nname = \"security\"\nref = \"builtin://security\"\n");
+    if osv {
+        text.push_str("\n[[update]]\nname = \"osv\"\nref = \"osv://all\"\n");
+    }
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// A fixture OSV index for npm in the sandbox catalog: lodash < 4.17.19 is
+/// vulnerable (GHSA-p6mc-m468-83gw / CVE-2020-8203).
+fn write_npm_index(sb: &Journey) {
+    use exfil_scan::vuln::{
+        write_index, Advisory, Ecosystem, Event, Index, IndexMeta, Range, RangeKind,
+    };
+    let index = Index {
+        ecosystem: Ecosystem::Npm,
+        by_package: std::collections::HashMap::from([(
+            "lodash".to_string(),
+            vec![Advisory {
+                id: "GHSA-p6mc-m468-83gw".into(),
+                aliases: vec!["CVE-2020-8203".into()],
+                summary: "Prototype Pollution in lodash".into(),
+                severity: Some(exfil_core::Severity::High),
+                cvss: None,
+                cwe: vec![],
+                ranges: vec![Range {
+                    kind: RangeKind::Semver,
+                    events: vec![
+                        Event::Introduced("0".into()),
+                        Event::Fixed("4.17.19".into()),
+                    ],
+                }],
+                versions: vec![],
+            }],
+        )]),
+    };
+    let meta = IndexMeta {
+        ecosystem: "npm".into(),
+        downloaded_unix: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        advisories: 1,
+    };
+    write_index(&sb.catalog.join("osv"), &index, &meta).unwrap();
+}
+
+/// A project directory holding a lockfile that pins vulnerable lodash.
+fn lockfile_project(sb: &Journey) -> PathBuf {
+    let app = sb.base.join("web");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("package-lock.json"),
+        r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "web" },
+    "node_modules/lodash": { "version": "4.17.15" }
+  }
+}"#,
+    )
+    .unwrap();
+    app
+}
+
+#[test]
+fn a_vulnerable_lockfile_is_reported_offline() {
+    let j = Journey::new("osv-match");
+    let cfg = write_config(&j, true);
+    write_npm_index(&j);
+    let app = lockfile_project(&j);
+
+    let o = exfil_cfg(&j, &cfg, &["scan", app.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", err(&o));
+
+    let s = exfil_cfg(&j, &cfg, &["search", "rule=vulnerable-dependency"]);
+    assert_eq!(finding_count(&out(&s)), 1, "{}", out(&s));
+    assert!(
+        out(&s).contains("npm install lodash@4.17.19"),
+        "{}",
+        out(&s)
+    );
+}
+
+#[test]
+fn fail_on_refuses_unchecked_lockfiles_once_opted_in() {
+    let j = Journey::new("osv-gate-optin");
+    let cfg = write_config(&j, true);
+    let app = lockfile_project(&j);
+
+    let o = exfil_cfg(
+        &j,
+        &cfg,
+        &["scan", app.to_str().unwrap(), "--fail-on", "critical"],
+    );
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "stdout:\n{}\nstderr:\n{}",
+        out(&o),
+        err(&o)
+    );
+    assert!(
+        err(&o).contains("not checked for vulnerabilities"),
+        "{}",
+        err(&o)
+    );
+}
+
+#[test]
+fn fail_on_warns_but_passes_before_opting_in() {
+    let j = Journey::new("osv-gate-plain");
+    let cfg = write_config(&j, false);
+    let app = lockfile_project(&j);
+
+    let o = exfil_cfg(
+        &j,
+        &cfg,
+        &["scan", app.to_str().unwrap(), "--fail-on", "critical"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(
+        err(&o).contains("lockfile(s) not checked for vulnerabilities"),
+        "{}",
+        err(&o)
+    );
+}
+
+#[test]
+fn updating_vuln_data_rechecks_unchanged_lockfiles() {
+    let j = Journey::new("osv-rescan");
+    let cfg = write_config(&j, true);
+    let app = lockfile_project(&j);
+
+    // No data yet: the lockfile is recorded as unchecked.
+    assert!(exfil_cfg(&j, &cfg, &["scan", app.to_str().unwrap()])
+        .status
+        .success());
+    let s = exfil_cfg(&j, &cfg, &["search", "rule=vulnerability-data-missing"]);
+    assert_eq!(finding_count(&out(&s)), 1, "{}", out(&s));
+
+    // Data arrives; nothing in the tree changed.
+    write_npm_index(&j);
+    let o = exfil_cfg(&j, &cfg, &["scan", app.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(unchanged_count(&out(&o)), 0, "{}", out(&o));
+
+    let s = exfil_cfg(&j, &cfg, &["search", "rule=vulnerable-dependency"]);
+    assert_eq!(finding_count(&out(&s)), 1, "{}", out(&s));
+    let s = exfil_cfg(&j, &cfg, &["search", "rule=vulnerability-data-missing"]);
+    assert_eq!(finding_count(&out(&s)), 0, "{}", out(&s));
+}

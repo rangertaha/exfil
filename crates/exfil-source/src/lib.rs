@@ -14,6 +14,7 @@
 
 pub mod feed;
 pub mod mitre;
+pub mod osv;
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;

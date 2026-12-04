@@ -92,9 +92,168 @@ pub async fn build_pipeline(
         "{}\n{yara_from_feeds}",
         load_plugin_files(config, "yara", "rules")
     );
+    // Dependency vulnerability matching reads the local OSV index only; a
+    // scan never downloads anything.
+    let vuln = match osv_dir() {
+        Ok(dir) if vuln_enabled(config) => Some(exfil_scan::VulnScanner::new(dir)),
+        _ => None,
+    };
     let (pipeline, skipped) =
-        exfil_scan::pipeline_with_rules(rules, &clamav_signatures, &yara_rules, policy, None)?;
+        exfil_scan::pipeline_with_rules(rules, &clamav_signatures, &yara_rules, policy, vuln)?;
     Ok(BuiltPipeline { pipeline, skipped })
+}
+
+/// Where the OSV vulnerability indexes live: the catalog's `osv/` directory.
+pub fn osv_dir() -> Result<std::path::PathBuf> {
+    Ok(exfil_config::catalog_dir()?.join("osv"))
+}
+
+/// Whether dependency vulnerability matching runs: `[plugins.vuln] enabled`,
+/// on unless set to `false`.
+pub fn vuln_enabled(config: Option<&Path>) -> bool {
+    exfil_config::load(config)
+        .ok()
+        .and_then(|c| c.plugin_field("vuln", "enabled"))
+        .is_none_or(|v| v != "false")
+}
+
+/// The fingerprint entries for the OSV indexes under `dir`: which ecosystems
+/// have data, and when each was downloaded. Updating vulnerability data moves
+/// the fingerprint, so a rescan re-checks lockfiles that did not change.
+pub fn osv_fingerprint(dir: &Path) -> Vec<String> {
+    use exfil_scan::vuln::{read_meta, Ecosystem};
+    Ecosystem::ALL
+        .iter()
+        .map(|&eco| match read_meta(dir, eco) {
+            Some(m) => format!("osv:{}={}", eco.file_stem(), m.downloaded_unix),
+            None => format!("osv:{}=absent", eco.file_stem()),
+        })
+        .collect()
+}
+
+/// Whether the user has opted in to vulnerability matching: an `[[update]]`
+/// entry fetches `osv://…`, or OSV data was downloaded into `dir` at some
+/// point. Until then the `--fail-on` gate only warns about unchecked
+/// lockfiles, so upgrading exfil alone never breaks a CI job.
+pub fn vuln_opted_in_at(updates: &[exfil_config::Update], dir: &Path) -> bool {
+    updates.iter().any(|u| u.reference.starts_with("osv://"))
+        || exfil_scan::vuln::Ecosystem::ALL
+            .iter()
+            .any(|&eco| exfil_scan::vuln::meta_path(dir, eco).exists())
+}
+
+/// [`vuln_opted_in_at`] for the configured updates and the catalog's OSV dir.
+pub fn vuln_opted_in(config: Option<&Path>) -> bool {
+    let updates = exfil_config::load(config)
+        .map(|c| c.update)
+        .unwrap_or_default();
+    osv_dir().is_ok_and(|dir| vuln_opted_in_at(&updates, &dir))
+}
+
+/// `[plugins.vuln] max-age` in days: `"7d"` or a bare number; default 7.
+pub fn vuln_max_age_days(config: Option<&Path>) -> u64 {
+    exfil_config::load(config)
+        .ok()
+        .and_then(|c| c.plugin_field("vuln", "max-age"))
+        .and_then(|v| parse_days(&v))
+        .unwrap_or(7)
+}
+
+/// Parse `"7d"` / `"7"` as a number of days.
+pub fn parse_days(v: &str) -> Option<u64> {
+    let v = v.trim();
+    v.strip_suffix('d').unwrap_or(v).trim().parse().ok()
+}
+
+/// Ecosystems under `dir` whose data is older than `max_days` at `now_unix`,
+/// with their age in whole days.
+pub fn stale_osv(
+    dir: &Path,
+    max_days: u64,
+    now_unix: u64,
+) -> Vec<(exfil_scan::vuln::Ecosystem, u64)> {
+    exfil_scan::vuln::Ecosystem::ALL
+        .iter()
+        .filter_map(|&eco| {
+            let meta = exfil_scan::vuln::read_meta(dir, eco)?;
+            let days = now_unix.saturating_sub(meta.downloaded_unix) / 86_400;
+            (days > max_days).then_some((eco, days))
+        })
+        .collect()
+}
+
+/// Lockfiles in a scanned tree that have no vulnerability data to be checked
+/// against, and the ecosystems they belong to.
+#[derive(Debug, Default)]
+pub struct Unchecked {
+    /// Paths of the unchecked lockfiles.
+    pub lockfiles: Vec<String>,
+    /// Their ecosystems' OSV names, sorted, without repeats.
+    pub ecosystems: Vec<&'static str>,
+}
+
+/// Stored `vulnerability-data-missing` findings under `scope` (all of them
+/// when `scope` is `None`). Read from the store rather than from one run: an
+/// unchanged lockfile is not re-read, but the note that it could not be
+/// checked is still true. Empty when dependency matching is turned off.
+pub async fn unchecked_lockfiles(
+    store: &Store,
+    config: Option<&Path>,
+    scope: Option<&str>,
+) -> Result<Unchecked> {
+    let mut out = Unchecked::default();
+    if !vuln_enabled(config) {
+        return Ok(out);
+    }
+    let rule = exfil_scan::vuln::scanner::RULE_DATA_MISSING;
+    for m in store.search_findings(&format!("rule={rule}")).await? {
+        if m.rule != rule || !scope.is_none_or(|root| under(&m.path, root)) {
+            continue;
+        }
+        if let Some(eco) = exfil_scan::vuln::lockfile::detect(Path::new(&m.path)) {
+            if !out.ecosystems.contains(&eco.osv_name()) {
+                out.ecosystems.push(eco.osv_name());
+            }
+        }
+        out.lockfiles.push(m.path);
+    }
+    out.ecosystems.sort_unstable();
+    Ok(out)
+}
+
+/// Whether finding path `path` lies inside directory `root` (whole path
+/// components, so `app-legacy` is not under `app`).
+fn under(path: &str, root: &str) -> bool {
+    let root = root.trim_end_matches(['/', '\\']);
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with(['/', '\\']))
+}
+
+/// One warning line per ecosystem whose downloaded vulnerability data is
+/// older than `[plugins.vuln] max-age`. Stale data is not a failure: it still
+/// finds every vulnerability it knows about.
+pub fn stale_vuln_warnings(config: Option<&Path>) -> Vec<String> {
+    if !vuln_enabled(config) {
+        return Vec::new();
+    }
+    let Ok(dir) = osv_dir() else {
+        return Vec::new();
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    stale_osv(&dir, vuln_max_age_days(config), now)
+        .into_iter()
+        .map(|(eco, days)| {
+            format!(
+                "warning: {} vulnerability data is {days} days old \u{2014} run: exfil dataset update osv://all",
+                eco.osv_name()
+            )
+        })
+        .collect()
 }
 
 /// A stable fingerprint of the ruleset a scan would apply: the built-in rules
@@ -114,6 +273,9 @@ pub async fn ruleset_fingerprint(config: Option<&Path>) -> String {
         for rule in catalog.all_rules().await.unwrap_or_default() {
             entries.push(format!("{}={}", rule.name, rule.pattern));
         }
+    }
+    if let Ok(dir) = osv_dir() {
+        entries.extend(osv_fingerprint(&dir));
     }
     entries.sort();
     entries.dedup();
@@ -141,6 +303,68 @@ pub fn load_plugin_files(config: Option<&Path>, plugin: &str, field: &str) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn osv_meta(dir: &Path, eco: exfil_scan::vuln::Ecosystem, when: u64) {
+        std::fs::create_dir_all(dir).unwrap();
+        let meta = exfil_scan::vuln::IndexMeta {
+            ecosystem: eco.osv_name().into(),
+            downloaded_unix: when,
+            advisories: 1,
+        };
+        std::fs::write(
+            exfil_scan::vuln::meta_path(dir, eco),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn osv_fingerprint_moves_when_data_is_downloaded_or_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = osv_fingerprint(dir.path());
+        osv_meta(dir.path(), exfil_scan::vuln::Ecosystem::Npm, 1);
+        let after = osv_fingerprint(dir.path());
+        assert_ne!(before, after);
+        osv_meta(dir.path(), exfil_scan::vuln::Ecosystem::Npm, 2);
+        assert_ne!(after, osv_fingerprint(dir.path()));
+    }
+
+    #[test]
+    fn opting_in_is_an_osv_update_entry_or_downloaded_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let builtin = exfil_config::Update {
+            name: "security".into(),
+            reference: "builtin://security".into(),
+        };
+        assert!(!vuln_opted_in_at(
+            std::slice::from_ref(&builtin),
+            dir.path()
+        ));
+        let osv = exfil_config::Update {
+            name: "osv".into(),
+            reference: "osv://all".into(),
+        };
+        assert!(vuln_opted_in_at(&[builtin.clone(), osv], dir.path()));
+        osv_meta(dir.path(), exfil_scan::vuln::Ecosystem::Go, 1);
+        assert!(vuln_opted_in_at(&[builtin], dir.path()));
+    }
+
+    #[test]
+    fn max_age_parses_days() {
+        assert_eq!(parse_days("7d"), Some(7));
+        assert_eq!(parse_days(" 30 "), Some(30));
+        assert_eq!(parse_days("1w"), None);
+    }
+
+    #[test]
+    fn stale_data_is_reported_with_its_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = 86_400;
+        osv_meta(dir.path(), exfil_scan::vuln::Ecosystem::Npm, 0);
+        osv_meta(dir.path(), exfil_scan::vuln::Ecosystem::PyPI, 9 * day);
+        let stale = stale_osv(dir.path(), 7, 10 * day);
+        assert_eq!(stale, vec![(exfil_scan::vuln::Ecosystem::Npm, 10)]);
+    }
 
     /// A config with no `[database]` block keeps the embedded stores.
     #[test]

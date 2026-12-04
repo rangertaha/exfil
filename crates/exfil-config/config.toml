@@ -67,9 +67,29 @@
 # [plugins.clamav]
 # signatures = []     # e.g. ["sigs/custom.ndb"]
 
+# Known-vulnerability matching for dependencies. Lockfiles (package-lock.json,
+# yarn.lock, pnpm-lock.yaml, poetry.lock, uv.lock, Pipfile.lock,
+# requirements*.txt, Cargo.lock, go.mod, Gemfile.lock, composer.lock) are
+# checked against a local copy of the OSV.dev database — download it with
+# `exfil dataset update osv://all` (see the [[update]] entry below). Scans
+# never go online. Data older than `max-age` gets a warning.
+# [plugins.vuln]
+# enabled = true
+# max-age = "7d"
+
 # ── Datasets to download ─────────────────────────────────────────────────────
 # `exfil pull` with no argument (re)downloads every [[update]] entry. The
 # built-in security ruleset ships enabled; add your own entries below.
 [[update]]
 name = "security"
 ref = "builtin://security"
+
+# OSV.dev vulnerability data for npm, PyPI, crates.io, Go, RubyGems and
+# Packagist (several hundred MB in total, from
+# osv-vulnerabilities.storage.googleapis.com). Uncomment to have
+# `exfil dataset update` fetch it; once enabled (or once any OSV data has been
+# downloaded), `exfil scan --fail-on` fails when a lockfile could not be
+# checked. Use `osv://npm` etc. for a single ecosystem.
+# [[update]]
+# name = "osv"
+# ref = "osv://all"
