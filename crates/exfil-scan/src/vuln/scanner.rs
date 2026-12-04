@@ -840,8 +840,16 @@ mod tests {
             .iter()
             .find(|f| f.cve.as_deref() == Some("CVE-2099-0001"))
             .expect("a finding for the second CVE");
-        assert!(!other.snippet.as_str().contains("known exploited"), "{}", other.snippet.as_str());
-        assert!(!other.snippet.as_str().contains("EPSS"), "{}", other.snippet.as_str());
+        assert!(
+            !other.snippet.as_str().contains("known exploited"),
+            "{}",
+            other.snippet.as_str()
+        );
+        assert!(
+            !other.snippet.as_str().contains("EPSS"),
+            "{}",
+            other.snippet.as_str()
+        );
         let own = m
             .iter()
             .find(|f| f.cve.as_deref() == Some("CVE-2020-8203"))
