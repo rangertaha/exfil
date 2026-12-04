@@ -10,13 +10,15 @@
 //! report, and lets the `--fail-on` gate refuse to call unchecked
 //! dependencies clean.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
 use exfil_core::{Match, Severity, Snippet};
 
-use super::{lockfile, range, read_index, Advisory, Ecosystem, Index, Package};
+use super::os::{self, DbKind, OsPackage, OsRelease};
+use super::{lockfile, os_key, range, read_index, Advisory, Ecosystem, Index, Package};
 use crate::Scanner;
 
 /// Rule for a dependency version an advisory affects.
@@ -29,6 +31,9 @@ pub const RULE_DATA_MISSING: &str = "vulnerability-data-missing";
 /// Rule for a lockfile that was not, or not fully, checked: it would not
 /// parse, or some versions were not recognised.
 pub const RULE_INCOMPLETE: &str = "dependency-check-incomplete";
+/// Rule for an image whose OS packages could not be checked at all
+/// (unrecognised distribution, unsupported package database).
+pub const RULE_OS_UNCHECKED: &str = "os-packages-not-checked";
 
 /// Longest advisory summary carried into a snippet.
 const SUMMARY_CHARS: usize = 80;
@@ -40,6 +45,9 @@ type Loaded = std::result::Result<Option<Arc<Index>>, String>;
 pub struct VulnScanner {
     dir: PathBuf,
     loaded: [OnceLock<Loaded>; 12],
+    /// CVE → severity, per ecosystem, for advisories that rate themselves:
+    /// lets an unrated advisory (a DSA, an RLSA) borrow its CVE's rating.
+    rated: [OnceLock<HashMap<String, Severity>>; 12],
     ignore_unfixed: bool,
 }
 
@@ -49,6 +57,7 @@ impl VulnScanner {
         Self {
             dir: index_dir,
             loaded: Default::default(),
+            rated: Default::default(),
             ignore_unfixed: false,
         }
     }
@@ -114,18 +123,26 @@ fn group_by_cve<'a>(eco: Ecosystem, hits: Vec<(&'a Advisory, Option<String>)>) -
 /// A group's severity: the first member's own label, else the first CVSS
 /// score among members, else Medium.
 fn group_severity(g: &Group<'_>) -> Severity {
-    if let Some(s) = g.advisories.iter().find_map(|a| a.severity) {
-        return s;
+    group_rating(g).unwrap_or(Severity::Medium)
+}
+
+/// A group's own rating, if any member has one (label, then CVSS).
+fn group_rating(g: &Group<'_>) -> Option<Severity> {
+    g.advisories.iter().find_map(|a| a.severity).or_else(|| {
+        g.advisories
+            .iter()
+            .find_map(|a| a.cvss.as_deref().and_then(cvss_score))
+            .map(score_severity)
+    })
+}
+
+/// The command that upgrades OS package `name` on `eco`'s distributions.
+fn os_fix_command(eco: Ecosystem, name: &str) -> String {
+    match eco {
+        Ecosystem::Debian | Ecosystem::Ubuntu => format!("apt-get install --only-upgrade {name}"),
+        Ecosystem::Alpine => format!("apk upgrade {name}"),
+        _ => format!("dnf upgrade {name}"),
     }
-    if let Some(s) = g
-        .advisories
-        .iter()
-        .find_map(|a| a.cvss.as_deref().and_then(cvss_score))
-        .map(score_severity)
-    {
-        return s;
-    }
-    Severity::Medium
 }
 
 /// Severity for an advisory: its own label, else its CVSS score, else Medium.
@@ -302,6 +319,158 @@ impl VulnScanner {
     }
 }
 
+impl VulnScanner {
+    /// CVE → rating across `eco`'s whole index, built on first use.
+    fn ratings(&self, eco: Ecosystem) -> &HashMap<String, Severity> {
+        let slot = Ecosystem::ALL.iter().position(|e| *e == eco).unwrap_or(0);
+        self.rated[slot].get_or_init(|| {
+            let mut out = HashMap::new();
+            if let Ok(Some(index)) = self.index(eco) {
+                for adv in index.by_package.values().flatten() {
+                    let rating = adv
+                        .severity
+                        .or_else(|| adv.cvss.as_deref().and_then(cvss_score).map(score_severity));
+                    if let (Some(cve), Some(r)) = (cve_of(adv), rating) {
+                        out.entry(cve).or_insert(r);
+                    }
+                }
+            }
+            out
+        })
+    }
+
+    /// Check an image's OS package database at `db_path` (a finding path).
+    /// `release` is the image's distribution, or why it could not be told.
+    pub fn scan_os(
+        &self,
+        db_path: &str,
+        kind: DbKind,
+        release: std::result::Result<&OsRelease, &str>,
+        content: &[u8],
+    ) -> Vec<Match> {
+        let path = Path::new(db_path);
+        let release = match release {
+            Ok(r) => r,
+            Err(why) => {
+                return vec![Self::os_unchecked(path, why)];
+            }
+        };
+        let packages = match os::parse(kind, content) {
+            Ok(p) => p,
+            Err(e) => return vec![Self::os_unchecked(path, &format!("{e:#}"))],
+        };
+        self.match_os(db_path, release, &packages)
+    }
+
+    /// The Info finding for an image whose OS packages were not checked.
+    fn os_unchecked(path: &Path, why: &str) -> Match {
+        Match {
+            rule: RULE_OS_UNCHECKED.into(),
+            path: path.to_string_lossy().into_owned(),
+            line: 1,
+            col: 1,
+            snippet: Snippet::describe(format!(
+                "OS packages not checked for vulnerabilities: {why}"
+            )),
+            severity: Some(Severity::Info),
+            cwe: None,
+            cve: None,
+        }
+    }
+
+    /// Match already-parsed OS `packages` of `release` against its index.
+    pub fn match_os(&self, db_path: &str, release: &OsRelease, packages: &[OsPackage]) -> Vec<Match> {
+        let path = Path::new(db_path);
+        let eco = release.eco;
+        let index = match self.index(eco) {
+            Ok(Some(index)) => index,
+            Ok(None) => {
+                let why = format!("no {} vulnerability data", eco.osv_name());
+                return vec![Self::missing(path, eco, why)];
+            }
+            Err(e) => {
+                let why = format!("{} vulnerability data unreadable ({e})", eco.osv_name());
+                return vec![Self::missing(path, eco, why)];
+            }
+        };
+        // Debian, Ubuntu and Alpine publish per source package; the rpm
+        // distributions per binary package.
+        let by_source = matches!(eco, Ecosystem::Debian | Ecosystem::Ubuntu | Ecosystem::Alpine);
+        let mut out = Vec::new();
+        for pkg in packages {
+            let (name, version) = if by_source {
+                (&pkg.source, &pkg.source_version)
+            } else {
+                (&pkg.name, &pkg.version)
+            };
+            let Some(advisories) = index.by_package.get(&os_key(&release.release, name)) else {
+                continue;
+            };
+            let hits = advisories
+                .iter()
+                .filter(|a| range::affects(eco, a, version))
+                .map(|a| (a, range::fixed_in(eco, a, version)))
+                .collect();
+            for g in group_by_cve(eco, hits) {
+                if self.ignore_unfixed && g.fix.is_none() {
+                    continue;
+                }
+                out.push(self.os_finding(path, eco, pkg, &g));
+            }
+        }
+        out
+    }
+
+    /// The severity of an OS group: its own rating, else one borrowed from
+    /// another advisory for the same CVE (the same distribution; Rocky and
+    /// Alma also from Red Hat, which they rebuild), else Medium.
+    fn os_severity(&self, eco: Ecosystem, g: &Group<'_>) -> Severity {
+        if let Some(r) = group_rating(g) {
+            return r;
+        }
+        let Some(cve) = &g.cve else {
+            return Severity::Medium;
+        };
+        let mut sources = vec![eco];
+        if matches!(eco, Ecosystem::RockyLinux | Ecosystem::AlmaLinux) {
+            sources.push(Ecosystem::RedHat);
+        }
+        sources
+            .into_iter()
+            .find_map(|e| self.ratings(e).get(cve).copied())
+            .unwrap_or(Severity::Medium)
+    }
+
+    fn os_finding(&self, path: &Path, eco: Ecosystem, pkg: &OsPackage, g: &Group<'_>) -> Match {
+        let link = format!("https://osv.dev/vulnerability/{}", g.advisories[0].id);
+        let remedy = match &g.fix {
+            Some(v) => format!("fix: upgrade to {v} ({})", os_fix_command(eco, &pkg.name)),
+            None => "no fix released yet".to_string(),
+        };
+        let source = if pkg.source != pkg.name {
+            format!(" (source {})", pkg.source)
+        } else {
+            String::new()
+        };
+        let text = format!(
+            "{} {}{source} — {} — {remedy} — {link}",
+            pkg.name,
+            pkg.version,
+            Self::describe_group(g)
+        );
+        Match {
+            rule: RULE_VULNERABLE.into(),
+            path: path.to_string_lossy().into_owned(),
+            line: pkg.line.max(1),
+            col: 1,
+            snippet: Snippet::describe(text),
+            severity: Some(self.os_severity(eco, g)),
+            cwe: g.advisories.iter().find_map(|a| a.cwe.first().cloned()),
+            cve: Some(g.cve.clone().unwrap_or_else(|| g.advisories[0].id.clone())),
+        }
+    }
+}
+
 impl Scanner for VulnScanner {
     fn name(&self) -> &str {
         "vuln"
@@ -390,6 +559,7 @@ impl Scanner for VulnScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vuln::os::{DbKind, OsPackage, OsRelease};
     use crate::vuln::{write_index, Event, IndexMeta, Range, RangeKind};
     use std::collections::HashMap;
 
@@ -627,5 +797,124 @@ mod tests {
         let (_d, s) = scanner_with(vec![lodash_advisory(None)]);
         let s = s.with_ignore_unfixed(true);
         assert!(scan(&s, "package-lock.json", &lock("4.17.15")).is_empty());
+    }
+
+    fn os_adv(id: &str, cve: &str, fixed: Option<&str>, severity: Option<Severity>, cvss: Option<&str>) -> Advisory {
+        let mut events = vec![Event::Introduced("0".into())];
+        if let Some(f) = fixed {
+            events.push(Event::Fixed(f.into()));
+        }
+        Advisory {
+            id: id.into(),
+            aliases: vec![cve.into()],
+            summary: String::new(),
+            severity,
+            cvss: cvss.map(Into::into),
+            cwe: vec![],
+            ranges: vec![Range { kind: RangeKind::Ecosystem, events }],
+            versions: vec![],
+        }
+    }
+
+    fn os_index(dir: &Path, eco: Ecosystem, entries: Vec<(&str, Vec<Advisory>)>) {
+        let index = Index {
+            ecosystem: eco,
+            by_package: entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+        };
+        let meta = IndexMeta { ecosystem: eco.osv_name().into(), downloaded_unix: 1, advisories: 1 };
+        write_index(dir, &index, &meta).unwrap();
+    }
+
+    const STATUS: &str = "Package: libssl3\nStatus: install ok installed\nSource: openssl (3.0.11-1~deb12u1)\nVersion: 3.0.11-1~deb12u1\n";
+    const DB: &str = "img@sha256:1!/var/lib/dpkg/status";
+
+    fn debian12() -> OsRelease {
+        OsRelease { eco: Ecosystem::Debian, release: "12".into(), pretty: "Debian 12".into() }
+    }
+
+    fn debian_scanner() -> (tempfile::TempDir, VulnScanner) {
+        let dir = tempfile::tempdir().unwrap();
+        os_index(dir.path(), Ecosystem::Debian, vec![(
+            "12|openssl",
+            vec![
+                os_adv("DSA-5532-1", "CVE-2023-5363", Some("3.0.11-1~deb12u2"), None, None),
+                os_adv("DEBIAN-CVE-2023-5363", "CVE-2023-5363", Some("3.0.11-1~deb12u2"), None,
+                       Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N")),
+            ],
+        )]);
+        let s = VulnScanner::new(dir.path().to_path_buf());
+        (dir, s)
+    }
+
+    #[test]
+    fn os_packages_match_by_source_and_merge_advisories() {
+        let (_d, s) = debian_scanner();
+        let m = s.scan_os(DB, DbKind::Dpkg, Ok(&debian12()), STATUS.as_bytes());
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m[0].severity, Some(Severity::High));
+        assert_eq!(m[0].path, DB);
+        assert!(m[0].snippet.contains(
+            "libssl3 3.0.11-1~deb12u1 (source openssl) — DSA-5532-1, DEBIAN-CVE-2023-5363 (CVE-2023-5363)"
+        ), "{}", m[0].snippet);
+        assert!(m[0].snippet.contains("fix: upgrade to 3.0.11-1~deb12u2 (apt-get install --only-upgrade libssl3)"), "{}", m[0].snippet);
+        let fixed = STATUS.replace("deb12u1", "deb12u2");
+        assert!(s.scan_os(DB, DbKind::Dpkg, Ok(&debian12()), fixed.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn os_unrecognised_distro_is_reported_not_checked() {
+        let (_d, s) = debian_scanner();
+        let m = s.scan_os(DB, DbKind::Dpkg, Err("unrecognised distribution: Fedora Linux 40"), STATUS.as_bytes());
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].rule, RULE_OS_UNCHECKED);
+        assert!(m[0].snippet.contains("Fedora Linux 40"));
+        let m = s.scan_os("x!/var/lib/rpm/Packages", DbKind::RpmBdb, Ok(&debian12()), b"");
+        assert_eq!(m[0].rule, RULE_OS_UNCHECKED);
+        assert!(m[0].snippet.contains("unsupported rpm database"));
+    }
+
+    #[test]
+    fn os_missing_ubuntu_data_names_its_own_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = VulnScanner::new(dir.path().to_path_buf());
+        let rel = OsRelease { eco: Ecosystem::Ubuntu, release: "22.04:LTS".into(), pretty: String::new() };
+        let m = s.scan_os(DB, DbKind::Dpkg, Ok(&rel), STATUS.as_bytes());
+        assert_eq!(m[0].rule, RULE_DATA_MISSING);
+        assert!(m[0].snippet.ends_with("exfil dataset update osv://ubuntu"), "{}", m[0].snippet);
+    }
+
+    #[test]
+    fn os_rocky_borrows_severity_from_red_hat() {
+        let dir = tempfile::tempdir().unwrap();
+        os_index(dir.path(), Ecosystem::RockyLinux, vec![(
+            "9|openssl-libs",
+            vec![os_adv("RLSA-2024:0310", "CVE-2023-5363", Some("1:3.0.7-25.el9_3"), None, None)],
+        )]);
+        os_index(dir.path(), Ecosystem::RedHat, vec![(
+            "9|openssl",
+            vec![os_adv("RHSA-2024:0310", "CVE-2023-5363", Some("1:3.0.7-25.el9_3"), Some(Severity::High), None)],
+        )]);
+        let s = VulnScanner::new(dir.path().to_path_buf());
+        let rel = OsRelease { eco: Ecosystem::RockyLinux, release: "9".into(), pretty: String::new() };
+        let pkgs = vec![OsPackage { name: "openssl-libs".into(), version: "1:3.0.7-24.el9".into(),
+            source: "openssl".into(), source_version: "1:3.0.7-24.el9".into(), line: 0 }];
+        let m = s.match_os(DB, &rel, &pkgs);
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m[0].severity, Some(Severity::High));
+        assert!(m[0].snippet.contains("dnf upgrade openssl-libs"), "{}", m[0].snippet);
+        assert_eq!(m[0].line, 1);
+    }
+
+    #[test]
+    fn os_no_fix_says_no_fix_released_yet_unless_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        os_index(dir.path(), Ecosystem::Debian, vec![(
+            "12|openssl", vec![os_adv("DEBIAN-CVE-2024-1", "CVE-2024-1", None, Some(Severity::Low), None)],
+        )]);
+        let s = VulnScanner::new(dir.path().to_path_buf());
+        let m = s.scan_os(DB, DbKind::Dpkg, Ok(&debian12()), STATUS.as_bytes());
+        assert!(m[0].snippet.contains("no fix released yet"), "{}", m[0].snippet);
+        let s = s.with_ignore_unfixed(true);
+        assert!(s.scan_os(DB, DbKind::Dpkg, Ok(&debian12()), STATUS.as_bytes()).is_empty());
     }
 }
