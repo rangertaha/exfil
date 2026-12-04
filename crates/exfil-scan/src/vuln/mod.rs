@@ -183,6 +183,12 @@ impl Ecosystem {
     }
 }
 
+/// The index key for an OS-ecosystem package: advisories are per
+/// distribution release, so `Debian:11` and `Debian:12` never cross.
+pub fn os_key(release: &str, name: &str) -> String {
+    format!("{release}|{name}")
+}
+
 /// One dependency resolved from a lockfile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Package {

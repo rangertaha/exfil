@@ -116,8 +116,8 @@ impl VulnScanner {
             line: 1,
             col: 1,
             snippet: Snippet::describe(format!(
-                "{why} — run: exfil dataset update osv://{}",
-                eco.osv_name()
+                "{why} — run: exfil dataset update {}",
+                eco.update_ref()
             )),
             severity: Some(Severity::Info),
             cwe: None,
