@@ -26,6 +26,10 @@ pub const RULE_MALWARE: &str = "supply-chain-known-malware";
 /// Rule for a lockfile that could not be checked: no data for its ecosystem.
 pub const RULE_DATA_MISSING: &str = "vulnerability-data-missing";
 
+/// Rule for a lockfile that was not, or not fully, checked: it would not
+/// parse, or some versions were not recognised.
+pub const RULE_INCOMPLETE: &str = "dependency-check-incomplete";
+
 /// Longest advisory summary carried into a snippet.
 const SUMMARY_CHARS: usize = 80;
 
@@ -121,6 +125,20 @@ impl VulnScanner {
         }
     }
 
+    /// The Info finding for a lockfile that was not fully checked.
+    fn incomplete(path: &Path, text: String) -> Match {
+        Match {
+            rule: RULE_INCOMPLETE.into(),
+            path: path.to_string_lossy().into_owned(),
+            line: 1,
+            col: 1,
+            snippet: Snippet::describe(text),
+            severity: Some(Severity::Info),
+            cwe: None,
+            cve: None,
+        }
+    }
+
     /// The finding for one advisory affecting one package version.
     fn finding(path: &Path, pkg: &Package, adv: &Advisory, fix: Option<String>) -> Match {
         let link = format!("https://osv.dev/vulnerability/{}", adv.id);
@@ -200,8 +218,40 @@ impl Scanner for VulnScanner {
             }
         };
         let text = String::from_utf8_lossy(content);
-        let parsed = lockfile::parse(eco, path, &text)?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        // A lockfile that will not parse is reported, not raised: an error
+        // here would abort the file's whole pipeline run and discard what the
+        // other scanners (secrets in a `resolved` URL, say) found in it.
+        let parsed = match lockfile::parse(eco, path, text) {
+            Ok(p) => p,
+            Err(e) => {
+                return Ok(vec![Self::incomplete(
+                    path,
+                    format!("lockfile not checked for vulnerabilities: {e:#}"),
+                )])
+            }
+        };
         let mut out = Vec::new();
+        if !parsed.unparsed.is_empty() {
+            let n = parsed.unparsed.len();
+            let mut shown = parsed
+                .unparsed
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            if n > 5 {
+                shown.push_str(&format!(", \u{2026} and {} more", n - 5));
+            }
+            out.push(Self::incomplete(
+                path,
+                format!(
+                    "{n} {} not checked for vulnerabilities (version not recognised): {shown}",
+                    if n == 1 { "dependency" } else { "dependencies" }
+                ),
+            ));
+        }
         for pkg in &parsed.packages {
             let Some(advisories) = index.by_package.get(&eco.normalize(&pkg.name)) else {
                 continue;
@@ -387,6 +437,46 @@ mod tests {
         assert!(s.applies(Path::new("dist.tar.gz!app/package-lock.json")));
         assert!(s.applies(Path::new("Cargo.lock")));
         assert!(!s.applies(Path::new("package.json")));
+    }
+
+    #[test]
+    fn a_malformed_lockfile_is_reported_not_an_error() {
+        let (_d, s) = scanner_with(vec![lodash_advisory(None)]);
+        let broken = "<<<<<<< HEAD\n{\"lockfileVersion\": 3}\n=======\n>>>>>>> x\n";
+        let m = s
+            .scan(Path::new("package-lock.json"), broken.as_bytes())
+            .unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].rule, RULE_INCOMPLETE);
+        assert_eq!(m[0].severity, Some(Severity::Info));
+        assert!(
+            m[0].snippet
+                .as_str()
+                .starts_with("lockfile not checked for vulnerabilities: "),
+            "{}",
+            m[0].snippet.as_str()
+        );
+    }
+
+    #[test]
+    fn unparsed_versions_are_reported() {
+        let (_d, s) = scanner_with(vec![lodash_advisory(None)]);
+        let m = scan(&s, "package-lock.json", &lock("not-a-version"));
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].rule, RULE_INCOMPLETE);
+        assert_eq!(
+            m[0].snippet.as_str(),
+            "1 dependency not checked for vulnerabilities (version not recognised): lodash@not-a-version"
+        );
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_ignored() {
+        let (_d, s) = scanner_with(vec![lodash_advisory(Some("4.17.19"))]);
+        let with_bom = format!("\u{feff}{}", lock("4.17.15"));
+        let m = scan(&s, "package-lock.json", &with_bom);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].rule, RULE_VULNERABLE);
     }
 
     #[test]

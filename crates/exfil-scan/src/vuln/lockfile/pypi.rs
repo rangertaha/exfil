@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 
-use super::{line_after, line_of, Parsed};
+use super::{line_after, object_key_lines, Parsed};
 use crate::vuln::Ecosystem;
 
 const ECO: Ecosystem = Ecosystem::PyPI;
@@ -27,7 +27,11 @@ pub(super) fn toml_lock(content: &str) -> Result<Parsed> {
             .get("source")
             .and_then(|s| s.as_table())
             .is_some_and(|s| {
-                s.contains_key("editable")
+                // poetry: `[package.source] type = "git" | "directory" | ...`
+                matches!(
+                    s.get("type").and_then(|t| t.as_str()),
+                    Some("git" | "directory" | "file" | "url")
+                ) || s.contains_key("editable")
                     || s.contains_key("virtual")
                     || s.contains_key("path")
                     || s.contains_key("directory")
@@ -47,13 +51,14 @@ pub(super) fn pipfile_lock(content: &str) -> Result<Parsed> {
     let json: serde_json::Value =
         serde_json::from_str(content).context("Pipfile.lock is not valid JSON")?;
     let mut out = Parsed::default();
+    let lines = object_key_lines(content);
     for section in ["default", "develop"] {
         let Some(map) = json.get(section).and_then(|s| s.as_object()) else {
             continue;
         };
         for (name, entry) in map {
             let version = entry.get("version").and_then(|v| v.as_str()).unwrap_or("");
-            let line = line_of(content, &format!("\"{name}\": {{"));
+            let line = lines.get(name.as_str()).copied().unwrap_or(1);
             out.push(ECO, name, version.strip_prefix("==").unwrap_or(""), line);
         }
     }
@@ -66,19 +71,26 @@ pub(super) fn pipfile_lock(content: &str) -> Result<Parsed> {
 pub(super) fn requirements(content: &str) -> Parsed {
     let mut out = Parsed::default();
     for (i, raw) in content.lines().enumerate() {
-        let line = raw.split(" #").next().unwrap_or("");
+        let line = raw.split('#').next().unwrap_or("");
         let line = line.split(';').next().unwrap_or("").trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('-') {
+        // Options, includes and `--hash` continuation lines.
+        if line.is_empty() || line.starts_with('-') {
             continue;
         }
-        let Some((name, version)) = line.split_once("==") else {
+        let Some((name, rest)) = line.split_once("==") else {
             continue;
         };
-        if version.starts_with('=') {
+        if rest.starts_with('=') {
             continue; // `===` arbitrary equality: not a comparable version
         }
+        // The version ends at whitespace or a line continuation, before any
+        // `--hash=` options on the same line.
+        let version = rest
+            .split(|c: char| c.is_whitespace() || c == '\\')
+            .next()
+            .unwrap_or("");
         let name = name.split('[').next().unwrap_or("").trim();
-        out.push(ECO, name, version.trim(), i as u32 + 1);
+        out.push(ECO, name, version, i as u32 + 1);
     }
     out
 }
@@ -87,6 +99,25 @@ pub(super) fn requirements(content: &str) -> Parsed {
 mod tests {
     use super::super::testutil::entries;
     use super::*;
+
+    #[test]
+    fn requirements_with_hashes_continuations_and_tabs() {
+        let txt = "requests==2.31.0 \\\n    --hash=sha256:abc \\\n    --hash=sha256:def\nurllib3==1.26.5 --hash=sha256:x\nflask==2.0.0\t# pinned\n";
+        let p = requirements(txt);
+        assert_eq!(
+            entries(&p),
+            vec!["flask@2.0.0:5", "requests@2.31.0:1", "urllib3@1.26.5:4"]
+        );
+        assert!(p.unparsed.is_empty(), "{:?}", p.unparsed);
+    }
+
+    #[test]
+    fn poetry_git_and_directory_sources_are_skipped() {
+        let lock = "[[package]]\nname = \"mine\"\nversion = \"1.0.0\"\n\n[package.source]\ntype = \"git\"\nurl = \"https://github.com/x/mine\"\n\n[[package]]\nname = \"local\"\nversion = \"0.1.0\"\n\n[package.source]\ntype = \"directory\"\nurl = \"../local\"\n\n[[package]]\nname = \"requests\"\nversion = \"2.31.0\"\n";
+        let p = toml_lock(lock).unwrap();
+        assert_eq!(entries(&p), vec!["requests@2.31.0:18"]);
+        assert_eq!(p.skipped, 2);
+    }
 
     #[test]
     fn poetry_lock_packages() {
