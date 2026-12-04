@@ -35,6 +35,17 @@ pub const NAMESPACE: &str = "exfil";
 /// Build an embedded SurrealKV endpoint for a filesystem path. An absolute path
 /// is used so `surrealkv://<path>` is unambiguous (a leading `/` yields the
 /// `surrealkv:///abs/path` file-URL form).
+/// Embedded stores this process has open, by endpoint, database and tokio
+/// runtime: see [`Store::connect`].
+type OpenStores = HashMap<(String, String, tokio::runtime::Id), Store>;
+static OPEN_STORES: std::sync::LazyLock<std::sync::Mutex<OpenStores>> =
+    std::sync::LazyLock::new(Default::default);
+static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn open_stores() -> std::sync::MutexGuard<'static, OpenStores> {
+    OPEN_STORES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn surrealkv_endpoint(path: &Path) -> String {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -229,6 +240,41 @@ impl Store {
     /// exfil namespace. Works for any engine (embedded or a remote cluster);
     /// a non-empty username signs in as root first (required by remote servers).
     pub async fn connect(cfg: &DbConfig, database: &str) -> Result<Self> {
+        if !cfg.endpoint.starts_with("surrealkv://") {
+            return Self::connect_new(cfg, database).await;
+        }
+        // One connection per embedded store for the life of the process. The
+        // engine closes a dropped connection in a background task nothing
+        // can wait for, so opening the same files again straight away (each
+        // MCP tool call does) put two datastores on them and corrupted
+        // reads. Opens are serialised so two first opens can't race either.
+        //
+        // A connection lives on the tokio runtime that opened it, so it is
+        // kept per runtime: a process normally has one, but each
+        // `#[tokio::test]` has its own and ends it with the test.
+        let key = (
+            cfg.endpoint.clone(),
+            database.to_string(),
+            tokio::runtime::Handle::current().id(),
+        );
+        let _opening = OPENING.lock().await;
+        if let Some(store) = open_stores().get(&key) {
+            return Ok(store.clone());
+        }
+        let store = Self::connect_new(cfg, database).await?;
+        open_stores().insert(key, store.clone());
+        Ok(store)
+    }
+
+    /// Forget this process's connection to the embedded store at `path`, so
+    /// its directory can be deleted. Call before removing a store; the next
+    /// open starts a fresh connection.
+    pub fn release(path: &Path) {
+        let endpoint = surrealkv_endpoint(path);
+        open_stores().retain(|(e, _, _), _| *e != endpoint);
+    }
+
+    async fn connect_new(cfg: &DbConfig, database: &str) -> Result<Self> {
         let db = any::connect(cfg.endpoint.clone())
             .await
             .with_context(|| format!("connect to database {}", cfg.endpoint))?;
@@ -2496,6 +2542,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.search_findings("").await.unwrap().len(), 1);
+    }
+
+    /// Opening a store, writing, dropping it and opening it again at once
+    /// (what each MCP tool call does) must read back what was written. The
+    /// embedded engine closes a dropped handle in the background, so a
+    /// second datastore on the same files used to read half-written records.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reopening_a_store_at_once_reads_what_was_written() {
+        let dir = std::env::temp_dir().join(format!("exfil-store-reopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for i in 0..40 {
+            let store = Store::open_findings(&dir).await.expect("open");
+            let hash = format!("h{i}");
+            store
+                .upsert_file(&sample_meta(&hash, &format!("f{i}.env")))
+                .await
+                .expect("upsert");
+            store
+                .add_finding(&sample_match("aws-key", &format!("f{i}.env")), &hash)
+                .await
+                .expect("add finding");
+            drop(store);
+            let again = Store::open_findings(&dir).await.expect("reopen");
+            let found = again.search_findings("").await.expect("read back");
+            assert_eq!(found.len(), i + 1, "round {i}");
+        }
+        Store::release(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
