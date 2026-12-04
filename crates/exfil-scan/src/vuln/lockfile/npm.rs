@@ -65,10 +65,10 @@ pub(super) fn yarn_lock(content: &str) -> Parsed {
     let mut version = String::new();
     let mut resolution: Option<String> = None;
 
-    let mut finish = |entry: &mut Option<(u32, String)>,
-                      version: &mut String,
-                      resolution: &mut Option<String>,
-                      out: &mut Parsed| {
+    let finish = |entry: &mut Option<(u32, String)>,
+                  version: &mut String,
+                  resolution: &mut Option<String>,
+                  out: &mut Parsed| {
         if let Some((line, header)) = entry.take() {
             if header != "__metadata" {
                 match resolution.take() {

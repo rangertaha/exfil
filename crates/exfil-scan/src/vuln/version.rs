@@ -123,13 +123,8 @@ fn composer_of(v: &str) -> Option<([u64; 4], u8, u64)> {
     let (nums, suffix) = v.split_at(split);
     let nums = nums.strip_suffix('.').unwrap_or(nums);
     let mut parts = [0u64; 4];
-    let mut count = 0;
-    for p in nums.split('.') {
-        if count == 4 {
-            return None;
-        }
-        parts[count] = p.parse().ok()?;
-        count += 1;
+    for (i, p) in nums.split('.').enumerate() {
+        *parts.get_mut(i)? = p.parse().ok()?;
     }
     let suffix = suffix
         .trim_start_matches(['-', '_', '.', '+'])

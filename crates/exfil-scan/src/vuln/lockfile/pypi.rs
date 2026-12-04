@@ -1,0 +1,138 @@
+//! Python: `poetry.lock`, `uv.lock`, `Pipfile.lock`, `requirements*.txt`.
+
+use anyhow::{Context, Result};
+
+use super::{line_after, line_of, Parsed};
+use crate::vuln::Ecosystem;
+
+const ECO: Ecosystem = Ecosystem::PyPI;
+
+/// `poetry.lock` and `uv.lock`: `[[package]]` tables with `name`/`version`.
+pub(super) fn toml_lock(content: &str) -> Result<Parsed> {
+    let doc: toml::Value = toml::from_str(content).context("lockfile is not valid TOML")?;
+    let mut out = Parsed::default();
+    let mut cursor = 0;
+    for pkg in doc
+        .get("package")
+        .and_then(|p| p.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let name = pkg.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let version = pkg.get("version").and_then(|v| v.as_str()).unwrap_or("");
+        cursor = line_after(content, &format!("name = \"{name}\""), cursor);
+        // uv: the project itself and workspace members are editable or
+        // virtual sources, not PyPI releases.
+        let local = pkg
+            .get("source")
+            .and_then(|s| s.as_table())
+            .is_some_and(|s| {
+                s.contains_key("editable")
+                    || s.contains_key("virtual")
+                    || s.contains_key("path")
+                    || s.contains_key("directory")
+                    || s.contains_key("git")
+            });
+        if local {
+            out.skipped += 1;
+        } else {
+            out.push(ECO, name, version, cursor);
+        }
+    }
+    Ok(out)
+}
+
+/// `Pipfile.lock`: `default` and `develop` maps of `"==x.y"` pins.
+pub(super) fn pipfile_lock(content: &str) -> Result<Parsed> {
+    let json: serde_json::Value =
+        serde_json::from_str(content).context("Pipfile.lock is not valid JSON")?;
+    let mut out = Parsed::default();
+    for section in ["default", "develop"] {
+        let Some(map) = json.get(section).and_then(|s| s.as_object()) else {
+            continue;
+        };
+        for (name, entry) in map {
+            let version = entry.get("version").and_then(|v| v.as_str()).unwrap_or("");
+            let line = line_of(content, &format!("\"{name}\": {{"));
+            out.push(ECO, name, version.strip_prefix("==").unwrap_or(""), line);
+        }
+    }
+    Ok(out)
+}
+
+/// `requirements*.txt`: only exact `==` pins name a version. Ranges, includes
+/// (`-r`), options and VCS/editable lines say nothing about what is installed
+/// and are left out entirely rather than counted.
+pub(super) fn requirements(content: &str) -> Parsed {
+    let mut out = Parsed::default();
+    for (i, raw) in content.lines().enumerate() {
+        let line = raw.split(" #").next().unwrap_or("");
+        let line = line.split(';').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('-') {
+            continue;
+        }
+        let Some((name, version)) = line.split_once("==") else {
+            continue;
+        };
+        if version.starts_with('=') {
+            continue; // `===` arbitrary equality: not a comparable version
+        }
+        let name = name.split('[').next().unwrap_or("").trim();
+        out.push(ECO, name, version.trim(), i as u32 + 1);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testutil::entries;
+    use super::*;
+
+    #[test]
+    fn poetry_lock_packages() {
+        let lock = "[[package]]\nname = \"requests\"\nversion = \"2.31.0\"\ndescription = \"x\"\n\n[[package]]\nname = \"Django\"\nversion = \"4.2\"\n\n[metadata]\nlock-version = \"2.0\"\n";
+        let p = toml_lock(lock).unwrap();
+        assert_eq!(entries(&p), vec!["Django@4.2:7", "requests@2.31.0:2"]);
+    }
+
+    #[test]
+    fn uv_lock_skips_the_project_itself() {
+        let lock = "version = 1\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\nsource = { editable = \".\" }\n\n[[package]]\nname = \"tool\"\nversion = \"1.0\"\nsource = { virtual = \"tools\" }\n\n[[package]]\nname = \"urllib3\"\nversion = \"1.26.5\"\nsource = { registry = \"https://pypi.org/simple\" }\n";
+        let p = toml_lock(lock).unwrap();
+        assert_eq!(entries(&p), vec!["urllib3@1.26.5:14"]);
+        assert_eq!(p.skipped, 2);
+    }
+
+    #[test]
+    fn pipfile_lock_reads_both_sections() {
+        let lock = r#"{
+    "_meta": {"hash": {"sha256": "x"}},
+    "default": {
+        "requests": {
+            "version": "==2.31.0"
+        }
+    },
+    "develop": {
+        "pytest": {
+            "version": "==7.0.0"
+        },
+        "localpkg": {
+            "path": "."
+        }
+    }
+}"#;
+        let p = pipfile_lock(lock).unwrap();
+        assert_eq!(entries(&p), vec!["pytest@7.0.0:9", "requests@2.31.0:4"]);
+        assert_eq!(p.skipped, 1);
+    }
+
+    #[test]
+    fn requirements_reads_exact_pins_only() {
+        let txt = "# deps\nrequests==2.31.0\nflask>=2\n-e git+https://github.com/x/y#egg=y\nDjango[argon2]==4.2  # web\nurllib3==1.26.5 ; python_version < \"3.8\"\n-r other.txt\n";
+        let p = requirements(txt);
+        assert_eq!(
+            entries(&p),
+            vec!["Django@4.2:5", "requests@2.31.0:2", "urllib3@1.26.5:6"]
+        );
+    }
+}

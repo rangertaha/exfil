@@ -13,7 +13,14 @@ use anyhow::Result;
 
 use super::{Ecosystem, Package};
 
+mod cargo;
+mod composer;
+mod golang;
 mod npm;
+mod pypi;
+mod ruby;
+#[cfg(test)]
+mod testutil;
 
 /// What a lockfile resolved to.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -53,6 +60,12 @@ pub fn detect(path: &Path) -> Option<Ecosystem> {
         "package-lock.json" | "npm-shrinkwrap.json" | "yarn.lock" | "pnpm-lock.yaml" => {
             Some(Ecosystem::Npm)
         }
+        "poetry.lock" | "Pipfile.lock" | "uv.lock" => Some(Ecosystem::PyPI),
+        n if n.starts_with("requirements") && n.ends_with(".txt") => Some(Ecosystem::PyPI),
+        "Cargo.lock" => Some(Ecosystem::CratesIo),
+        "go.mod" => Some(Ecosystem::Go),
+        "Gemfile.lock" => Some(Ecosystem::RubyGems),
+        "composer.lock" => Some(Ecosystem::Packagist),
         _ => None,
     }
 }
@@ -64,8 +77,30 @@ pub fn parse(eco: Ecosystem, path: &Path, content: &str) -> Result<Parsed> {
         "package-lock.json" | "npm-shrinkwrap.json" => npm::package_lock(content),
         "yarn.lock" => Ok(npm::yarn_lock(content)),
         "pnpm-lock.yaml" => Ok(npm::pnpm_lock(content)),
+        "poetry.lock" | "uv.lock" => pypi::toml_lock(content),
+        "Pipfile.lock" => pypi::pipfile_lock(content),
+        n if n.starts_with("requirements") && n.ends_with(".txt") => {
+            Ok(pypi::requirements(content))
+        }
+        "Cargo.lock" => cargo::cargo_lock(content),
+        "go.mod" => Ok(golang::go_mod(content)),
+        "Gemfile.lock" => Ok(ruby::gemfile_lock(content)),
+        "composer.lock" => composer::composer_lock(content),
         other => anyhow::bail!("not a supported lockfile: {other}"),
     }
+}
+
+/// 1-based line of the first line after line `after` containing `needle`;
+/// falls back to the first anywhere, then to 1. Walking a lockfile's entries
+/// in order with the previous entry's line as `after` gives a repeated name
+/// (the same crate at two versions) each its own line.
+fn line_after(content: &str, needle: &str, after: u32) -> u32 {
+    content
+        .lines()
+        .enumerate()
+        .skip(after as usize)
+        .find(|(_, l)| l.contains(needle))
+        .map_or_else(|| line_of(content, needle), |(i, _)| i as u32 + 1)
 }
 
 /// 1-based line of the first line containing `needle`, or 1.
@@ -92,6 +127,19 @@ mod tests {
         );
         assert_eq!(detect(Path::new("x/pnpm-lock.yaml")), Some(Ecosystem::Npm));
         assert_eq!(detect(Path::new("package.json")), None);
+        assert_eq!(
+            detect(Path::new("requirements-dev.txt")),
+            Some(Ecosystem::PyPI)
+        );
+        assert_eq!(detect(Path::new("Cargo.lock")), Some(Ecosystem::CratesIo));
+        assert_eq!(detect(Path::new("Cargo.toml")), None);
+        assert_eq!(detect(Path::new("go.mod")), Some(Ecosystem::Go));
+        assert_eq!(detect(Path::new("go.sum")), None);
+        assert_eq!(detect(Path::new("Gemfile.lock")), Some(Ecosystem::RubyGems));
+        assert_eq!(
+            detect(Path::new("composer.lock")),
+            Some(Ecosystem::Packagist)
+        );
         assert_eq!(detect(Path::new("my-yarn.lock.bak")), None);
     }
 }
