@@ -165,6 +165,9 @@ impl BrowserFs {
         limits: Limits,
     ) -> Result<BrowserFs> {
         let origin = host_of(seed).context("seed URL has no host")?;
+        // Counted from here, not from the first page: a Ctrl-C while Chrome
+        // is still starting must wait for it, and its profile, to go too.
+        let running = super::Running::start();
         let profile = tempfile::Builder::new()
             .prefix("exfil-chrome-")
             .tempdir()
@@ -205,14 +208,13 @@ impl BrowserFs {
             maps: Vec::new(),
             notes,
         };
-        let (result, interrupted) = {
-            let _running = super::Running::start();
-            tokio::select! {
-                result = crawl.pages(&browser, seed, max_pages.max(1), max_depth) => (result, false),
-                // Ctrl-C: stop here, but still end Chrome below, so it and
-                // its profile are not left behind.
-                _ = super::interrupted() => (Err(anyhow::anyhow!("interrupted")), true),
-            }
+        let (result, interrupted) = tokio::select! {
+            // Ctrl-C (also one that came while Chrome was starting): stop
+            // here, but still end Chrome below, so it and its profile are
+            // not left behind.
+            biased;
+            _ = super::interrupted() => (Err(anyhow::anyhow!("interrupted")), true),
+            result = crawl.pages(&browser, seed, max_pages.max(1), max_depth) => (result, false),
         };
         if interrupted {
             // The user is waiting: no polite close, just end it.
@@ -222,6 +224,7 @@ impl BrowserFs {
         }
         events.abort();
         remove_profile(profile).await; // only once Chrome is gone
+        drop(running);
         result?;
 
         fetch_maps(&crawl.client, &crawl.maps, &limits, &mut crawl.cap).await;

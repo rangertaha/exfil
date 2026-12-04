@@ -65,7 +65,10 @@ fn quiet_on_broken_pipe() {
             .map(String::as_str)
             .or_else(|| info.payload().downcast_ref::<&str>().copied())
             .unwrap_or_default();
-        if msg.contains("Broken pipe") {
+        // Unix says "Broken pipe"; Windows reports ERROR_NO_DATA (232, "The
+        // pipe is being closed") or ERROR_BROKEN_PIPE (109).
+        let closed = ["Broken pipe", "(os error 232)", "(os error 109)"];
+        if closed.iter().any(|c| msg.contains(c)) {
             std::process::exit(0);
         }
         default(info);
