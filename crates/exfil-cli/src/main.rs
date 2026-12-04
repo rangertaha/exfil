@@ -491,6 +491,10 @@ enum DatasetCmd {
     Update {
         /// An `[[update]]` entry's name, or a source reference. Omit for all.
         target: Option<String>,
+        /// Build OSV, CWE, KEV and EPSS here from OSV.dev, MITRE, CISA and
+        /// FIRST instead of installing exfil's published, signed copies.
+        #[arg(long)]
+        from_source: bool,
     },
     /// Delete the cache of container image layers that `image://` scans
     /// pulled, and print how much space that freed.
@@ -1427,7 +1431,10 @@ async fn cmd_datasets(config: Option<&std::path::Path>, action: Option<DatasetCm
                 println!("no dataset {name:?}");
             }
         }
-        DatasetCmd::Update { target } => cmd_datasets_update(config, &catalog, target).await?,
+        DatasetCmd::Update {
+            target,
+            from_source,
+        } => cmd_datasets_update(config, &catalog, target, from_source).await?,
         DatasetCmd::PruneImages | DatasetCmd::PruneBrowser => {
             unreachable!("handled before the catalog opens")
         }
@@ -1451,7 +1458,13 @@ async fn cmd_datasets_update(
     config: Option<&std::path::Path>,
     catalog: &exfil_store::Store,
     target: Option<String>,
+    from_source: bool,
 ) -> Result<()> {
+    let origin = if from_source {
+        exfil_engine::datasets::Origin::Source
+    } else {
+        exfil_engine::datasets::Origin::Published
+    };
     let configured = exfil_config::load(config)?.update;
     let entries: Vec<(String, String)> = match target {
         Some(t) => match configured.into_iter().find(|u| u.name == t) {
@@ -1472,18 +1485,18 @@ async fn cmd_datasets_update(
 
     let registry = exfil_source::Registry::new();
     for (name, reference) in entries {
-        // MITRE reference catalogs (CWE today) are enrichment data, not rules,
-        // so they take a separate path into their own tables.
-        if let Some(kind) = reference.strip_prefix("mitre://") {
-            if let Err(e) = update_mitre(catalog, kind).await {
-                eprintln!("failed to update mitre://{kind}: {e:#}");
+        // OSV, CWE, KEV and EPSS: files and tables exfil builds itself, from
+        // the published copies or (`--from-source`) their upstreams.
+        if exfil_engine::datasets::is_builtin_dataset(&reference) {
+            for outcome in
+                exfil_engine::datasets::update(&reference, origin, catalog, config).await?
+            {
+                if outcome.ok {
+                    println!("{}", outcome.line);
+                } else {
+                    eprintln!("{}", outcome.line);
+                }
             }
-            continue;
-        }
-        // OSV vulnerability data is an index on disk, not rules in the
-        // catalog: scans read it offline.
-        if let Some(which) = reference.strip_prefix("osv://") {
-            update_osv(which).await?;
             continue;
         }
         // The browser for rendered crawls lives beside the catalog, as files.
@@ -1507,52 +1520,6 @@ async fn cmd_datasets_update(
         }
     }
     Ok(())
-}
-
-/// Download OSV data for one ecosystem (`osv://npm`, `osv://ubuntu`) or the
-/// default set (`osv://all`, everything but Ubuntu). One ecosystem failing to
-/// download does not stop the others and, like every other entry, is
-/// reported rather than fatal; an ecosystem name that means nothing is a
-/// mistake in the command, and is an error.
-async fn update_osv(which: &str) -> Result<()> {
-    let ecosystems = exfil_source::osv::ecosystems_for(which)?;
-    let dir = match exfil_engine::setup::osv_dir() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("failed to locate the catalog directory: {e:#}");
-            return Ok(());
-        }
-    };
-    for eco in ecosystems {
-        eprintln!("downloading OSV {} advisories\u{2026}", eco.osv_name());
-        match exfil_source::osv::update(eco, &dir).await {
-            Ok(meta) => println!(
-                "updated OSV {} ({} advisories)",
-                eco.osv_name(),
-                meta.advisories
-            ),
-            Err(e) => eprintln!("failed to update {}: {e:#}", eco.update_ref()),
-        }
-    }
-    Ok(())
-}
-
-/// Download a MITRE reference catalog into the local catalog store. Currently
-/// `cwe` (CVE/CPE are planned). These enrich findings; they are not rules.
-async fn update_mitre(catalog: &exfil_store::Store, kind: &str) -> Result<()> {
-    match kind {
-        "cwe" => {
-            eprintln!(
-                "downloading CWE catalog from {}…",
-                exfil_source::mitre::CWE_URL
-            );
-            let entries = exfil_source::mitre::fetch_cwe(exfil_source::mitre::CWE_URL).await?;
-            let n = catalog.upsert_cwe(&entries).await?;
-            println!("updated MITRE CWE catalog ({n} weaknesses)");
-            Ok(())
-        }
-        other => anyhow::bail!("unknown MITRE catalog {other:?} (known: cwe)"),
-    }
 }
 
 /// Query stored findings: no arg lists all, `field=value` filters on

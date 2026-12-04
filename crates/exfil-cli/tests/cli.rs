@@ -837,3 +837,18 @@ fn fail_on_gates_a_tree_scanned_through_a_symlink() {
     );
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
 }
+
+/// `--from-source` is accepted: the error that comes back is about the
+/// reference, not the flag (and nothing touches the network).
+#[test]
+fn dataset_update_accepts_from_source() {
+    let dir = std::env::temp_dir().join(format!("exfil-cli-from-source-{}", std::process::id()));
+    let out = exfil(
+        &dir.join("store"),
+        &["dataset", "update", "--from-source", "cisa://nope"],
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("unknown CISA dataset"), "{err}");
+}

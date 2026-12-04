@@ -628,7 +628,12 @@ pub async fn model_status(ctx: &Ctx) -> Result<String> {
 
 /// Download a dataset into the catalog: a specific reference, or every
 /// configured `[[update]]` entry when none is given.
-pub async fn pull(ctx: &Ctx, reference: &str) -> Result<String> {
+pub async fn pull(ctx: &Ctx, reference: &str, from_source: bool) -> Result<String> {
+    let origin = if from_source {
+        exfil_engine::datasets::Origin::Source
+    } else {
+        exfil_engine::datasets::Origin::Published
+    };
     let catalog = ctx.catalog().await?;
     let registry = exfil_source::Registry::new();
 
@@ -647,8 +652,16 @@ pub async fn pull(ctx: &Ctx, reference: &str) -> Result<String> {
 
     let mut out = String::new();
     for (name, reference) in refs {
-        if let Some(which) = reference.strip_prefix("osv://") {
-            out.push_str(&pull_osv(which).await);
+        if exfil_engine::datasets::is_builtin_dataset(&reference) {
+            match exfil_engine::datasets::update(&reference, origin, &catalog, ctx.config()).await {
+                Ok(outcomes) => {
+                    for o in outcomes {
+                        out.push_str(&o.line);
+                        out.push('\n');
+                    }
+                }
+                Err(e) => out.push_str(&format!("{e:#}\n")),
+            }
             continue;
         }
         if let Some(which) = reference.strip_prefix("browser://") {
@@ -659,13 +672,6 @@ pub async fn pull(ctx: &Ctx, reference: &str) -> Result<String> {
                     got.path.display()
                 )),
                 Err(e) => out.push_str(&format!("failed to pull {reference}: {e:#}\n")),
-            }
-            continue;
-        }
-        if let Some(kind) = reference.strip_prefix("mitre://") {
-            match pull_mitre(&catalog, kind).await {
-                Ok(line) => out.push_str(&line),
-                Err(e) => out.push_str(&format!("failed to pull mitre://{kind}: {e:#}\n")),
             }
             continue;
         }
@@ -683,43 +689,6 @@ pub async fn pull(ctx: &Ctx, reference: &str) -> Result<String> {
         }
     }
     Ok(out)
-}
-
-/// Download OSV vulnerability data for one ecosystem (`osv://npm`) or all
-/// (`osv://all`) into the local index scans read offline.
-async fn pull_osv(which: &str) -> String {
-    let ecosystems = match exfil_source::osv::ecosystems_for(which) {
-        Ok(e) => e,
-        Err(e) => return format!("{e:#}\n"),
-    };
-    let dir = match exfil_engine::setup::osv_dir() {
-        Ok(d) => d,
-        Err(e) => return format!("failed to locate the catalog directory: {e:#}\n"),
-    };
-    let mut out = String::new();
-    for eco in ecosystems {
-        match exfil_source::osv::update(eco, &dir).await {
-            Ok(meta) => out.push_str(&format!(
-                "pulled OSV {} ({} advisories)\n",
-                eco.osv_name(),
-                meta.advisories
-            )),
-            Err(e) => out.push_str(&format!("failed to pull {}: {e:#}\n", eco.update_ref())),
-        }
-    }
-    out
-}
-
-/// Download a MITRE reference catalog (CWE today) into the catalog store.
-async fn pull_mitre(catalog: &Store, kind: &str) -> Result<String> {
-    match kind {
-        "cwe" => {
-            let entries = exfil_source::mitre::fetch_cwe(exfil_source::mitre::CWE_URL).await?;
-            let n = catalog.upsert_cwe(&entries).await?;
-            Ok(format!("pulled MITRE CWE catalog ({n} weaknesses)\n"))
-        }
-        other => anyhow::bail!("unknown MITRE catalog {other:?} (known: cwe)"),
-    }
 }
 
 /// Add or update a URL feed.

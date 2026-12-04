@@ -25,6 +25,7 @@
 //! `tx`/`host` into that closure, so each thread owns its handles outright —
 //! the compiler will not let one thread borrow another's locals.
 
+pub mod datasets;
 pub mod plan;
 pub mod run;
 pub mod setup;

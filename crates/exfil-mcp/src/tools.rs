@@ -202,9 +202,17 @@ const TOOLS: &[Tool] = &[
         name: "pull",
         access: Access::Network,
         description: "Download a dataset into the catalog by reference (builtin://, a path, an \
-                      https:// URL, mitre://cwe, or browser://chrome for the headless Chrome rendered \
-                      crawls use). Empty pulls every configured [[update]].",
-        params: &[("reference", "string", "dataset reference; empty for all")],
+                      https:// URL, osv://all or osv://<ecosystem>, mitre://cwe, cisa://kev, \
+                      first://epss, or browser://chrome for the headless Chrome rendered crawls \
+                      use). Empty pulls every configured [[update]].",
+        params: &[
+            ("reference", "string", "dataset reference; empty for all"),
+            (
+                "from_source",
+                "boolean",
+                "build OSV/CWE/KEV/EPSS from their upstream sources instead of the published copies",
+            ),
+        ],
     },
     Tool {
         name: "feed_add",
@@ -473,7 +481,13 @@ pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<Str
         }
 
         // Catalog maintenance.
-        "pull" => ops::pull(ctx, &text("reference")).await,
+        "pull" => {
+            let from_source = args
+                .get("from_source")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            ops::pull(ctx, &text("reference"), from_source).await
+        }
         "feed_add" => ops::feed_add(ctx, &text("name"), &text("url")).await,
         "feed_rm" => ops::feed_rm(ctx, &text("name")).await,
         "dataset_rm" => ops::dataset_rm(ctx, &text("name")).await,
