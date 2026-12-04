@@ -96,6 +96,11 @@ pub struct Options {
     pub corrupt_blobs: bool,
     /// Redirect layer blob requests to this base URL (`http://host:port`).
     pub redirect_blobs_to: Option<String>,
+    /// Declare every layer at half its real size in the manifest.
+    pub understate_sizes: bool,
+    /// Also serve the tagged manifest under these references (for example a
+    /// digest that is not its hash, as a tampering registry would).
+    pub aliases: Vec<String>,
 }
 
 /// A running test registry; stops when dropped.
@@ -147,7 +152,12 @@ impl Registry {
                     }
                     blobs.insert(d.clone(), served);
                     layer_digests.insert(d.clone());
-                    serde_json::json!({"mediaType": l.media_type, "digest": d, "size": l.blob.len()})
+                    let size = if opts.understate_sizes {
+                        l.blob.len() / 2
+                    } else {
+                        l.blob.len()
+                    };
+                    serde_json::json!({"mediaType": l.media_type, "digest": d, "size": size})
                 })
                 .collect();
             let manifest = serde_json::json!({
@@ -185,6 +195,9 @@ impl Registry {
             .into_bytes();
             ("application/vnd.oci.image.index.v1+json".into(), index)
         };
+        for alias in &opts.aliases {
+            manifests.insert(alias.clone(), tagged.clone());
+        }
         manifests.insert(opts.tag.clone(), tagged);
 
         let s = server.clone();

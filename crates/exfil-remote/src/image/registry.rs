@@ -45,6 +45,12 @@ pub async fn pull(
         .or_else(|| r.tag.clone())
         .unwrap_or_else(|| "latest".into());
     let (mut body, mut media) = client.manifest(&wanted).await?;
+    // A digest-pinned reference is only worth pinning if it is checked.
+    if let Some(pinned) = &r.digest {
+        if sha256_of(&body) != *pinned {
+            bail!("digest mismatch for manifest {pinned}");
+        }
+    }
     let mut doc: Value = serde_json::from_slice(&body).context("manifest is not JSON")?;
     let mut digest = r
         .digest
@@ -159,9 +165,15 @@ pub async fn pull(
 
     std::fs::create_dir_all(cache_dir)
         .with_context(|| format!("create {}", cache_dir.display()))?;
+    // `max_bytes` bounds the decompressed layers too: a small gzip can
+    // inflate a thousandfold, and the declared sizes are of the blobs.
+    let mut budget = max_bytes;
     let mut paths = Vec::with_capacity(layers.len());
-    for (d, _) in &layers {
-        paths.push(client.layer(d, cache_dir).await?);
+    for (d, size) in &layers {
+        let path = client.layer(d, *size, cache_dir, budget).await?;
+        let used = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        budget = budget.saturating_sub(used);
+        paths.push(path);
     }
     Ok(Pulled {
         reference: r.clone(),
@@ -323,7 +335,13 @@ impl Client {
 
     /// The decompressed tar for layer `digest`, from the cache or downloaded
     /// (streamed to disk, hash-verified, then decompressed).
-    async fn layer(&mut self, digest: &str, cache_dir: &Path) -> Result<PathBuf> {
+    async fn layer(
+        &mut self,
+        digest: &str,
+        declared: u64,
+        cache_dir: &Path,
+        budget: u64,
+    ) -> Result<PathBuf> {
         let hexpart = digest
             .strip_prefix("sha256:")
             .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
@@ -339,7 +357,14 @@ impl Client {
         {
             let mut f = std::fs::File::create(&part)
                 .with_context(|| format!("create {}", part.display()))?;
+            let mut got: u64 = 0;
             while let Some(chunk) = resp.chunk().await.context("download layer")? {
+                got += chunk.len() as u64;
+                if got > declared {
+                    drop(f);
+                    let _ = std::fs::remove_file(&part);
+                    bail!("layer {digest} is larger than the manifest says ({declared} bytes)");
+                }
                 hasher.update(&chunk);
                 f.write_all(&chunk).context("write layer")?;
             }
@@ -350,7 +375,7 @@ impl Client {
             bail!("digest mismatch for layer: expected {digest}, got {got}");
         }
         let tmp = cache_dir.join(format!("{hexpart}.tar.part"));
-        let result = decompress(&part, &tmp);
+        let result = decompress(&part, &tmp, budget);
         let _ = std::fs::remove_file(&part);
         if let Err(e) = result {
             let _ = std::fs::remove_file(&tmp);
@@ -363,22 +388,32 @@ impl Client {
 
 /// Decompress a layer blob at `from` into a plain tar at `to`, by its magic
 /// bytes (gzip, zstd, or already a tar).
-fn decompress(from: &Path, to: &Path) -> Result<()> {
+/// `limit` is what is left of `[plugins.image] max-size`; a layer that
+/// inflates past it is refused rather than written out.
+fn decompress(from: &Path, to: &Path, limit: u64) -> Result<()> {
     use std::io::{BufReader, Read};
     let mut magic = [0u8; 4];
     let n = std::fs::File::open(from)?.read(&mut magic)?;
     let input = BufReader::new(std::fs::File::open(from)?);
     let mut out = std::fs::File::create(to)?;
-    if n >= 2 && magic[..2] == [0x1f, 0x8b] {
-        std::io::copy(&mut flate2::read::MultiGzDecoder::new(input), &mut out)
-            .context("decompress gzip layer")?;
+    let mut reader: Box<dyn Read> = if n >= 2 && magic[..2] == [0x1f, 0x8b] {
+        Box::new(flate2::read::MultiGzDecoder::new(input))
     } else if n == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
-        let mut dec = ruzstd::decoding::StreamingDecoder::new(input)
-            .map_err(|e| anyhow::anyhow!("zstd layer: {e}"))?;
-        std::io::copy(&mut dec, &mut out).context("decompress zstd layer")?;
+        Box::new(
+            ruzstd::decoding::StreamingDecoder::new(input)
+                .map_err(|e| anyhow::anyhow!("zstd layer: {e}"))?,
+        )
     } else {
-        let mut input = input;
-        std::io::copy(&mut input, &mut out).context("copy layer")?;
+        Box::new(input)
+    };
+    // Read one byte past the limit, so reaching it exactly is not an error.
+    let copied = std::io::copy(&mut (&mut reader).take(limit.saturating_add(1)), &mut out)
+        .context("decompress layer")?;
+    if copied > limit {
+        bail!(
+            "image layers decompress to more than the {} limit ([plugins.image] max-size)",
+            human(limit)
+        );
     }
     out.sync_all().ok();
     Ok(())
@@ -544,6 +579,56 @@ mod tests {
             !store.saw_auth.load(Ordering::SeqCst),
             "Authorization leaked to blob storage"
         );
+    }
+
+    #[tokio::test]
+    async fn a_pinned_digest_that_does_not_match_the_manifest_is_refused() {
+        let fake = format!("sha256:{}", "e".repeat(64));
+        let reg = Registry::start(Options {
+            aliases: vec![fake.clone()],
+            ..opts(vec![image("amd64")])
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let r = Reference::parse(&format!("{}/test@{fake}", reg.addr)).unwrap();
+        let err = pull(&r, &amd64(), cache.path(), 1 << 30).await.unwrap_err();
+        assert!(format!("{err:#}").contains("digest mismatch"), "{err:#}");
+        assert_eq!(reg.blob_requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_layer_larger_than_its_manifest_says_is_cut_off() {
+        let reg = Registry::start(Options {
+            understate_sizes: true,
+            ..opts(vec![image("amd64")])
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let err = pull(&reference(&reg), &amd64(), cache.path(), 1 << 30)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("larger than the manifest says"),
+            "{err:#}"
+        );
+        assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_layer_that_inflates_past_max_size_is_refused() {
+        // About 1 KiB compressed, 4 MiB once decompressed.
+        let zeros = vec![0u8; 4 << 20];
+        let bomb = Image {
+            os: "linux",
+            arch: "amd64",
+            layers: vec![Layer::gz(&[("zeros", zeros.as_slice())])],
+            history: vec![],
+        };
+        let reg = Registry::start(opts(vec![bomb]));
+        let cache = tempfile::tempdir().unwrap();
+        let err = pull(&reference(&reg), &amd64(), cache.path(), 1 << 20)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("max-size"), "{err:#}");
+        assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
