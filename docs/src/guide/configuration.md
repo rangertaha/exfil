@@ -84,6 +84,21 @@ max-size = "10GiB"  # refuse an image whose layers would take more than this
 `exfil scan image://REF` caches verified layers under the catalog directory
 in `images/`; `exfil dataset prune-images` deletes them.
 
+## Web crawling (`[plugins.web]`)
+
+```toml
+[plugins.web]
+max-pages = 64      # most pages to crawl
+max-depth = 2       # links deep from the seed URL
+render = true       # false: crawl with plain HTTP, as `--static` does
+browser = "/usr/bin/chromium"   # render with this browser instead of downloading one
+```
+
+The downloaded headless Chrome lives under the catalog directory in
+`browser/`; `exfil dataset update browser://chrome` fetches it ahead of time
+and `exfil dataset prune-browser` deletes it. See
+[Rendered crawling](commands.md#rendered-crawling).
+
 ## Database (`[database]`)
 
 By default exfil uses an embedded, on-disk SurrealDB (no server to run). To

@@ -167,6 +167,12 @@ const TOOLS: &[Tool] = &[
             ("max_depth", "integer", "max link depth when crawling"),
             ("driver", "string", "WebDriver URL to render JS-heavy pages"),
             (
+                "static",
+                "boolean",
+                "crawl a URL with plain HTTP, without running its JavaScript. By default \
+                 pages are rendered in headless Chrome, downloaded on first use (~100 MB)",
+            ),
+            (
                 "platform",
                 "string",
                 "os/arch[/variant] to pull from a multi-platform image:// target",
@@ -196,7 +202,8 @@ const TOOLS: &[Tool] = &[
         name: "pull",
         access: Access::Network,
         description: "Download a dataset into the catalog by reference (builtin://, a path, an \
-                      https:// URL, or mitre://cwe). Empty pulls every configured [[update]].",
+                      https:// URL, mitre://cwe, or browser://chrome for the headless Chrome rendered \
+                      crawls use). Empty pulls every configured [[update]].",
         params: &[("reference", "string", "dataset reference; empty for all")],
     },
     Tool {
@@ -434,7 +441,13 @@ pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<Str
                 max_pages: number("max_pages"),
                 max_depth: number("max_depth"),
                 driver: (!driver.is_empty()).then_some(driver),
-                static_crawl: false,
+                // The argument beats config: `render = false` only changes
+                // the default.
+                static_crawl: args.get("static").and_then(Value::as_bool).unwrap_or(false)
+                    || exfil_config::load(ctx.config())
+                        .ok()
+                        .and_then(|c| c.plugin_field("web", "render"))
+                        .is_some_and(|r| r == "false"),
                 top_ports: 100,
                 platform: (!platform.is_empty()).then_some(platform),
             };

@@ -87,6 +87,16 @@
 # [plugins.image]
 # max-size = "10GiB"
 
+# Website crawls (`exfil scan -a https://…`). Pages are rendered in a headless
+# Chrome that exfil downloads into the catalog's browser/ directory on first
+# use; `render = false` crawls with plain HTTP instead (like `--static`), and
+# `browser` points at a Chrome/Chromium to use rather than downloading one.
+# [plugins.web]
+# max-pages = 64
+# max-depth = 2
+# render = true
+# browser = "/usr/bin/chromium"
+
 # ── Datasets to download ─────────────────────────────────────────────────────
 # `exfil pull` with no argument (re)downloads every [[update]] entry. The
 # built-in security ruleset ships enabled; add your own entries below.

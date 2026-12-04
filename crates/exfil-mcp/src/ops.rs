@@ -36,7 +36,7 @@ pub struct Ctx {
 
 impl Ctx {
     /// The config path as the setup helpers want it.
-    fn config(&self) -> Option<&Path> {
+    pub(crate) fn config(&self) -> Option<&Path> {
         self.config.as_deref()
     }
 
@@ -654,6 +654,17 @@ pub async fn pull(ctx: &Ctx, reference: &str) -> Result<String> {
     for (name, reference) in refs {
         if let Some(which) = reference.strip_prefix("osv://") {
             out.push_str(&pull_osv(which).await);
+            continue;
+        }
+        if let Some(which) = reference.strip_prefix("browser://") {
+            match exfil_remote::browser::install_named(which).await {
+                Ok(got) => out.push_str(&format!(
+                    "headless Chrome {} at {}\n",
+                    got.version,
+                    got.path.display()
+                )),
+                Err(e) => out.push_str(&format!("failed to pull {reference}: {e:#}\n")),
+            }
             continue;
         }
         if let Some(kind) = reference.strip_prefix("mitre://") {

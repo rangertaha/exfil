@@ -1072,3 +1072,256 @@ fn prune_images_empties_the_layer_cache() {
     assert!(out(&p).contains("freed"), "{}", out(&p));
     assert!(!cache.exists() || cache.read_dir().unwrap().next().is_none());
 }
+
+// ---- Web crawling: rendered by default, `--static` for plain HTTP ----
+
+/// Serve `pages` (path → (content type, body)) on loopback; returns the base
+/// URL, e.g. `http://127.0.0.1:PORT`.
+fn site(pages: &'static [(&'static str, &'static str, &'static str)]) -> String {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    std::thread::spawn(move || {
+        for req in server.incoming_requests() {
+            let hit = pages.iter().find(|(path, _, _)| *path == req.url());
+            let resp = match hit {
+                Some((_, ctype, body)) => tiny_http::Response::from_string(*body)
+                    .with_header(tiny_http::Header::from_bytes("Content-Type", *ctype).unwrap()),
+                None => tiny_http::Response::from_string("missing").with_status_code(404),
+            };
+            let _ = req.respond(resp);
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+/// A page whose AWS key exists only after its script runs, plus a linked
+/// script holding a key of its own.
+const JS_SITE: &[(&str, &str, &str)] = &[
+    (
+        "/",
+        "text/html",
+        r#"<html><body><p id="k"></p>
+<script>document.getElementById('k').textContent = 'AKIA' + 'ZZYYXXWWVVUUTTSS';</script>
+<script src="/app.js"></script></body></html>"#,
+    ),
+    (
+        "/app.js",
+        "application/javascript",
+        "var key = 'AKIA0123456789ABCDEF';\n",
+    ),
+];
+
+#[test]
+fn static_and_driver_conflict() {
+    let j = Journey::new("static-driver");
+    let o = exfil(
+        &j,
+        &[
+            "scan",
+            "-a",
+            "--static",
+            "--driver",
+            "http://localhost:4444",
+            "https://example.invalid/",
+        ],
+    );
+    assert!(!o.status.success());
+    assert!(err(&o).contains("--static"), "{}", err(&o));
+    assert!(err(&o).contains("cannot be used with"), "{}", err(&o));
+}
+
+#[test]
+fn a_missing_configured_browser_fails_with_both_remedies() {
+    let j = Journey::new("missing-browser");
+    let cfg = j.base.join("browser.toml");
+    std::fs::write(&cfg, "[plugins.web]\nbrowser = \"/nonexistent/chrome\"\n").unwrap();
+    let base = site(JS_SITE);
+    let o = exfil_cfg(&j, &cfg, &["scan", "-a", &format!("{base}/")]);
+    assert!(!o.status.success(), "{}", err(&o));
+    assert!(err(&o).contains("/nonexistent/chrome"), "{}", err(&o));
+    assert!(err(&o).contains("--static"), "{}", err(&o));
+    assert!(err(&o).contains("[plugins.web] browser"), "{}", err(&o));
+}
+
+#[test]
+fn static_crawl_still_scans_linked_scripts() {
+    let j = Journey::new("static-crawl");
+    let base = site(JS_SITE);
+    let o = exfil(&j, &["scan", "-a", "--static", &format!("{base}/")]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(
+        err(&o).contains(&format!("crawling {base}/")),
+        "{}",
+        err(&o)
+    );
+    let s = exfil(&j, &["search", "rule=aws-access-key-id"]);
+    assert!(out(&s).contains(&format!("{base}/app.js")), "{}", out(&s));
+    // No browser ran, so the key the page's script builds was never seen.
+    assert_eq!(finding_count(&out(&s)), 1, "{}", out(&s));
+}
+
+#[test]
+fn the_default_crawl_renders_with_chrome() {
+    let chrome = std::env::var_os("EXFIL_CHROME")
+        .map(PathBuf::from)
+        .or_else(exfil_remote::browser::install::find_on_path);
+    let Some(chrome) = chrome else {
+        println!("skipped: no Chrome (set EXFIL_CHROME or install one on PATH)");
+        return;
+    };
+    let j = Journey::new("rendered-crawl");
+    let base = site(JS_SITE);
+    let o = Command::new(env!("CARGO_BIN_EXE_exfil"))
+        .arg("--store")
+        .arg(&j.store)
+        .args(["scan", "-a", &format!("{base}/")])
+        .env("EXFIL_CATALOG_DIR", &j.catalog)
+        .env("EXFIL_CHROME", &chrome)
+        .output()
+        .expect("run exfil");
+    assert!(o.status.success(), "{}", err(&o));
+    let e = err(&o);
+    assert!(
+        e.contains(&format!("rendering {base}/ with headless Chrome")),
+        "{e}"
+    );
+    assert!(e.contains("rendered 1 page(s) with headless Chrome"), "{e}");
+    assert!(
+        !e.contains("downloading"),
+        "an explicit browser was replaced: {e}"
+    );
+    let s = exfil(&j, &["search", "rule=aws-access-key-id"]);
+    // Both keys: the one the page's script wrote, and the script's own.
+    assert_eq!(finding_count(&out(&s)), 2, "{}", out(&s));
+    assert!(out(&s).contains(&format!("{base}/app.js")), "{}", out(&s));
+}
+
+#[test]
+fn render_false_in_config_makes_static_the_default() {
+    let j = Journey::new("render-false");
+    let cfg = j.base.join("static.toml");
+    std::fs::write(&cfg, "[plugins.web]\nrender = false\n").unwrap();
+    let base = site(JS_SITE);
+    let o = exfil_cfg(&j, &cfg, &["scan", "-a", &format!("{base}/")]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(
+        err(&o).contains(&format!("crawling {base}/")),
+        "{}",
+        err(&o)
+    );
+}
+
+#[test]
+fn a_cached_browser_is_reported_not_downloaded_again() {
+    use exfil_remote::browser::install;
+    let Some(platform) = install::host_platform() else {
+        println!("skipped: no pinned headless Chrome for this platform");
+        return;
+    };
+    let j = Journey::new("browser-cached");
+    let exe = install::executable_in(
+        &j.catalog
+            .join("browser")
+            .join(install::CHROME_VERSION)
+            .join(platform),
+        platform,
+    );
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, "").unwrap();
+
+    let o = exfil(&j, &["dataset", "update", "browser://chrome"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let want = format!(
+        "headless Chrome {} at {}",
+        install::CHROME_VERSION,
+        exe.display()
+    );
+    assert!(out(&o).contains(&want), "{}", out(&o));
+    assert!(!err(&o).contains("downloading"), "{}", err(&o));
+
+    let p = exfil(&j, &["dataset", "prune-browser"]);
+    assert!(p.status.success(), "{}", err(&p));
+    assert!(out(&p).contains("freed"), "{}", out(&p));
+    assert!(!j.catalog.join("browser").exists());
+}
+
+#[test]
+fn an_unknown_browser_reference_is_an_error() {
+    let j = Journey::new("browser-unknown");
+    let o = exfil(&j, &["dataset", "update", "browser://firefox"]);
+    assert!(!o.status.success(), "{}", out(&o));
+    assert!(err(&o).contains("browser://chrome"), "{}", err(&o));
+}
+
+/// Send one JSON-RPC line per request to `exfil mcp`; returns each reply's
+/// text, or its error message.
+fn mcp_calls(j: &Journey, cfg: &std::path::Path, calls: &[serde_json::Value]) -> Vec<String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_exfil"))
+        .arg("--store")
+        .arg(&j.store)
+        .arg("--config")
+        .arg(cfg)
+        .arg("mcp")
+        .env("EXFIL_CATALOG_DIR", &j.catalog)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    let mut input = String::new();
+    for (id, call) in calls.iter().enumerate() {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0", "id": id + 1, "method": "tools/call", "params": call
+        });
+        input.push_str(&format!("{req}\n"));
+    }
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let done = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&done.stdout)
+        .lines()
+        .map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            v["result"]["content"][0]["text"]
+                .as_str()
+                .or_else(|| v["error"]["message"].as_str())
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn mcp_scans_render_by_default_and_take_static() {
+    let j = Journey::new("mcp-static");
+    let cfg = j.base.join("browser.toml");
+    std::fs::write(&cfg, "[plugins.web]\nbrowser = \"/nonexistent/chrome\"\n").unwrap();
+    let url = format!("{}/", site(JS_SITE));
+    let replies = mcp_calls(
+        &j,
+        &cfg,
+        &[
+            serde_json::json!({"name": "scan", "arguments": {"target": url}}),
+            serde_json::json!({"name": "scan", "arguments": {"target": url, "static": true}}),
+            serde_json::json!({"name": "pull", "arguments": {"reference": "browser://firefox"}}),
+        ],
+    );
+    assert_eq!(replies.len(), 3, "{replies:?}");
+    // Rendering is the default, so the missing browser is an error naming it.
+    assert!(replies[0].contains("/nonexistent/chrome"), "{}", replies[0]);
+    assert!(replies[0].contains("--static"), "{}", replies[0]);
+    // `static` crawls without a browser.
+    assert!(
+        !replies[1].contains("/nonexistent/chrome"),
+        "{}",
+        replies[1]
+    );
+    assert!(replies[1].contains("page(s)"), "{}", replies[1]);
+    assert!(replies[2].contains("browser://chrome"), "{}", replies[2]);
+}

@@ -200,6 +200,12 @@ enum Command {
         /// JavaScript-heavy, dynamic sites.
         #[arg(long, value_name = "URL")]
         driver: Option<String>,
+        /// Crawl a URL with plain HTTP, without running its JavaScript. By
+        /// default a URL is rendered in headless Chrome, which exfil
+        /// downloads on first use (`[plugins.web] render = false` makes this
+        /// the default).
+        #[arg(long = "static", conflicts_with = "driver")]
+        static_crawl: bool,
         /// The platform to pull from a multi-platform `image://` target
         /// (`linux/arm64`, `linux/arm/v7`). Defaults to this machine's.
         #[arg(long, value_name = "OS/ARCH[/VARIANT]")]
@@ -490,8 +496,9 @@ enum DatasetCmd {
     /// Re-fetch datasets: every `[[update]]` entry in the config when no
     /// target is given, or one entry by name. A target that is not a
     /// configured name is fetched as a source reference directly
-    /// (`builtin://…`, a path, an `https://` URL, or `mitre://cwe` for the
-    /// MITRE CWE catalog).
+    /// (`builtin://…`, a path, an `https://` URL, `mitre://cwe` for the
+    /// MITRE CWE catalog, or `browser://chrome` for the headless Chrome that
+    /// rendered crawls use).
     Update {
         /// An `[[update]]` entry's name, or a source reference. Omit for all.
         target: Option<String>,
@@ -499,6 +506,9 @@ enum DatasetCmd {
     /// Delete the cache of container image layers that `image://` scans
     /// pulled, and print how much space that freed.
     PruneImages,
+    /// Delete the headless Chrome that rendered crawls downloaded, and print
+    /// how much space that freed.
+    PruneBrowser,
 }
 
 #[tokio::main]
@@ -523,6 +533,7 @@ async fn main() -> Result<()> {
             target,
             ports,
             driver,
+            static_crawl,
             platform,
             active,
             passive,
@@ -542,6 +553,7 @@ async fn main() -> Result<()> {
                 target,
                 ports,
                 driver.as_deref(),
+                static_crawl,
                 platform,
                 explicit_scan_mode(active, passive),
                 fail_on,
@@ -838,14 +850,16 @@ fn prompt_field(field: &'static exfil_config::FieldSchema, current: &str) -> Res
                 .prompt()?;
             Ok(choice.to_string())
         }
-        exfil_config::FieldKind::Number { .. } => Text::new(&message)
-            .with_default(current)
-            .with_validator(move |input: &str| match field.validate(input) {
-                Ok(_) => Ok(Validation::Valid),
-                Err(e) => Ok(Validation::Invalid(e.into())),
-            })
-            .prompt()
-            .map_err(Into::into),
+        exfil_config::FieldKind::Number { .. } | exfil_config::FieldKind::Text => {
+            Text::new(&message)
+                .with_default(current)
+                .with_validator(move |input: &str| match field.validate(input) {
+                    Ok(_) => Ok(Validation::Valid),
+                    Err(e) => Ok(Validation::Invalid(e.into())),
+                })
+                .prompt()
+                .map_err(Into::into)
+        }
     }
 }
 
@@ -886,6 +900,7 @@ async fn cmd_scan(
     spec: Option<String>,
     ports: Option<String>,
     driver: Option<&str>,
+    static_crawl: bool,
     platform: Option<String>,
     mode: Option<ScanMode>,
     fail_on: Option<exfil_core::Severity>,
@@ -915,12 +930,19 @@ async fn cmd_scan(
             None => fallback,
         }
     }
+    async fn render_by_default(config: Option<&std::path::Path>) -> bool {
+        match find_plugin_field("web", "render") {
+            Some((_, field)) => resolve_plugin_setting(config, "web", field).await != "false",
+            None => true,
+        }
+    }
     let opts = target::Options {
         ports,
         max_pages: Some(setting(config, "web", "max-pages", 64).await),
         max_depth: Some(setting(config, "web", "max-depth", 2).await),
         driver: driver.map(String::from),
-        static_crawl: false,
+        // The flag beats config: `render = false` only changes the default.
+        static_crawl: static_crawl || !render_by_default(config).await,
         top_ports: setting(config, "scan", "top-ports", 100).await as u16,
         platform,
     };
@@ -1341,6 +1363,14 @@ async fn cmd_datasets(config: Option<&std::path::Path>, action: Option<DatasetCm
         );
         return Ok(());
     }
+    if matches!(action, Some(DatasetCmd::PruneBrowser)) {
+        let freed = exfil_remote::browser::install::prune()?;
+        println!(
+            "removed the headless Chrome cache ({:.1} MiB freed)",
+            freed as f64 / (1u64 << 20) as f64
+        );
+        return Ok(());
+    }
     let catalog = open_catalog(config).await?;
 
     match action.unwrap_or(DatasetCmd::List) {
@@ -1391,7 +1421,9 @@ async fn cmd_datasets(config: Option<&std::path::Path>, action: Option<DatasetCm
             }
         }
         DatasetCmd::Update { target } => cmd_datasets_update(config, &catalog, target).await?,
-        DatasetCmd::PruneImages => unreachable!("handled before the catalog opens"),
+        DatasetCmd::PruneImages | DatasetCmd::PruneBrowser => {
+            unreachable!("handled before the catalog opens")
+        }
     }
     Ok(())
 }
@@ -1445,6 +1477,12 @@ async fn cmd_datasets_update(
         // catalog: scans read it offline.
         if let Some(which) = reference.strip_prefix("osv://") {
             update_osv(which).await?;
+            continue;
+        }
+        // The browser for rendered crawls lives beside the catalog, as files.
+        if let Some(which) = reference.strip_prefix("browser://") {
+            let got = exfil_remote::browser::install_named(which).await?;
+            println!("headless Chrome {} at {}", got.version, got.path.display());
             continue;
         }
         match registry.fetch(&reference).await {
