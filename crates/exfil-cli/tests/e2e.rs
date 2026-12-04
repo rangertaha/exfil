@@ -1353,6 +1353,16 @@ fn interrupting_a_rendered_crawl_leaves_no_chrome_behind() {
     let base = site(pages);
     let tmp = j.base.join("tmp");
     std::fs::create_dir_all(&tmp).unwrap();
+    // A slow-starting Chrome (as on a loaded CI runner), so the interrupt
+    // lands while it is still launching.
+    let slow = j.base.join("slow-chrome");
+    std::fs::write(
+        &slow,
+        format!("#!/bin/sh\nsleep 3\nexec '{}' \"$@\"\n", chrome.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let chrome = slow;
     let mut child = Command::new(env!("CARGO_BIN_EXE_exfil"))
         .arg("--store")
         .arg(&j.store)
