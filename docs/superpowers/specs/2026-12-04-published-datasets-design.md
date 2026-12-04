@@ -104,7 +104,7 @@ in `catalog_dir()/threat/`, published by the workflow and installed by
 Scans use them offline: a vulnerability finding whose CVE (or an alias of one
 of its advisories) is in KEV says so, and one with an EPSS score shows it, for
 example
-`… — known exploited (CISA KEV since 2026-03-02, ransomware) — EPSS 0.94 (97th percentile) — https://osv.dev/…`.
+`… — known exploited (CISA KEV since 2026-03-02, ransomware) — EPSS 94% (97th percentile) — https://osv.dev/…`.
 
 - *(Builder's call)* A finding's **severity is not changed** by KEV or EPSS:
   it stays the advisory's rating, so `--fail-on` behaves as before and

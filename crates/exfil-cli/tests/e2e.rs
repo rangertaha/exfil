@@ -1605,7 +1605,7 @@ fn init_then_a_lockfile_scan_finds_the_vulnerability_offline() {
         out(&s)
     );
     assert!(
-        out(&s).contains("EPSS 0.94 (97th percentile)"),
+        out(&s).contains("EPSS 94% (97th percentile)"),
         "{}",
         out(&s)
     );

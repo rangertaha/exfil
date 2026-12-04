@@ -93,11 +93,17 @@ impl VulnScanner {
         if intel.is_empty() {
             return String::new();
         }
+        // A finding is about its own CVE: an advisory naming several (an
+        // RHSA) is one finding per CVE, and KEV listing one of them says
+        // nothing about the others. Only a group with no CVE alias (a
+        // distribution tracker's `CVE-…` advisory id) looks further.
         let mut cves: Vec<&str> = g.cve.as_deref().into_iter().collect();
-        for adv in &g.advisories {
-            for id in std::iter::once(&adv.id).chain(&adv.aliases) {
-                if id.starts_with("CVE-") && !cves.contains(&id.as_str()) {
-                    cves.push(id);
+        if cves.is_empty() {
+            for adv in &g.advisories {
+                for id in std::iter::once(&adv.id).chain(&adv.aliases) {
+                    if id.starts_with("CVE-") && !cves.contains(&id.as_str()) {
+                        cves.push(id);
+                    }
                 }
             }
         }
@@ -114,11 +120,8 @@ impl VulnScanner {
             .filter_map(|c| intel.epss(c))
             .max_by(|a, b| a.score.total_cmp(&b.score))
         {
-            note.push_str(&format!(
-                " — EPSS {:.2} ({}th percentile)",
-                e.score,
-                (e.percentile * 100.0).round() as u32
-            ));
+            note.push_str(" — ");
+            note.push_str(&epss_text(e.score, e.percentile));
         }
         note
     }
@@ -128,6 +131,28 @@ impl VulnScanner {
         self.ignore_unfixed = on;
         self
     }
+}
+
+/// `EPSS 3.1% (91st percentile)`. Most scores are well under 1%, so the
+/// precision grows as the score shrinks rather than rounding them to zero.
+fn epss_text(score: f32, percentile: f32) -> String {
+    let pct = score * 100.0;
+    let score = if pct >= 10.0 {
+        format!("{pct:.0}%")
+    } else if pct >= 1.0 {
+        format!("{pct:.1}%")
+    } else {
+        format!("{pct:.2}%")
+    };
+    let n = (percentile * 100.0).round() as u32;
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("EPSS {score} ({n}{suffix} percentile)")
 }
 
 /// Advisories affecting one package that describe the same vulnerability:
@@ -760,10 +785,20 @@ mod tests {
         assert!(
             m[0].snippet
                 .as_str()
-                .contains("Prototype Pollution in lodash — EPSS 0.94 (97th percentile) — fix:"),
+                .contains("Prototype Pollution in lodash — EPSS 94% (97th percentile) — fix:"),
             "{}",
             m[0].snippet.as_str()
         );
+    }
+
+    #[test]
+    fn a_small_epss_score_is_not_rounded_to_zero() {
+        assert_eq!(epss_text(0.00043, 0.121), "EPSS 0.04% (12th percentile)");
+        assert_eq!(epss_text(0.0312, 0.912), "EPSS 3.1% (91st percentile)");
+        assert_eq!(epss_text(0.5, 0.022), "EPSS 50% (2nd percentile)");
+        assert_eq!(epss_text(0.2, 0.033), "EPSS 20% (3rd percentile)");
+        assert_eq!(epss_text(0.2, 0.113), "EPSS 20% (11th percentile)");
+        assert_eq!(epss_text(0.2, 0.0), "EPSS 20% (0th percentile)");
     }
 
     #[test]
@@ -789,6 +824,29 @@ mod tests {
             "{}",
             m[0].snippet.as_str()
         );
+    }
+
+    #[test]
+    fn kev_marks_only_the_finding_for_its_own_cve() {
+        // One advisory (an RHSA, say) naming two CVEs is two findings; KEV
+        // listing one of them says nothing about the other.
+        let mut adv = lodash_advisory(Some("4.17.19"));
+        adv.aliases = vec!["CVE-2020-8203".into(), "CVE-2099-0001".into()];
+        let (d, s) = scanner_with(vec![adv]);
+        with_kev(d.path(), "CVE-2020-8203");
+        with_epss(d.path(), "CVE-2020-8203");
+        let m = scan(&s, "package-lock.json", &lock("4.17.15"));
+        let other = m
+            .iter()
+            .find(|f| f.cve.as_deref() == Some("CVE-2099-0001"))
+            .expect("a finding for the second CVE");
+        assert!(!other.snippet.as_str().contains("known exploited"), "{}", other.snippet.as_str());
+        assert!(!other.snippet.as_str().contains("EPSS"), "{}", other.snippet.as_str());
+        let own = m
+            .iter()
+            .find(|f| f.cve.as_deref() == Some("CVE-2020-8203"))
+            .expect("a finding for the first CVE");
+        assert!(own.snippet.as_str().contains("known exploited"));
     }
 
     #[test]

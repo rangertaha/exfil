@@ -228,7 +228,7 @@ With **CISA KEV** and **FIRST EPSS** installed, a vulnerability finding says
 whether the CVE is known to be exploited and how likely exploitation is:
 
 ```text
-lodash@4.17.15 — GHSA-p6mc-m468-83gw (CVE-2020-8203): Prototype Pollution in lodash — known exploited (CISA KEV since 2021-12-10) — EPSS 0.94 (97th percentile) — fix: …
+lodash@4.17.15 — GHSA-p6mc-m468-83gw (CVE-2020-8203): Prototype Pollution in lodash — known exploited (CISA KEV since 2021-12-10) — EPSS 94% (97th percentile) — fix: …
 ```
 
 Neither changes the finding's severity, so `--fail-on` behaves the same.
