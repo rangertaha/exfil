@@ -434,6 +434,7 @@ pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<Str
                 max_pages: number("max_pages"),
                 max_depth: number("max_depth"),
                 driver: (!driver.is_empty()).then_some(driver),
+                static_crawl: false,
                 top_ports: 100,
                 platform: (!platform.is_empty()).then_some(platform),
             };

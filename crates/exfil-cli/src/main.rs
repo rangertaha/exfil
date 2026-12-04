@@ -920,6 +920,7 @@ async fn cmd_scan(
         max_pages: Some(setting(config, "web", "max-pages", 64).await),
         max_depth: Some(setting(config, "web", "max-depth", 2).await),
         driver: driver.map(String::from),
+        static_crawl: false,
         top_ports: setting(config, "scan", "top-ports", 100).await as u16,
         platform,
     };
@@ -1234,12 +1235,13 @@ fn announce(target: &Target, swept: bool) {
         Target::Tcp(targets) if swept => {
             eprintln!("sweeping {} host:port targets\u{2026}", targets.len())
         }
-        Target::Web {
-            url,
-            driver: Some(driver),
-            ..
-        } => eprintln!("rendering {url} via WebDriver {driver}\u{2026}"),
-        Target::Web { url, .. } => eprintln!("crawling {url}\u{2026}"),
+        Target::Web { url, render, .. } => match render {
+            target::Render::Driver(driver) => {
+                eprintln!("rendering {url} via WebDriver {driver}\u{2026}")
+            }
+            target::Render::Browser => eprintln!("rendering {url} with headless Chrome\u{2026}"),
+            target::Render::Static => eprintln!("crawling {url}\u{2026}"),
+        },
         Target::Image { reference, .. } => eprintln!("pulling {reference}\u{2026}"),
         _ => {}
     }

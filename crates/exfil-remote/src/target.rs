@@ -44,8 +44,8 @@ pub enum Target {
         max_pages: usize,
         /// Maximum link depth from the seed.
         max_depth: usize,
-        /// WebDriver server URL, to render JavaScript-heavy pages.
-        driver: Option<String>,
+        /// How pages are fetched.
+        render: Render,
     },
     /// A container image pulled from its registry (`image://REF`).
     Image {
@@ -54,6 +54,17 @@ pub enum Target {
         /// `os/arch[/variant]` to pull from a multi-platform image.
         platform: Option<String>,
     },
+}
+
+/// How a web crawl fetches pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Render {
+    /// Plain HTTP, no JavaScript (`--static`).
+    Static,
+    /// Through an external WebDriver server at this URL (`--driver`).
+    Driver(String),
+    /// Through headless Chrome, which exfil downloads on first use.
+    Browser,
 }
 
 /// Whether a target reaches a remote system (active) or stays local (passive).
@@ -135,6 +146,8 @@ pub struct Options {
     pub max_depth: Option<usize>,
     /// WebDriver server to render pages through when the target is a URL.
     pub driver: Option<String>,
+    /// Crawl a URL with plain HTTP instead of rendering it (`--static`).
+    pub static_crawl: bool,
     /// How many ports `ports = "common"` expands to.
     pub top_ports: u16,
     /// Platform (`os/arch[/variant]`) to pull when the target is an image.
@@ -185,7 +198,11 @@ pub fn parse(spec: Option<&str>, opts: &Options) -> Result<Target> {
             url: spec.to_string(),
             max_pages: opts.max_pages.unwrap_or(DEFAULT_MAX_PAGES),
             max_depth: opts.max_depth.unwrap_or(DEFAULT_MAX_DEPTH),
-            driver: opts.driver.clone(),
+            render: match (&opts.driver, opts.static_crawl) {
+                (Some(driver), _) => Render::Driver(driver.clone()),
+                (None, true) => Render::Static,
+                (None, false) => Render::Browser,
+            },
         });
     }
     if spec == "processes" {
@@ -221,6 +238,21 @@ pub struct RunEnv {
     pub config: Option<PathBuf>,
     /// Leave out vulnerabilities with no fixed version.
     pub ignore_unfixed: bool,
+}
+
+/// The browser the person chose: `[plugins.web] browser` in config, else
+/// `EXFIL_CHROME`. Empty values count as unset.
+fn configured_browser(config: Option<&Path>) -> Option<PathBuf> {
+    exfil_config::load(config)
+        .ok()
+        .and_then(|c| c.plugin_field("web", "browser"))
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("EXFIL_CHROME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
 }
 
 /// Run `target` through `pipeline`, persisting into `store`. `store_dir` is
@@ -261,19 +293,31 @@ pub async fn run(
             url,
             max_pages,
             max_depth,
-            driver,
-        } => match driver {
-            Some(driver) => {
+            render,
+        } => match render {
+            Render::Driver(driver) => {
                 let fs = crate::webdriver::WebDriverFs::crawl(driver, url, *max_pages, *max_depth)
                     .await
                     .with_context(|| format!("render {url} via WebDriver"))?;
                 exfil_engine::scan_remote(&fs, "/", pipeline, store, events).await?
             }
-            None => {
+            Render::Static => {
                 let fs = crate::WebFs::crawl(url, *max_pages, *max_depth)
                     .await
                     .with_context(|| format!("crawl {url}"))?;
                 exfil_engine::scan_remote(&fs, "/", pipeline, store, events).await?
+            }
+            Render::Browser => {
+                use crate::browser;
+                let chosen = browser::choose(
+                    configured_browser(env.config.as_deref()),
+                    &browser::install::cache_root()?,
+                )
+                .await?;
+                let (fs, crawl_notes) =
+                    browser::crawl_with_fallback(chosen, url, *max_pages, *max_depth).await?;
+                notes.extend(crawl_notes);
+                exfil_engine::scan_remote(fs.as_ref(), "/", pipeline, store, events).await?
             }
         },
         Target::Image {
@@ -359,16 +403,6 @@ mod tests {
 
     #[test]
     fn urls_crawl_with_defaults_and_overrides() {
-        let o = Options::default();
-        assert_eq!(
-            parse(Some("https://example.com"), &o).unwrap(),
-            Target::Web {
-                url: "https://example.com".into(),
-                max_pages: DEFAULT_MAX_PAGES,
-                max_depth: DEFAULT_MAX_DEPTH,
-                driver: None,
-            }
-        );
         let o = Options {
             max_pages: Some(3),
             max_depth: Some(1),
@@ -378,14 +412,39 @@ mod tests {
         let Target::Web {
             max_pages,
             max_depth,
-            driver,
+            render,
             ..
         } = parse(Some("http://example.com"), &o).unwrap()
         else {
             panic!("expected a web target");
         };
         assert_eq!((max_pages, max_depth), (3, 1));
-        assert_eq!(driver.as_deref(), Some("http://localhost:4444"));
+        assert_eq!(render, Render::Driver("http://localhost:4444".into()));
+    }
+
+    #[test]
+    fn parse_defaults_urls_to_browser_rendering() {
+        assert_eq!(
+            parse(Some("https://example.com"), &Options::default()).unwrap(),
+            Target::Web {
+                url: "https://example.com".into(),
+                max_pages: DEFAULT_MAX_PAGES,
+                max_depth: DEFAULT_MAX_DEPTH,
+                render: Render::Browser,
+            }
+        );
+    }
+
+    #[test]
+    fn static_crawl_is_the_plain_http_fetch() {
+        let o = Options {
+            static_crawl: true,
+            ..Options::default()
+        };
+        let Target::Web { render, .. } = parse(Some("https://example.com"), &o).unwrap() else {
+            panic!("expected a web target");
+        };
+        assert_eq!(render, Render::Static);
     }
 
     #[test]
@@ -419,7 +478,7 @@ mod tests {
             url: "http://e.test".into(),
             max_pages: 1,
             max_depth: 1,
-            driver: None,
+            render: Render::Static,
         }
         .honors_plan());
     }
@@ -453,7 +512,7 @@ mod tests {
             url: "https://a".into(),
             max_pages: 1,
             max_depth: 1,
-            driver: None
+            render: Render::Static
         }
         .needs_active_flag());
     }
