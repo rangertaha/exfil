@@ -18,6 +18,7 @@ use anyhow::Result;
 use exfil_core::{Match, Severity, Snippet};
 
 use super::os::{self, DbKind, OsPackage, OsRelease};
+use super::threat::{threat_dir, ThreatIntel};
 use super::{lockfile, os_key, range, read_index, Advisory, Ecosystem, Index, Package};
 use crate::Scanner;
 
@@ -49,17 +50,77 @@ pub struct VulnScanner {
     /// lets an unrated advisory (a DSA, an RLSA) borrow its CVE's rating.
     rated: [OnceLock<HashMap<String, Severity>>; 12],
     ignore_unfixed: bool,
+    /// Where KEV and EPSS live (`threat/` beside the OSV index).
+    threat_dir: PathBuf,
+    /// KEV and EPSS, loaded on the first finding that needs them.
+    threat: OnceLock<ThreatIntel>,
 }
 
 impl VulnScanner {
     /// A scanner reading indexes from `index_dir` (the catalog's `osv/`).
     pub fn new(index_dir: PathBuf) -> Self {
+        let threat_dir = match index_dir.parent() {
+            Some(catalog) => threat_dir(catalog),
+            None => index_dir.join("threat"),
+        };
         Self {
             dir: index_dir,
             loaded: Default::default(),
             rated: Default::default(),
             ignore_unfixed: false,
+            threat_dir,
+            threat: OnceLock::new(),
         }
+    }
+
+    /// Read KEV and EPSS from `dir` instead of `threat/` beside the index.
+    pub fn with_threat_dir(mut self, dir: PathBuf) -> Self {
+        self.threat_dir = dir;
+        self
+    }
+
+    /// KEV and EPSS. Unreadable files count as absent: they only annotate
+    /// findings, so they must never stop a scan from reporting them.
+    fn threat(&self) -> &ThreatIntel {
+        self.threat
+            .get_or_init(|| ThreatIntel::load(&self.threat_dir).unwrap_or_default())
+    }
+
+    /// ` — known exploited (…) — EPSS …` for the CVEs a group names, or
+    /// nothing when KEV and EPSS know none of them.
+    fn exploit_note(&self, g: &Group<'_>) -> String {
+        let intel = self.threat();
+        if intel.is_empty() {
+            return String::new();
+        }
+        let mut cves: Vec<&str> = g.cve.as_deref().into_iter().collect();
+        for adv in &g.advisories {
+            for id in std::iter::once(&adv.id).chain(&adv.aliases) {
+                if id.starts_with("CVE-") && !cves.contains(&id.as_str()) {
+                    cves.push(id);
+                }
+            }
+        }
+        let mut note = String::new();
+        if let Some(kev) = cves.iter().find_map(|c| intel.kev(c)) {
+            let ransomware = if kev.ransomware { ", ransomware" } else { "" };
+            note.push_str(&format!(
+                " — known exploited (CISA KEV since {}{ransomware})",
+                kev.date_added
+            ));
+        }
+        if let Some(e) = cves
+            .iter()
+            .filter_map(|c| intel.epss(c))
+            .max_by(|a, b| a.score.total_cmp(&b.score))
+        {
+            note.push_str(&format!(
+                " — EPSS {:.2} ({}th percentile)",
+                e.score,
+                (e.percentile * 100.0).round() as u32
+            ));
+        }
+        note
     }
 
     /// Leave out vulnerabilities with no fixed version yet (`--ignore-unfixed`).
@@ -299,7 +360,7 @@ impl VulnScanner {
 
     /// The finding for one vulnerability (a group of advisories sharing a
     /// CVE) affecting one lockfile package.
-    fn finding(path: &Path, pkg: &Package, g: &Group<'_>) -> Match {
+    fn finding(&self, path: &Path, pkg: &Package, g: &Group<'_>) -> Match {
         let link = format!("https://osv.dev/vulnerability/{}", g.advisories[0].id);
         let remedy = match &g.fix {
             Some(v) => format!(
@@ -309,10 +370,11 @@ impl VulnScanner {
             None => "no fix available".to_string(),
         };
         let text = format!(
-            "{}@{} — {} — {remedy} — {link}",
+            "{}@{} — {}{} — {remedy} — {link}",
             pkg.name,
             pkg.version,
-            Self::describe_group(g)
+            Self::describe_group(g),
+            self.exploit_note(g)
         );
         Match {
             rule: RULE_VULNERABLE.into(),
@@ -481,10 +543,11 @@ impl VulnScanner {
             String::new()
         };
         let text = format!(
-            "{} {}{source} — {} — {remedy} — {link}",
+            "{} {}{source} — {}{} — {remedy} — {link}",
             pkg.name,
             pkg.version,
-            Self::describe_group(g)
+            Self::describe_group(g),
+            self.exploit_note(g)
         );
         Match {
             rule: RULE_VULNERABLE.into(),
@@ -577,7 +640,7 @@ impl Scanner for VulnScanner {
                 if self.ignore_unfixed && g.fix.is_none() {
                     continue;
                 }
-                out.push(Self::finding(path, pkg, &g));
+                out.push(self.finding(path, pkg, &g));
             }
         }
         Ok(out)
@@ -636,9 +699,104 @@ mod tests {
             downloaded_unix: 1,
             advisories: 1,
         };
-        write_index(dir.path(), &index, &meta).unwrap();
-        let s = VulnScanner::new(dir.path().to_path_buf());
+        // `osv/` inside the temp dir, so the `threat/` beside it is ours too.
+        write_index(&dir.path().join("osv"), &index, &meta).unwrap();
+        let s = VulnScanner::new(dir.path().join("osv"));
         (dir, s)
+    }
+
+    fn threat_meta() -> crate::vuln::threat::ThreatMeta {
+        crate::vuln::threat::ThreatMeta {
+            source: "test".into(),
+            version: "v".into(),
+            downloaded_unix: 1,
+            records: 1,
+        }
+    }
+
+    fn with_kev(dir: &Path, cve: &str) {
+        let entry = crate::vuln::threat::KevEntry {
+            cve: cve.into(),
+            date_added: "2021-12-10".into(),
+            due_date: "2021-12-24".into(),
+            ransomware: true,
+            name: "x".into(),
+        };
+        crate::vuln::threat::write_kev(&dir.join("threat"), &[entry], &threat_meta()).unwrap();
+    }
+
+    fn with_epss(dir: &Path, cve: &str) {
+        let scores = HashMap::from([(
+            cve.to_string(),
+            crate::vuln::threat::Epss {
+                score: 0.94,
+                percentile: 0.971,
+            },
+        )]);
+        crate::vuln::threat::write_epss(&dir.join("threat"), &scores, &threat_meta()).unwrap();
+    }
+
+    #[test]
+    fn a_known_exploited_cve_is_marked() {
+        let (d, s) = scanner_with(vec![lodash_advisory(Some("4.17.19"))]);
+        with_kev(d.path(), "CVE-2020-8203");
+        let m = scan(&s, "package-lock.json", &lock("4.17.15"));
+        assert_eq!(
+            m[0].snippet.as_str(),
+            "lodash@4.17.15 — GHSA-p6mc-m468-83gw (CVE-2020-8203): Prototype Pollution in lodash \
+             — known exploited (CISA KEV since 2021-12-10, ransomware) \
+             — fix: upgrade to 4.17.19 (npm install lodash@4.17.19) \
+             — https://osv.dev/vulnerability/GHSA-p6mc-m468-83gw"
+        );
+        // Shown beside the rating, never changing it.
+        assert_eq!(m[0].severity, Some(Severity::High));
+    }
+
+    #[test]
+    fn epss_is_shown() {
+        let (d, s) = scanner_with(vec![lodash_advisory(Some("4.17.19"))]);
+        with_epss(d.path(), "CVE-2020-8203");
+        let m = scan(&s, "package-lock.json", &lock("4.17.15"));
+        assert!(
+            m[0].snippet
+                .as_str()
+                .contains("Prototype Pollution in lodash — EPSS 0.94 (97th percentile) — fix:"),
+            "{}",
+            m[0].snippet.as_str()
+        );
+    }
+
+    #[test]
+    fn kev_is_found_through_an_alias() {
+        // The advisory is a GHSA; its CVE is only an alias.
+        let (d, s) = scanner_with(vec![lodash_advisory(Some("4.17.19"))]);
+        with_kev(d.path(), "CVE-2020-8203");
+        let m = scan(&s, "package-lock.json", &lock("4.17.15"));
+        assert!(m[0].snippet.as_str().contains("known exploited"));
+    }
+
+    #[test]
+    fn kev_is_found_through_an_advisory_id() {
+        // Distribution trackers name advisories by their CVE, with no alias.
+        let mut adv = lodash_advisory(Some("4.17.19"));
+        adv.id = "CVE-2020-8203".into();
+        adv.aliases.clear();
+        let (d, s) = scanner_with(vec![adv]);
+        with_kev(d.path(), "CVE-2020-8203");
+        let m = scan(&s, "package-lock.json", &lock("4.17.15"));
+        assert!(
+            m[0].snippet.as_str().contains("known exploited"),
+            "{}",
+            m[0].snippet.as_str()
+        );
+    }
+
+    #[test]
+    fn without_threat_data_findings_are_unchanged() {
+        let (_d, s) = scanner_with(vec![lodash_advisory(Some("4.17.19"))]);
+        let m = scan(&s, "package-lock.json", &lock("4.17.15"));
+        assert!(!m[0].snippet.as_str().contains("known exploited"));
+        assert!(!m[0].snippet.as_str().contains("EPSS"));
     }
 
     fn scan(s: &VulnScanner, path: &str, content: &str) -> Vec<Match> {
@@ -722,7 +880,11 @@ mod tests {
     #[test]
     fn unreadable_data_is_a_finding_too() {
         let (d, s) = scanner_with(vec![]);
-        std::fs::write(crate::vuln::index_path(d.path(), Ecosystem::Npm), b"junk").unwrap();
+        std::fs::write(
+            crate::vuln::index_path(&d.path().join("osv"), Ecosystem::Npm),
+            b"junk",
+        )
+        .unwrap();
         let m = scan(&s, "package-lock.json", &lock("4.17.15"));
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].rule, RULE_DATA_MISSING);
@@ -931,6 +1093,22 @@ mod tests {
         assert!(s
             .scan_os(DB, DbKind::Dpkg, Ok(&debian12()), fixed.as_bytes())
             .is_empty());
+    }
+
+    #[test]
+    fn os_package_findings_are_marked_too() {
+        let (_d, s) = debian_scanner();
+        let threat = tempfile::tempdir().unwrap();
+        with_kev(threat.path(), "CVE-2023-5363");
+        let s = s.with_threat_dir(threat.path().join("threat"));
+        let m = s.scan_os(DB, DbKind::Dpkg, Ok(&debian12()), STATUS.as_bytes());
+        assert!(
+            m[0].snippet.contains(
+                "(CVE-2023-5363) — known exploited (CISA KEV since 2021-12-10, ransomware) — fix:"
+            ),
+            "{}",
+            m[0].snippet
+        );
     }
 
     #[test]

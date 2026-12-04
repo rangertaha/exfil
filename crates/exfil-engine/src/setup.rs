@@ -12,7 +12,7 @@
 //! default user config", not "no config". That mirrors the CLI's `--config`
 //! flag, which is itself optional.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use exfil_store::Store;
@@ -143,15 +143,53 @@ pub fn vuln_ignore_unfixed(config: Option<&Path>) -> bool {
 /// The fingerprint entries for the OSV indexes under `dir`: which ecosystems
 /// have data, and when each was downloaded. Updating vulnerability data moves
 /// the fingerprint, so a rescan re-checks lockfiles that did not change.
+///
+/// KEV and EPSS (in `threat/` beside `dir`) count too: they change what a
+/// vulnerability finding says.
 pub fn osv_fingerprint(dir: &Path) -> Vec<String> {
+    use exfil_scan::vuln::threat::{read_epss_meta, read_kev_meta};
     use exfil_scan::vuln::{read_meta, Ecosystem};
-    Ecosystem::ALL
+    let mut entries: Vec<String> = Ecosystem::ALL
         .iter()
         .map(|&eco| match read_meta(dir, eco) {
             Some(m) => format!("osv:{}={}", eco.file_stem(), m.downloaded_unix),
             None => format!("osv:{}=absent", eco.file_stem()),
         })
-        .collect()
+        .collect();
+    let threat = threat_dir_beside(dir);
+    for (name, meta) in [
+        ("kev", read_kev_meta(&threat)),
+        ("epss", read_epss_meta(&threat)),
+    ] {
+        entries.push(match meta {
+            Some(m) => format!("{name}={}", m.downloaded_unix),
+            None => format!("{name}=absent"),
+        });
+    }
+    entries
+}
+
+/// `threat/` beside the OSV directory `osv_dir`.
+fn threat_dir_beside(osv_dir: &Path) -> PathBuf {
+    exfil_scan::vuln::threat::threat_dir(osv_dir.parent().unwrap_or(osv_dir))
+}
+
+/// One warning line for KEV and one for EPSS when their data in `threat` is
+/// older than `max_days`.
+pub fn stale_threat_warnings(threat: &Path, max_days: u64, now_unix: u64) -> Vec<String> {
+    use exfil_scan::vuln::threat::{read_epss_meta, read_kev_meta};
+    [
+        ("KEV", "cisa://kev", read_kev_meta(threat)),
+        ("EPSS", "first://epss", read_epss_meta(threat)),
+    ]
+    .into_iter()
+    .filter_map(|(name, reference, meta)| {
+        let days = now_unix.saturating_sub(meta?.downloaded_unix) / 86_400;
+        (days > max_days).then(|| {
+            format!("warning: {name} data is {days} days old \u{2014} run: exfil dataset update {reference}")
+        })
+    })
+    .collect()
 }
 
 /// Whether the user has opted in to vulnerability matching: an `[[update]]`
@@ -341,7 +379,8 @@ pub fn stale_vuln_warnings(config: Option<&Path>) -> Vec<String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    stale_osv(&dir, vuln_max_age_days(config), now)
+    let max = vuln_max_age_days(config);
+    let mut lines: Vec<String> = stale_osv(&dir, max, now)
         .into_iter()
         .map(|(eco, days)| {
             format!(
@@ -349,7 +388,9 @@ pub fn stale_vuln_warnings(config: Option<&Path>) -> Vec<String> {
                 eco.osv_name()
             )
         })
-        .collect()
+        .collect();
+    lines.extend(stale_threat_warnings(&threat_dir_beside(&dir), max, now));
+    lines
 }
 
 /// A stable fingerprint of the ruleset a scan would apply: the built-in rules
@@ -591,6 +632,43 @@ mod tests {
         osv_meta(dir.path(), exfil_scan::vuln::Ecosystem::PyPI, 9 * day);
         let stale = stale_osv(dir.path(), 7, 10 * day);
         assert_eq!(stale, vec![(exfil_scan::vuln::Ecosystem::Npm, 10)]);
+    }
+
+    fn kev_meta(threat: &Path, downloaded_unix: u64) {
+        use exfil_scan::vuln::threat::{write_kev, ThreatMeta};
+        let meta = ThreatMeta {
+            source: "test".into(),
+            version: "v".into(),
+            downloaded_unix,
+            records: 0,
+        };
+        write_kev(threat, &[], &meta).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_moves_when_kev_is_updated() {
+        let catalog = tempfile::tempdir().unwrap();
+        let osv = catalog.path().join("osv");
+        let threat = catalog.path().join("threat");
+        let before = osv_fingerprint(&osv);
+        kev_meta(&threat, 1);
+        let after = osv_fingerprint(&osv);
+        assert_ne!(before, after);
+        kev_meta(&threat, 2);
+        assert_ne!(after, osv_fingerprint(&osv));
+    }
+
+    #[test]
+    fn stale_kev_warns() {
+        let catalog = tempfile::tempdir().unwrap();
+        let day = 86_400;
+        kev_meta(&catalog.path().join("threat"), 0);
+        let lines = stale_threat_warnings(&catalog.path().join("threat"), 30, 40 * day);
+        assert_eq!(
+            lines,
+            vec!["warning: KEV data is 40 days old \u{2014} run: exfil dataset update cisa://kev"]
+        );
+        assert!(stale_threat_warnings(&catalog.path().join("threat"), 50, 40 * day).is_empty());
     }
 
     /// A config with no `[database]` block keeps the embedded stores.
