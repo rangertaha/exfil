@@ -8,6 +8,7 @@
 //! [`TcpFs`], and [`target`] resolves a user-typed spec to whichever of these
 //! it names, so every front end dispatches a scan the same way.
 
+pub mod browser;
 pub mod image;
 pub mod netscan;
 pub mod proc;
