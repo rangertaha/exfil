@@ -508,6 +508,25 @@ enum DatasetCmd {
         #[arg(long)]
         from_source: bool,
     },
+    /// Write this catalog's datasets, dated, with a manifest signed by the
+    /// hex key in `$EXFIL_SIGNING_KEY`, into a directory for the `datasets`
+    /// release. For the publishing workflow.
+    #[command(hide = true)]
+    Publish {
+        /// The directory to write into.
+        #[arg(long)]
+        out: std::path::PathBuf,
+        /// The build date, `YYYYMMDD`, used in the file names.
+        #[arg(long)]
+        date: String,
+    },
+    /// Generate a dataset signing key: the private key goes to the file
+    /// (never printed), the public key to stdout. For the maintainer.
+    #[command(hide = true)]
+    Keygen {
+        /// Where to write the private key (must not exist).
+        private_key_file: std::path::PathBuf,
+    },
     /// Delete the cache of container image layers that `image://` scans
     /// pulled, and print how much space that freed.
     PruneImages,
@@ -1377,6 +1396,28 @@ fn cmd_sources() {
 }
 
 /// Manage catalog datasets: list (default), show, add, or remove.
+/// `exfil dataset keygen FILE`: a new signing key pair. The private key is
+/// written to a new file readable only by its owner and never printed.
+fn cmd_keygen(file: &std::path::Path) -> Result<()> {
+    use std::io::Write;
+    let (secret, public) = exfil_source::published::generate_keypair()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts
+        .open(file)
+        .with_context(|| format!("create {} (it must not exist yet)", file.display()))?;
+    writeln!(f, "{secret}")?;
+    println!("public key: {public}");
+    eprintln!(
+        "private key written to {}: put its contents in the DATASETS_SIGNING_KEY \
+         repository secret, then keep the file offline",
+        file.display()
+    );
+    Ok(())
+}
+
 /// `exfil init`: install every published dataset, one line each, and fail
 /// (after trying all of them) if any could not be installed.
 async fn cmd_init(config: Option<&std::path::Path>, ubuntu: bool, browser: bool) -> Result<()> {
@@ -1408,6 +1449,9 @@ async fn cmd_init(config: Option<&std::path::Path>, ubuntu: bool, browser: bool)
 
 async fn cmd_datasets(config: Option<&std::path::Path>, action: Option<DatasetCmd>) -> Result<()> {
     // Pruning touches only the layer cache; it needs no catalog.
+    if let Some(DatasetCmd::Keygen { private_key_file }) = &action {
+        return cmd_keygen(private_key_file);
+    }
     if matches!(action, Some(DatasetCmd::PruneImages)) {
         let freed = exfil_remote::image::prune_cache()?;
         println!(
@@ -1477,7 +1521,23 @@ async fn cmd_datasets(config: Option<&std::path::Path>, action: Option<DatasetCm
             target,
             from_source,
         } => cmd_datasets_update(config, &catalog, target, from_source).await?,
-        DatasetCmd::PruneImages | DatasetCmd::PruneBrowser => {
+        DatasetCmd::Publish { out, date } => {
+            let secret = std::env::var("EXFIL_SIGNING_KEY").unwrap_or_default();
+            if secret.trim().is_empty() {
+                anyhow::bail!(
+                    "set EXFIL_SIGNING_KEY to the hex signing key (see `exfil dataset keygen`)"
+                );
+            }
+            let dir = exfil_config::catalog_dir()?;
+            let m = exfil_engine::datasets::publish(&catalog, &dir, &out, &date, &secret).await?;
+            println!(
+                "published {} datasets to {} ({}, signed)",
+                m.datasets.len(),
+                out.display(),
+                exfil_source::published::manifest_name()
+            );
+        }
+        DatasetCmd::Keygen { .. } | DatasetCmd::PruneImages | DatasetCmd::PruneBrowser => {
             unreachable!("handled before the catalog opens")
         }
     }

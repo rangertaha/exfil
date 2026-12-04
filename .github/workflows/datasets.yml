@@ -1,0 +1,84 @@
+name: Datasets
+
+# Build exfil's datasets (OSV for every ecosystem, MITRE CWE, CISA KEV, FIRST
+# EPSS) with the latest exfil release, and publish them, with a signed
+# manifest, as the rolling `datasets` release that `exfil init` installs from.
+#
+# Needs the repository secret DATASETS_SIGNING_KEY: the private key from
+# `exfil dataset keygen`, whose public key is built into exfil.
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: datasets
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EXFIL_CATALOG_DIR: ${{ github.workspace }}/../catalog
+    steps:
+      # Published data must match a released binary, so build the latest
+      # release rather than main.
+      - name: Find the latest release
+        id: release
+        run: |
+          tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "DATE=$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
+          echo "building datasets with exfil $tag"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.release.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build exfil
+        run: cargo build --release -p exfil-cli
+
+      - name: Build the datasets from their sources
+        run: |
+          for ref in osv://all osv://ubuntu mitre://cwe cisa://kev first://epss; do
+            ./target/release/exfil dataset update --from-source "$ref"
+          done
+
+      # `publish` refuses a catalog missing anything, so a failed source
+      # stops the job here, before anything is uploaded.
+      - name: Write and sign the release files
+        env:
+          EXFIL_SIGNING_KEY: ${{ secrets.DATASETS_SIGNING_KEY }}
+        run: ./target/release/exfil dataset publish --out dist --date "$DATE"
+
+      - name: Upload
+        run: |
+          set -euo pipefail
+          gh release view datasets >/dev/null 2>&1 || gh release create datasets \
+            --prerelease --latest=false --title "Datasets" \
+            --notes "exfil's published datasets, rebuilt daily. Install them with \`exfil init\`."
+          # Keep the files the current manifest lists until the new one is up.
+          gh release download datasets -p 'manifest-v*.json' -D previous 2>/dev/null || true
+          # Data first, the manifest and its signature last: a client never
+          # reads a manifest whose files are not there yet.
+          gh release upload datasets dist/*-"$DATE".* --clobber
+          gh release upload datasets dist/manifest-v*.json dist/manifest-v*.json.sig --clobber
+
+      - name: Prune files no manifest lists
+        run: |
+          set -euo pipefail
+          keep="$( (jq -r '.datasets[].files[].file' dist/manifest-v*.json; \
+                    cat previous/manifest-v*.json 2>/dev/null | jq -r '.datasets[].files[].file') | sort -u)"
+          for asset in $(gh release view datasets --json assets -q '.assets[].name'); do
+            case "$asset" in manifest-v*) continue ;; esac
+            if ! grep -qxF "$asset" <<<"$keep"; then
+              gh release delete-asset datasets "$asset" --yes
+            fi
+          done

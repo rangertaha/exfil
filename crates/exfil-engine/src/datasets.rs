@@ -313,6 +313,126 @@ async fn load_cwe(catalog_dir: &Path, catalog: &Store) -> Result<()> {
     Ok(())
 }
 
+/// Publish this catalog's datasets into `out` for the `datasets` release:
+/// every OSV ecosystem, KEV, EPSS and CWE, as dated files (`date` is
+/// `YYYYMMDD`), plus `manifest-v<N>.json` signed with the hex `secret` key.
+/// Anything missing is an error, so a half-built catalog is never published.
+pub async fn publish(
+    catalog: &Store,
+    catalog_dir: &Path,
+    out: &Path,
+    date: &str,
+    secret: &str,
+) -> Result<published::Manifest> {
+    use exfil_scan::vuln::threat::{read_epss_meta, read_kev_meta, threat_dir};
+    use exfil_scan::vuln::{read_meta, Ecosystem};
+    use sha2::Digest;
+    use std::io::Write;
+
+    anyhow::ensure!(
+        date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()),
+        "--date must be YYYYMMDD, not {date:?}"
+    );
+    std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
+    let osv_dir = catalog_dir.join("osv");
+    let threat = threat_dir(catalog_dir);
+
+    // (name, records, [(role, source path)])
+    let mut sets: Vec<(String, usize, Vec<(&str, PathBuf)>)> = Vec::new();
+    for eco in Ecosystem::ALL {
+        let stem = eco.file_stem();
+        let meta = read_meta(&osv_dir, eco).with_context(|| {
+            format!(
+                "no OSV {} data in {}: build it first (exfil dataset update --from-source {})",
+                eco.osv_name(),
+                osv_dir.display(),
+                eco.update_ref()
+            )
+        })?;
+        sets.push((
+            format!("osv/{stem}"),
+            meta.advisories,
+            vec![
+                ("data", osv_dir.join(format!("{stem}.json.gz"))),
+                ("meta", osv_dir.join(format!("{stem}.meta.json"))),
+            ],
+        ));
+    }
+    for (name, meta, reference) in [
+        ("kev", read_kev_meta(&threat), "cisa://kev"),
+        ("epss", read_epss_meta(&threat), "first://epss"),
+    ] {
+        let meta = meta.with_context(|| {
+            format!(
+                "no {name} data: build it first (exfil dataset update --from-source {reference})"
+            )
+        })?;
+        sets.push((
+            name.to_string(),
+            meta.records,
+            vec![
+                ("data", threat.join(format!("{name}.json.gz"))),
+                ("meta", threat.join(format!("{name}.meta.json"))),
+            ],
+        ));
+    }
+    let mut cwe: Vec<exfil_core::CweEntry> = catalog.cwe_catalog().await?.into_values().collect();
+    anyhow::ensure!(
+        !cwe.is_empty(),
+        "no CWE catalog: build it first (exfil dataset update --from-source mitre://cwe)"
+    );
+    cwe.sort_by(|a, b| a.id.cmp(&b.id));
+    let cwe_file = out.join(format!(".cwe-{date}.json.gz"));
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    serde_json::to_writer(&mut gz, &cwe)?;
+    gz.flush()?;
+    std::fs::write(&cwe_file, gz.finish()?)?;
+    sets.push(("cwe".into(), cwe.len(), vec![("data", cwe_file.clone())]));
+
+    let mut datasets = Vec::new();
+    for (name, records, files) in sets {
+        let mut entry = published::DatasetEntry {
+            name: name.clone(),
+            records,
+            files: Vec::new(),
+        };
+        for (role, src) in files {
+            let ext = if role == "data" {
+                "json.gz"
+            } else {
+                "meta.json"
+            };
+            let file = format!("{}-{date}.{ext}", name.replace('/', "-"));
+            let bytes = std::fs::read(&src).with_context(|| format!("read {}", src.display()))?;
+            std::fs::write(out.join(&file), &bytes)?;
+            entry.files.push(published::FileEntry {
+                role: role.into(),
+                file,
+                sha256: hex::encode(sha2::Sha256::digest(&bytes)),
+                size: bytes.len() as u64,
+            });
+        }
+        datasets.push(entry);
+    }
+    let _ = std::fs::remove_file(&cwe_file);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let manifest = published::Manifest {
+        format: published::FORMAT,
+        exfil: env!("CARGO_PKG_VERSION").to_string(),
+        built: published::rfc3339(now),
+        datasets,
+    };
+    let bytes = serde_json::to_vec_pretty(&manifest)?;
+    let signature = published::sign(&bytes, secret)?;
+    std::fs::write(out.join(published::manifest_name()), &bytes)?;
+    std::fs::write(out.join(published::signature_name()), signature)?;
+    Ok(manifest)
+}
+
 /// Expand a reference into the single datasets it covers (`osv://all` is
 /// eleven ecosystems), or fail if it names nothing.
 fn resolve(reference: &str) -> Result<Vec<String>> {
