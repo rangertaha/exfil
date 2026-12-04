@@ -2501,7 +2501,9 @@ mod tests {
     #[test]
     fn surrealkv_endpoint_is_absolute() {
         let ep = surrealkv_endpoint(Path::new("relative/store"));
-        assert!(ep.starts_with("surrealkv:///"), "{ep}");
+        let path = ep.strip_prefix("surrealkv://").expect("surrealkv scheme");
+        assert!(Path::new(path).is_absolute(), "{ep}");
+        #[cfg(unix)]
         assert_eq!(
             surrealkv_endpoint(Path::new("/abs/store")),
             "surrealkv:///abs/store"

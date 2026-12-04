@@ -44,20 +44,6 @@ Examples:
 
 Docs: https://rangertaha.github.io/exfil/";
 
-/// Whether `path` lies inside the directory `root`.
-///
-/// A plain `starts_with` on the string matches a *sibling* whose name extends
-/// the root's — `/repo/app` would claim `/repo/app-legacy/.env` — so a
-/// `--fail-on` gate failed builds over findings from a tree it never scanned.
-/// The comparison has to land on a separator boundary.
-fn path_is_under(path: &str, root: &str) -> bool {
-    let root = root.trim_end_matches(['/', '\\']);
-    path == root
-        || path
-            .strip_prefix(root)
-            .is_some_and(|rest| rest.starts_with(['/', '\\', '!']))
-}
-
 /// Exit quietly when the reader of our stdout goes away.
 ///
 /// Rust ignores `SIGPIPE`, so `exfil search | head -5` does not stop at the
@@ -1037,12 +1023,7 @@ async fn cmd_scan(
     // Captured before the run consumes `target`: the tree a `--fail-on` gate
     // is allowed to consider. `None` for targets with no directory to bound.
     let mut gate_scope = match &target {
-        Target::Path(p) => Some(
-            std::fs::canonicalize(p)
-                .unwrap_or_else(|_| p.clone())
-                .display()
-                .to_string(),
-        ),
+        Target::Path(p) => Some(exfil_engine::setup::scope_forms(p)),
         _ => None,
     };
 
@@ -1153,7 +1134,7 @@ async fn cmd_scan(
     // A target that names its own root (an image's `<ref>@<digest>`) is gated
     // on exactly that, so findings from other tags of it do not count.
     if let Some(scope) = &outcome.scope {
-        gate_scope = Some(scope.clone());
+        gate_scope = Some(vec![scope.clone()]);
     }
     println!("{}", summary_line(&outcome));
     print_tally(&counts);
@@ -1215,7 +1196,7 @@ async fn cmd_scan(
             .filter(|m| {
                 gate_scope
                     .as_ref()
-                    .is_none_or(|root| path_is_under(&m.path, root))
+                    .is_none_or(|roots| exfil_engine::setup::under_any(&m.path, roots))
             })
             .filter(|m| m.severity.is_some_and(|s| s.weight() >= threshold.weight()))
             .count();

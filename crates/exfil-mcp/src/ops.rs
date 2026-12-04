@@ -297,12 +297,7 @@ pub async fn scan(
     let ignored_budget = budget.is_some() && !target.honors_plan();
     // The tree whose stored findings this scan speaks for (local paths only).
     let mut scope = match &target {
-        Target::Path(p) => Some(
-            std::fs::canonicalize(p)
-                .unwrap_or_else(|_| p.clone())
-                .display()
-                .to_string(),
-        ),
+        Target::Path(p) => Some(exfil_engine::setup::scope_forms(p)),
         _ => None,
     };
     let env = target::RunEnv {
@@ -321,7 +316,7 @@ pub async fn scan(
     )
     .await?;
     if let Some(root) = &outcome.scope {
-        scope = Some(root.clone());
+        scope = Some(vec![root.clone()]);
     }
     let s = &outcome.summary;
     let mut out = format!(
