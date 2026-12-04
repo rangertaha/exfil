@@ -88,6 +88,7 @@ pub use sqlite::SqliteExpander;
 pub use supply::SupplyChainScanner;
 pub use taint::TaintScanner;
 pub use typosquat::DomainTyposquatScanner;
+pub use vuln::scanner::VulnScanner;
 pub use yara::YaraScanner;
 
 use std::path::Path;
@@ -182,13 +183,15 @@ pub fn default_pipeline() -> Result<Pipeline> {
 /// Build the standard pipeline with an explicit regex ruleset (leniently
 /// compiled) and ClamAV signature text, for scanning with catalog-loaded
 /// datasets and malware signatures instead of only the built-in rules.
-/// `clamav_signatures` may be empty (that scanner then does nothing). Returns
-/// the pipeline and the names of any skipped regex patterns.
+/// `clamav_signatures` may be empty (that scanner then does nothing). `vuln`,
+/// when given, matches lockfiles against the local OSV index. Returns the
+/// pipeline and the names of any skipped regex patterns.
 pub fn pipeline_with_rules(
     rules: Vec<Rule>,
     clamav_signatures: &str,
     yara_rules: &str,
     policy: exfil_core::SnippetPolicy,
+    vuln: Option<VulnScanner>,
 ) -> Result<(Pipeline, Vec<String>)> {
     let ioc = HashIocScanner::new(&rules);
     let netioc = NetworkIocScanner::new(&rules);
@@ -199,7 +202,7 @@ pub fn pipeline_with_rules(
     if policy == exfil_core::SnippetPolicy::ShowSecrets {
         regex = regex.showing_secrets();
     }
-    let pipeline = Pipeline::new(vec![
+    let mut tasks: Vec<Box<dyn exfil_task::FileTask>> = vec![
         Box::new(ArchiveExpander::default()),
         Box::new(SqliteExpander::default()),
         Box::new(IsoExpander::default()),
@@ -217,7 +220,11 @@ pub fn pipeline_with_rules(
         Box::new(AstExtractor),
         Box::new(DangerousCallScanner),
         Box::new(TaintScanner),
-    ])?;
+    ];
+    if let Some(v) = vuln {
+        tasks.push(Box::new(ScanTask(v)));
+    }
+    let pipeline = Pipeline::new(tasks)?;
     Ok((pipeline, skipped))
 }
 

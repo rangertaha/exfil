@@ -93,7 +93,7 @@ pub async fn build_pipeline(
         load_plugin_files(config, "yara", "rules")
     );
     let (pipeline, skipped) =
-        exfil_scan::pipeline_with_rules(rules, &clamav_signatures, &yara_rules, policy)?;
+        exfil_scan::pipeline_with_rules(rules, &clamav_signatures, &yara_rules, policy, None)?;
     Ok(BuiltPipeline { pipeline, skipped })
 }
 
