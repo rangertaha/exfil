@@ -1,6 +1,7 @@
 # Published datasets: built on GitHub, fetched by `exfil init`
 
 Status: approved by the user (approach A, signed manifest), 2026-12-04.
+Amended the same day: the user added CISA KEV and FIRST EPSS.
 
 ## Intent
 
@@ -65,6 +66,8 @@ Decided by the user:
 | `manifest-v<N>.json` | The data format version `N`, the exfil version that built it, build time, and for each dataset: name, file, size, sha256, record count |
 | `osv-<stem>-<YYYYMMDD>.json.gz` and `osv-<stem>-<YYYYMMDD>.meta.json`, one pair per ecosystem in `Ecosystem::ALL` | The OSV index exactly as `write_index` produces it today |
 | `cwe-<YYYYMMDD>.json.gz` | The CWE entries `mitre::fetch_cwe` produces, as JSON |
+| `kev-<YYYYMMDD>.json.gz` and `.meta.json` | CISA's Known Exploited Vulnerabilities catalog, as exfil stores it |
+| `epss-<YYYYMMDD>.json.gz` and `.meta.json` | FIRST's EPSS score and percentile for every CVE, as exfil stores it |
 
 - Ubuntu is published like every other ecosystem, but `exfil init` fetches
   it only with `--ubuntu`, matching `osv://all` today (it is ~900 MB raw).
@@ -80,6 +83,38 @@ Decided by the user:
   data always matches a released binary. After a bump, older binaries keep
   reading their own manifest. That data stops updating, and the staleness
   warning tells their users to upgrade, so their scans don't break.
+
+### Exploit data: CISA KEV and FIRST EPSS (*added by the user*)
+
+Two small daily datasets that say how urgent a vulnerability is, as Trivy and
+Snyk show:
+
+- **KEV**: `https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json`
+  (about 1,800 CVEs known to be exploited in the wild, with the date added,
+  CISA's due date and whether ransomware campaigns use it).
+- **EPSS**: `https://epss.empiricalsecurity.com/epss_scores-current.csv.gz`
+  (about 300,000 CVEs, each with the probability of exploitation in the next
+  30 days and its percentile; ~3 MB).
+
+They are built by exfil like OSV (`dataset update cisa://kev`,
+`first://epss`, with `--from-source` going to CISA and FIRST), stored as files
+in `catalog_dir()/threat/`, published by the workflow and installed by
+`exfil init` by default.
+
+Scans use them offline: a vulnerability finding whose CVE (or an alias of one
+of its advisories) is in KEV says so, and one with an EPSS score shows it, for
+example
+`… — known exploited (CISA KEV since 2026-03-02, ransomware) — EPSS 0.94 (97th percentile) — https://osv.dev/…`.
+
+- *(Builder's call)* A finding's **severity is not changed** by KEV or EPSS:
+  it stays the advisory's rating, so `--fail-on` behaves as before and
+  ratings match other tools. KEV and EPSS are shown alongside.
+- *(Builder's call)* Their files take part in the scan fingerprint, as OSV's
+  do, so a new KEV or EPSS download re-annotates files a later scan would
+  otherwise skip as unchanged.
+- *(Builder's call)* The staleness warning covers them too, with the same
+  `max-age`.
+- Without the files, findings are as today.
 
 ### The workflow (`.github/workflows/datasets.yml`)
 
@@ -139,9 +174,11 @@ Decided by the user:
 
 ### `exfil dataset update`
 
-- `osv://<eco>`, `osv://all`, `osv://ubuntu` and `mitre://cwe` fetch the
-  published files through the same code as `init`.
-- `--from-source` builds from OSV.dev / MITRE directly, as today. The
+- `osv://<eco>`, `osv://all`, `osv://ubuntu`, `mitre://cwe`, `cisa://kev`
+  and `first://epss` fetch the published files through the same code as
+  `init`.
+- `--from-source` builds from OSV.dev / MITRE / CISA / FIRST directly, as
+  today. The
   workflow uses it; so can anyone who prefers not to trust the published
   build.
 - *(Builder's call)* No silent fallback: if the published files can't be
@@ -176,7 +213,7 @@ Decided by the user:
 - A manifest with a bad or missing signature is refused, and nothing is
   installed.
 - CLI e2e: `init`, then a lockfile scan finds the fixture vulnerability with
-  no network.
+  no network, marked known exploited and with its EPSS score.
 - The workflow is checked by a manual dispatch before the first scheduled
   run.
 
