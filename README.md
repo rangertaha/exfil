@@ -23,12 +23,15 @@ flowchart LR
 
 - **Code** — 17 languages via tree-sitter (dangerous calls + taint flow), plus secret/regex rules over any text
 - **Infrastructure & config** — Terraform/HCL, Dockerfiles, Kubernetes/YAML
-- **Dependencies** — `package.json`, `requirements*.txt`, `Cargo.toml`
+- **Dependencies** — known vulnerabilities (CVE/GHSA, via a local OSV.dev
+  index) in lockfiles for npm, Python, Rust, Go, Ruby and PHP, with the fix
+  for each; malicious/typosquatted packages in `package.json`,
+  `requirements*.txt`, `Cargo.toml`
 - **Archives & container layers** — zip/jar/war/tar/tar.gz/gz, unpacked and scanned in place
 - **Hosts** — the local filesystem and running processes
 - **Web & network** — crawled sites (incl. JavaScript-rendered pages via WebDriver) and TCP service banners
 
-**What it finds** — leaked credentials, code-injection flows, supply-chain
+**What it finds** — leaked credentials, vulnerable dependencies (with the fix), code-injection flows, supply-chain
 risks (malicious & typosquatted dependencies), malware signatures (YARA ·
 ClamAV), IOCs (bad domains/IPs/hashes), and PII. Findings land in an embedded
 graph DB (or a remote cluster) you can query from the CLI or over MCP.
@@ -89,6 +92,7 @@ value itself in order to revoke it.
 | `exfil report` | Render the full report (`--format text\|json\|markdown\|junit\|sarif\|pdf`, `--out FILE`) |
 | `exfil dataset add <name> <ref>` | Add a rule/IOC dataset to the catalog |
 | `exfil dataset update` | Re-fetch every dataset configured under `[[update]]` |
+| `exfil dataset update osv://all` | Download OSV.dev vulnerability data so scans can match lockfiles offline |
 | `exfil train` | Learn where findings tend to be, from the scans already stored |
 | `exfil scan --budget 20%` | Scan the most promising 20% first (also `30s`, `500mb`, a file count) |
 | `exfil store clean` | Delete the findings store (keeps downloaded datasets) |

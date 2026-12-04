@@ -52,6 +52,15 @@ holding several roots never fails a build on a tree it did not look at:
 exfil scan --fail-on high  # exit 1 if any high/critical finding exists
 ```
 
+**Unchecked dependencies.** A lockfile with no vulnerability data to check it
+against is recorded as a `vulnerability-data-missing` finding rather than
+passed silently. Once you have opted in to vulnerability matching — an
+`[[update]]` entry with an `osv://` reference, or OSV data downloaded at any
+point — the gate fails (exit 2) on such a lockfile:
+`✗ gate not passed: lockfiles were not checked for vulnerabilities`. Before
+you opt in it passes with a `! gate passed, but N lockfile(s) not checked`
+warning, so upgrading exfil never breaks an existing pipeline by itself.
+
 See [Continuous Integration](./ci.md) for a full GitHub Actions example that
 also uploads a SARIF report to code scanning.
 
@@ -157,7 +166,15 @@ exfil dataset update                    # every [[update]] entry in the config
 exfil dataset update security           # just that entry, by its config name
 exfil dataset update https://example.com/rules.csv   # or any source reference
 exfil dataset update mitre://cwe        # the MITRE CWE catalog `exfil cwe` reads
+exfil dataset update osv://all          # OSV vulnerability data, every ecosystem
+exfil dataset update osv://PyPI         # …or one: npm, PyPI, crates.io, Go, RubyGems, Packagist
 ```
+
+`osv://` downloads OSV.dev's published advisories and builds a local index in
+the catalog directory (`osv/`). This is the only step that goes online; scans
+match lockfiles against the index offline. Re-run it regularly — a scan warns
+when the data is older than `[plugins.vuln] max-age` (7 days by default), and
+an update makes the next scan re-check every lockfile, changed or not.
 
 A target is resolved against the config's `[[update]]` names first and treated
 as a source reference only when no entry matches, so a name and a URL share one
