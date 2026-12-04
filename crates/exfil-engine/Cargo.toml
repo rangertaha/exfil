@@ -23,6 +23,7 @@ gethostname = "0.5"
 tokio = { workspace = true }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
+tempfile = "3"
 
 [lints]
 workspace = true

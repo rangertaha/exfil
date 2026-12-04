@@ -66,7 +66,7 @@ pub struct Database {
 }
 
 /// One `[[update]]` entry.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Update {
     /// Name the fetched dataset/model is stored under.
     pub name: String,

@@ -289,6 +289,16 @@ pub async fn scan(
     };
 
     let ignored_budget = budget.is_some() && !target.honors_plan();
+    // The tree whose stored findings this scan speaks for (local paths only).
+    let scope = match &target {
+        Target::Path(p) => Some(
+            std::fs::canonicalize(p)
+                .unwrap_or_else(|_| p.clone())
+                .display()
+                .to_string(),
+        ),
+        _ => None,
+    };
     let outcome = target::run(target, &built.pipeline, &store, skip, None, None, &plan).await?;
     let s = &outcome.summary;
     let mut out = format!(
@@ -321,6 +331,21 @@ pub async fn scan(
             "\nNOTE: budget ignored — it applies only to a local path scan. \
              This target was scanned in full.",
         );
+    }
+    // Dependencies that could not be checked are not dependencies found clean.
+    let unchecked =
+        exfil_engine::setup::unchecked_lockfiles(&store, ctx.config(), scope.as_deref()).await?;
+    if !unchecked.lockfiles.is_empty() {
+        out.push_str(&format!(
+            "\nVULNERABILITY DATA MISSING: {} lockfile(s) not checked for known \
+             vulnerabilities (no data for {}) \u{2014} run the pull tool with osv://all.",
+            unchecked.lockfiles.len(),
+            unchecked.ecosystems.join(", ")
+        ));
+    }
+    for line in exfil_engine::setup::stale_vuln_warnings(ctx.config()) {
+        out.push('\n');
+        out.push_str(&line);
     }
     if !built.skipped.is_empty() {
         out.push_str(&format!(
@@ -597,6 +622,10 @@ pub async fn pull(ctx: &Ctx, reference: &str) -> Result<String> {
 
     let mut out = String::new();
     for (name, reference) in refs {
+        if let Some(which) = reference.strip_prefix("osv://") {
+            out.push_str(&pull_osv(which).await);
+            continue;
+        }
         if let Some(kind) = reference.strip_prefix("mitre://") {
             match pull_mitre(&catalog, kind).await {
                 Ok(line) => out.push_str(&line),
@@ -618,6 +647,39 @@ pub async fn pull(ctx: &Ctx, reference: &str) -> Result<String> {
         }
     }
     Ok(out)
+}
+
+/// Download OSV vulnerability data for one ecosystem (`osv://npm`) or all
+/// (`osv://all`) into the local index scans read offline.
+async fn pull_osv(which: &str) -> String {
+    use exfil_scan::vuln::Ecosystem;
+    let ecosystems: Vec<Ecosystem> = if which == "all" {
+        Ecosystem::ALL.to_vec()
+    } else if let Some(eco) = Ecosystem::from_osv_name(which) {
+        vec![eco]
+    } else {
+        let known: Vec<&str> = Ecosystem::ALL.iter().map(|e| e.osv_name()).collect();
+        return format!(
+            "unknown OSV ecosystem {which:?} (known: all, {})\n",
+            known.join(", ")
+        );
+    };
+    let dir = match exfil_engine::setup::osv_dir() {
+        Ok(d) => d,
+        Err(e) => return format!("failed to locate the catalog directory: {e:#}\n"),
+    };
+    let mut out = String::new();
+    for eco in ecosystems {
+        match exfil_source::osv::update(eco, &dir).await {
+            Ok(meta) => out.push_str(&format!(
+                "pulled OSV {} ({} advisories)\n",
+                eco.osv_name(),
+                meta.advisories
+            )),
+            Err(e) => out.push_str(&format!("failed to pull osv://{}: {e:#}\n", eco.osv_name())),
+        }
+    }
+    out
 }
 
 /// Download a MITRE reference catalog (CWE today) into the catalog store.
