@@ -86,6 +86,21 @@ DEFINE INDEX IF NOT EXISTS finding_severity ON finding FIELDS severity;
 DEFINE INDEX IF NOT EXISTS file_path ON file FIELDS path;
 "#;
 
+/// Everything one scanned file contributes to the store, for
+/// [`Store::write_file`].
+pub struct FileWrite<'a> {
+    /// The file record (its `hash` is the record id).
+    pub meta: &'a FileMeta,
+    /// Findings in it; replaces any stored before.
+    pub matches: &'a [Match],
+    /// Its parsed AST's language and symbols, when there are symbols.
+    pub ast: Option<(&'a str, serde_json::Value)>,
+    /// Its extracted indicators, when there are any.
+    pub indicators: Option<serde_json::Value>,
+    /// The record id of the archive it was expanded from.
+    pub contained_in: Option<&'a str>,
+}
+
 /// A parsed finding filter: the SQL to run, what to bind, and **which result
 /// slot holds the rows**.
 ///
@@ -318,8 +333,10 @@ impl Store {
     pub async fn clear_findings(&self, file_hash: &str) -> Result<()> {
         self.db
             .query(
-                "DELETE finding WHERE ->in_file->file CONTAINS $file; \
-                 DELETE in_file WHERE out = $file;",
+                // Walk from the file record to its own findings. A
+                // `WHERE` over the finding table instead visits every
+                // finding in the store, once per file scanned.
+                "DELETE $file<-in_file<-finding; DELETE $file<-in_file;",
             )
             .bind(("file", RecordId::from(("file", file_hash))))
             .await
@@ -334,7 +351,7 @@ impl Store {
     pub async fn relate_contained_in(&self, inner_hash: &str, container_hash: &str) -> Result<()> {
         self.db
             .query(
-                "DELETE contained_in WHERE in = $inner AND out = $container; \
+                "DELETE $inner->contained_in WHERE out = $container; \
                  RELATE $inner->contained_in->$container;",
             )
             .bind(("inner", RecordId::from(("file", inner_hash))))
@@ -357,7 +374,7 @@ impl Store {
         self.db
             .query(
                 "UPSERT type::thing('ast', $h) CONTENT { lang: $lang, symbols: $symbols }; \
-                 DELETE has_ast WHERE in = $file; \
+                 DELETE $file->has_ast; \
                  RELATE $file->has_ast->(type::thing('ast', $h));",
             )
             .bind(("h", file_hash.to_string()))
@@ -381,7 +398,7 @@ impl Store {
         self.db
             .query(
                 "UPSERT type::thing('indicators', $h) CONTENT $ind; \
-                 DELETE has_indicators WHERE in = $file; \
+                 DELETE $file->has_indicators; \
                  RELATE $file->has_indicators->(type::thing('indicators', $h));",
             )
             .bind(("h", file_hash.to_string()))
@@ -404,6 +421,91 @@ impl Store {
             .context("create finding")?
             .check()
             .context("finding statement failed")?;
+        Ok(())
+    }
+
+    /// Write one scanned file and everything found in it (its findings, AST,
+    /// indicators and container edge) in a single transaction: one round
+    /// trip per file, which is what a scan of thousands of files pays for.
+    /// Replaces whatever was stored for this file before.
+    pub async fn write_file(&self, w: &FileWrite<'_>) -> Result<()> {
+        let mut sql = String::from(
+            "BEGIN TRANSACTION; \
+             UPSERT $file CONTENT $meta; \
+             DELETE $file<-in_file<-finding; DELETE $file<-in_file; ",
+        );
+        if !w.matches.is_empty() {
+            sql.push_str(
+                "FOR $m IN $data { \
+                   LET $f = (CREATE finding CONTENT $m)[0].id; \
+                   RELATE $f->in_file->$file; \
+                 }; ",
+            );
+        }
+        if w.ast.is_some() {
+            sql.push_str(
+                "UPSERT type::thing('ast', $h) CONTENT { lang: $lang, symbols: $symbols }; \
+                 DELETE $file->has_ast; \
+                 RELATE $file->has_ast->(type::thing('ast', $h)); ",
+            );
+        }
+        if w.indicators.is_some() {
+            sql.push_str(
+                "UPSERT type::thing('indicators', $h) CONTENT $ind; \
+                 DELETE $file->has_indicators; \
+                 RELATE $file->has_indicators->(type::thing('indicators', $h)); ",
+            );
+        }
+        if w.contained_in.is_some() {
+            sql.push_str(
+                "DELETE $file->contained_in WHERE out = $container; \
+                 RELATE $file->contained_in->$container; ",
+            );
+        }
+        sql.push_str("COMMIT TRANSACTION;");
+        let (lang, symbols) = match &w.ast {
+            Some((lang, symbols)) => (lang.to_string(), symbols.clone()),
+            None => (String::new(), serde_json::Value::Null),
+        };
+        self.db
+            .query(sql)
+            .bind(("file", RecordId::from(("file", w.meta.hash.as_str()))))
+            .bind(("h", w.meta.hash.clone()))
+            .bind(("meta", w.meta.clone()))
+            .bind(("data", w.matches.to_vec()))
+            .bind(("lang", lang))
+            .bind(("symbols", symbols))
+            .bind(("ind", w.indicators.clone().unwrap_or_default()))
+            .bind((
+                "container",
+                RecordId::from(("file", w.contained_in.unwrap_or_default())),
+            ))
+            .await
+            .with_context(|| format!("store {}", w.meta.path))?
+            .check()
+            .with_context(|| format!("store statement failed for {}", w.meta.path))?;
+        Ok(())
+    }
+
+    /// Store several findings for one file in a single query: a file with
+    /// thousands of matches costs one round trip, not thousands.
+    pub async fn add_findings(&self, ms: &[Match], file_hash: &str) -> Result<()> {
+        if ms.is_empty() {
+            return Ok(());
+        }
+        self.db
+            .query(
+                "FOR $m IN $data { \
+                   LET $f = (CREATE finding CONTENT $m)[0].id; \
+                   RELATE $f->in_file->$file; \
+                 };",
+            )
+            .bind(("data", ms.to_vec()))
+            .bind(("file", RecordId::from(("file", file_hash))))
+            .await
+            .context("create findings")?
+            .check()
+            .context("findings statement failed")?;
         Ok(())
     }
 
@@ -1634,6 +1736,195 @@ mod tests {
             cwe: Some("CWE-798".into()),
             cve: None,
         }
+    }
+
+    /// A store with `files` files holding `per_file` findings each.
+    async fn filled_store(
+        name: &str,
+        files: usize,
+        per_file: usize,
+    ) -> (Store, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("exfil-store-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir, DB_FINDINGS).await.unwrap();
+        for f in 0..files {
+            let hash = format!("h{f}");
+            store
+                .upsert_file(&sample_meta(&hash, &format!("f{f}")))
+                .await
+                .unwrap();
+            let ms: Vec<Match> = (0..per_file)
+                .map(|_| sample_match("r", &format!("f{f}")))
+                .collect();
+            for m in &ms {
+                store.add_finding(m, &hash).await.unwrap();
+            }
+        }
+        (store, dir)
+    }
+
+    #[tokio::test]
+    async fn clearing_one_files_findings_leaves_the_others() {
+        let (store, dir) = filled_store("clear", 3, 2).await;
+        store.clear_findings("h1").await.unwrap();
+        let left = store.search_findings("").await.unwrap();
+        assert_eq!(left.len(), 4);
+        assert!(left.iter().all(|m| m.path != "f1"), "{left:?}");
+        let edges: Option<usize> = store
+            .db()
+            .query("RETURN count((SELECT id FROM in_file))")
+            .await
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(edges, Some(4));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Same for a file's indicators and AST, written for nearly every file.
+    #[tokio::test]
+    async fn indicator_and_ast_writes_do_not_slow_down_as_the_store_grows() {
+        async fn per_write(store: &Store, from: usize, n: usize) -> std::time::Duration {
+            let v = serde_json::json!({"urls": ["http://x"]});
+            let t = std::time::Instant::now();
+            for f in from..from + n {
+                let h = format!("h{f}");
+                store.upsert_indicators(&h, &v).await.unwrap();
+                store.upsert_ast(&h, "py", &v).await.unwrap();
+            }
+            t.elapsed() / n as u32
+        }
+        let (small, d1) = filled_store("ind-small", 20, 0).await;
+        let (big, d2) = filled_store("ind-big", 1000, 0).await;
+        per_write(&small, 0, 20).await;
+        per_write(&big, 0, 980).await;
+        let a = per_write(&small, 0, 20).await;
+        let b = per_write(&big, 980, 20).await;
+        assert!(b < a * 5, "small store {a:?}/write, big store {b:?}/write");
+        // Rewriting keeps one edge per file, not one per write.
+        let edges: Option<usize> = small
+            .db()
+            .query("RETURN count((SELECT id FROM has_indicators))")
+            .await
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(edges, Some(20));
+        let _ = std::fs::remove_dir_all(&d1);
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[tokio::test]
+    async fn a_file_and_everything_found_in_it_are_written_in_one_call() {
+        let (store, dir) = filled_store("write-file", 1, 0).await;
+        store
+            .upsert_file(&sample_meta("outer", "a.zip"))
+            .await
+            .unwrap();
+        let ind = serde_json::json!({"urls": ["http://x"]});
+        let w = FileWrite {
+            meta: &sample_meta("inner", "a.zip!x.py"),
+            matches: &[
+                sample_match("a", "a.zip!x.py"),
+                sample_match("b", "a.zip!x.py"),
+            ],
+            ast: Some(("py", serde_json::json!([{"name": "f"}]))),
+            indicators: Some(ind.clone()),
+            contained_in: Some("outer"),
+        };
+        store.write_file(&w).await.unwrap();
+        // Rewriting replaces rather than adds.
+        store.write_file(&w).await.unwrap();
+        assert_eq!(store.search_findings("").await.unwrap().len(), 2);
+        let count = |table: &'static str| {
+            let store = &store;
+            async move {
+                let n: Option<usize> = store
+                    .db()
+                    .query(format!("RETURN count((SELECT id FROM {table}))"))
+                    .await
+                    .unwrap()
+                    .take(0)
+                    .unwrap();
+                n
+            }
+        };
+        assert_eq!(count("in_file").await, Some(2));
+        assert_eq!(count("has_ast").await, Some(1));
+        assert_eq!(count("has_indicators").await, Some(1));
+        assert_eq!(count("contained_in").await, Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "benchmark"]
+    async fn bench_write_paths() {
+        let (store, dir) = filled_store("bench", 0, 0).await;
+        let metas: Vec<FileMeta> = (0..1000)
+            .map(|i| sample_meta(&format!("b{i}"), "p"))
+            .collect();
+        let ind = serde_json::json!({"urls": ["http://x"]});
+        let t = std::time::Instant::now();
+        for m in &metas {
+            store
+                .write_file(&FileWrite {
+                    meta: m,
+                    matches: &[],
+                    ast: None,
+                    indicators: Some(ind.clone()),
+                    contained_in: None,
+                })
+                .await
+                .unwrap();
+        }
+        eprintln!("write_file: {:?}/file", t.elapsed() / 1000);
+        let t = std::time::Instant::now();
+        for _ in 0..1000 {
+            let _ = store.db().query("RETURN 1").await.unwrap();
+        }
+        eprintln!("RETURN 1: {:?}/query", t.elapsed() / 1000);
+        let t = std::time::Instant::now();
+        for m in &metas {
+            store.upsert_file(m).await.unwrap();
+        }
+        eprintln!("upsert_file: {:?}/file", t.elapsed() / 1000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn findings_added_in_a_batch_are_each_linked_to_their_file() {
+        let (store, dir) = filled_store("batch", 1, 0).await;
+        let ms = vec![sample_match("a", "f0"), sample_match("b", "f0")];
+        store.add_findings(&ms, "h0").await.unwrap();
+        store.add_findings(&[], "h0").await.unwrap();
+        assert_eq!(store.search_findings("").await.unwrap().len(), 2);
+        store.clear_findings("h0").await.unwrap();
+        assert!(store.search_findings("").await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Clearing a file's findings is a per-file step of every scan; its cost
+    /// must not grow with everything else the store holds, or a scan goes
+    /// quadratic (a Debian image's docs took minutes for 127 files).
+    #[tokio::test]
+    async fn clearing_findings_does_not_slow_down_as_the_store_grows() {
+        async fn per_clear(store: &Store, n: usize) -> std::time::Duration {
+            let t = std::time::Instant::now();
+            for f in 0..n {
+                store.clear_findings(&format!("h{f}")).await.unwrap();
+            }
+            t.elapsed() / n as u32
+        }
+        let (small, d1) = filled_store("grow-small", 20, 5).await;
+        let (big, d2) = filled_store("grow-big", 400, 5).await;
+        let a = per_clear(&small, 20).await;
+        let b = per_clear(&big, 20).await;
+        assert!(
+            b < a * 5,
+            "small store {a:?}/clear, 20x bigger store {b:?}/clear"
+        );
+        let _ = std::fs::remove_dir_all(&d1);
+        let _ = std::fs::remove_dir_all(&d2);
     }
 
     #[tokio::test]
