@@ -391,7 +391,10 @@ exfil dataset update browser://chrome   # prints the path; does nothing if cache
 ```
 
 Run as root (most CI containers), Chrome is started with `--no-sandbox`, since
-it will not start sandboxed as root; otherwise the sandbox stays on.
+it will not start sandboxed as root. Otherwise the sandbox stays on, unless
+Chrome cannot start one at all (a container without user namespaces, such as
+Docker's default seccomp profile for a non-root user): then exfil retries once
+without it and says so in the scan's output.
 
 **Fallbacks.** Each one is announced; none is silent.
 - `[plugins.web] browser = "/path/to/chrome"` (or `EXFIL_CHROME`) uses that

@@ -106,6 +106,10 @@ Commands:
   `--no-first-run`, a fresh temp profile, `--disable-dev-shm-usage`.
   `--no-sandbox` is added **only when running as root** (CI containers),
   because Chrome refuses to start sandboxed as root there.
+  *(Decided by the user after the final review)* As a non-root user, if
+  Chrome fails to launch with its sandbox, exfil retries once with
+  `--no-sandbox` and notes it in the scan output; if that fails too, the
+  first launch error is reported.
 - Crawl: breadth-first, same host, bounded by the existing `web` plugin
   settings `max-pages` and `max-depth`. Links are taken from the rendered DOM
   (`a[href]`, plus anything `extract_links` already finds).
