@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result};
 
-use super::{line_of, Parsed};
+use super::{is_non_registry, object_key_lines, Parsed};
 use crate::vuln::Ecosystem;
 
 const ECO: Ecosystem = Ecosystem::Npm;
@@ -17,6 +17,7 @@ pub(super) fn package_lock(content: &str) -> Result<Parsed> {
     let json: serde_json::Value =
         serde_json::from_str(content).context("package-lock is not valid JSON")?;
     let mut out = Parsed::default();
+    let lines = object_key_lines(content);
     if let Some(packages) = json.get("packages").and_then(|p| p.as_object()) {
         // v2/v3: one entry per install location, keyed by its path.
         for (key, entry) in packages {
@@ -27,8 +28,15 @@ pub(super) fn package_lock(content: &str) -> Result<Parsed> {
                 .get("name")
                 .and_then(|n| n.as_str())
                 .unwrap_or(&key[idx + "node_modules/".len()..]);
-            let line = line_of(content, &format!("\"{key}\":"));
-            if entry.get("link").and_then(|l| l.as_bool()) == Some(true) {
+            let line = lines.get(key.as_str()).copied().unwrap_or(1);
+            // A link, or anything not resolved from a registry URL (a local
+            // directory, a git checkout), is not the published package.
+            let resolved = entry.get("resolved").and_then(|r| r.as_str()).unwrap_or("");
+            if entry.get("link").and_then(|l| l.as_bool()) == Some(true)
+                || (!resolved.is_empty()
+                    && is_non_registry(resolved)
+                    && !resolved.starts_with("http"))
+            {
                 out.skipped += 1;
                 continue;
             }
@@ -37,23 +45,23 @@ pub(super) fn package_lock(content: &str) -> Result<Parsed> {
         }
     } else if let Some(deps) = json.get("dependencies") {
         // v1: a nested tree of `dependencies`.
-        walk_v1(content, deps, &mut out);
+        walk_v1(&lines, deps, &mut out);
     }
     Ok(out)
 }
 
-fn walk_v1(content: &str, deps: &serde_json::Value, out: &mut Parsed) {
+fn walk_v1(
+    lines: &std::collections::HashMap<&str, u32>,
+    deps: &serde_json::Value,
+    out: &mut Parsed,
+) {
     let Some(map) = deps.as_object() else { return };
     for (name, entry) in map {
         let version = entry.get("version").and_then(|v| v.as_str()).unwrap_or("");
-        out.push(
-            ECO,
-            name,
-            version,
-            line_of(content, &format!("\"{name}\": {{")),
-        );
+        let line = lines.get(name.as_str()).copied().unwrap_or(1);
+        out.push(ECO, name, version, line);
         if let Some(nested) = entry.get("dependencies") {
-            walk_v1(content, nested, out);
+            walk_v1(lines, nested, out);
         }
     }
 }
@@ -80,7 +88,16 @@ pub(super) fn yarn_lock(content: &str) -> Parsed {
                     None => {
                         let first = header.split(", ").next().unwrap_or_default();
                         let first = first.trim_matches('"');
-                        out.push(ECO, package_name(first), version, line);
+                        let name = package_name(first);
+                        let range = first.get(name.len() + 1..).unwrap_or("");
+                        if let Some(target) = range.strip_prefix("npm:") {
+                            // An alias (`alias@npm:real@^1`) installs `real`.
+                            out.push(ECO, package_name(target), version, line);
+                        } else if is_non_registry(range) {
+                            out.skipped += 1;
+                        } else {
+                            out.push(ECO, name, version, line);
+                        }
                     }
                 }
             }
@@ -178,6 +195,72 @@ pub(super) fn pnpm_lock(content: &str) -> Parsed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_and_git_packages_are_skipped_not_matched() {
+        let lock = r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "node_modules/ws-lib": { "version": "0.0.0-development", "resolved": "file:../ws" },
+    "node_modules/forked": { "version": "1.0.0", "resolved": "git+ssh://git@github.com/x/forked.git#abc" },
+    "node_modules/lodash": { "version": "4.17.15", "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.15.tgz" }
+  }
+}"#;
+        let p = package_lock(lock).unwrap();
+        assert_eq!(pairs(&p).len(), 1, "{:?}", pairs(&p));
+        assert_eq!(p.packages[0].name, "lodash");
+        assert_eq!(p.skipped, 2);
+
+        let yarn = "\"mylib@file:../mylib\":\n  version \"1.0.0\"\n\n\"other@link:../o\":\n  version \"0.0.0\"\n\nlodash@^4.17.0:\n  version \"4.17.15\"\n";
+        let p = yarn_lock(yarn);
+        assert_eq!(pairs(&p), vec![("lodash".into(), "4.17.15".into(), 7)]);
+        assert_eq!(p.skipped, 2);
+    }
+
+    #[test]
+    fn yarn_aliases_report_the_real_package() {
+        let yarn = "\"string-width-cjs@npm:string-width@^4.2.0\", \"string-width@^4.1.0\":\n  version \"4.2.3\"\n";
+        let p = yarn_lock(yarn);
+        assert_eq!(pairs(&p), vec![("string-width".into(), "4.2.3".into(), 1)]);
+    }
+
+    #[test]
+    fn unparseable_registry_versions_are_listed() {
+        let lock =
+            r#"{"lockfileVersion":3,"packages":{"node_modules/x":{"version":"not-a-version"}}}"#;
+        let p = package_lock(lock).unwrap();
+        assert!(p.packages.is_empty());
+        assert_eq!(p.unparsed, vec!["x@not-a-version".to_string()]);
+    }
+
+    #[test]
+    fn a_large_package_lock_parses_in_linear_time() {
+        let mut lock = String::from("{\"lockfileVersion\":3,\"packages\":{\n");
+        let n = 20_000;
+        for i in 0..n {
+            let comma = if i + 1 < n { "," } else { "" };
+            lock.push_str(&format!(
+                "    \"node_modules/pkg{i}\": {{\n      \"version\": \"1.0.{i}\"\n    }}{comma}\n"
+            ));
+        }
+        lock.push_str("}}\n");
+        let start = std::time::Instant::now();
+        let p = package_lock(&lock).unwrap();
+        assert_eq!(p.packages.len(), n);
+        assert_eq!(
+            p.packages
+                .iter()
+                .find(|p| p.name == "pkg19999")
+                .unwrap()
+                .line,
+            2 + 19_999 * 3
+        );
+        assert!(
+            start.elapsed().as_secs_f64() < 3.0,
+            "took {:?}",
+            start.elapsed()
+        );
+    }
 
     fn pairs(p: &Parsed) -> Vec<(String, String, u32)> {
         let mut v: Vec<_> = p
@@ -284,9 +367,12 @@ lodash@^4.17.0, lodash@~4.17.1:
             pairs(&p),
             vec![
                 ("@babel/core".into(), "7.0.0".into(), 5),
-                ("local".into(), "0.0.0-use.local".into(), 13),
                 ("lodash".into(), "4.17.15".into(), 9),
             ]
+        );
+        assert_eq!(
+            p.skipped, 1,
+            "the file: package is local, not a registry release"
         );
     }
 

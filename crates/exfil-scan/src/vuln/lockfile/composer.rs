@@ -22,7 +22,12 @@ pub(super) fn composer_lock(content: &str) -> Result<Parsed> {
             let name = pkg.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let version = pkg.get("version").and_then(|v| v.as_str()).unwrap_or("");
             cursor = line_after(content, &format!("\"name\": \"{name}\""), cursor);
-            out.push(Ecosystem::Packagist, name, version, cursor);
+            // Branch checkouts (`dev-main`, `2.x-dev`) are not releases.
+            if version.starts_with("dev-") || version.ends_with("-dev") {
+                out.skipped += 1;
+            } else {
+                out.push(Ecosystem::Packagist, name, version, cursor);
+            }
         }
     }
     Ok(out)

@@ -277,6 +277,9 @@ pub async fn ruleset_fingerprint(config: Option<&Path>) -> String {
     if let Ok(dir) = osv_dir() {
         entries.extend(osv_fingerprint(&dir));
     }
+    // Turning matching on (or off) changes what a lockfile's findings should
+    // be, so unchanged lockfiles must be re-read either way.
+    entries.push(format!("vuln:enabled={}", vuln_enabled(config)));
     entries.sort();
     entries.dedup();
     blake3::hash(entries.join("\n").as_bytes()).to_hex()[..16].to_string()
@@ -347,6 +350,19 @@ mod tests {
         assert!(vuln_opted_in_at(&[builtin.clone(), osv], dir.path()));
         osv_meta(dir.path(), exfil_scan::vuln::Ecosystem::Go, 1);
         assert!(vuln_opted_in_at(&[builtin], dir.path()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turning_vuln_matching_on_or_off_moves_the_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = dir.path().join("on.toml");
+        std::fs::write(&on, "[plugins.vuln]\nenabled = true\n").unwrap();
+        let off = dir.path().join("off.toml");
+        std::fs::write(&off, "[plugins.vuln]\nenabled = false\n").unwrap();
+        assert_ne!(
+            ruleset_fingerprint(Some(&on)).await,
+            ruleset_fingerprint(Some(&off)).await
+        );
     }
 
     #[test]

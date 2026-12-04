@@ -29,22 +29,69 @@ pub struct Parsed {
     pub packages: Vec<Package>,
     /// Entries skipped because they are not registry versions.
     pub skipped: usize,
+    /// Registry entries whose version could not be read (`name@version`):
+    /// these were meant to be checked and were not.
+    pub unparsed: Vec<String>,
 }
 
 impl Parsed {
     /// Record `name@version` at `line`, or count it as skipped when the
     /// version is not one `eco` can order.
     fn push(&mut self, eco: Ecosystem, name: &str, version: &str, line: u32) {
-        if !name.is_empty() && super::version::parses(eco, version) {
+        if name.is_empty() || version.is_empty() || is_non_registry(version) {
+            self.skipped += 1;
+        } else if super::version::parses(eco, version) {
             self.packages.push(Package {
                 name: name.to_string(),
                 version: version.to_string(),
                 line,
             });
         } else {
-            self.skipped += 1;
+            self.unparsed.push(format!("{name}@{version}"));
         }
     }
+}
+
+/// Whether a version or source specifier points somewhere other than the
+/// package registry — a local directory, a link, a VCS checkout, a tarball
+/// URL, a workspace member, an alias. Such entries are not the published
+/// package of that name, so no advisory about it applies.
+pub(crate) fn is_non_registry(spec: &str) -> bool {
+    const PREFIXES: [&str; 11] = [
+        "file:",
+        "link:",
+        "portal:",
+        "workspace:",
+        "git",
+        "github:",
+        "gitlab:",
+        "bitbucket:",
+        "http:",
+        "https:",
+        "npm:",
+    ];
+    let spec = spec.trim();
+    PREFIXES.iter().any(|p| spec.starts_with(p)) || spec.starts_with('.') || spec.starts_with('/')
+}
+
+/// For each JSON object key that opens a block (`"key": {`), the 1-based line
+/// of its first occurrence. One pass over the file, so looking up every
+/// entry of a large lockfile stays linear.
+fn object_key_lines(content: &str) -> std::collections::HashMap<&str, u32> {
+    let mut map = std::collections::HashMap::new();
+    for (i, line) in content.lines().enumerate() {
+        let t = line.trim_start();
+        let Some(rest) = t.strip_prefix('"') else {
+            continue;
+        };
+        let Some(end) = rest.find('"') else { continue };
+        if rest[end + 1..].trim_start().starts_with(':')
+            && rest[end + 1..].trim_end().ends_with('{')
+        {
+            map.entry(&rest[..end]).or_insert(i as u32 + 1);
+        }
+    }
+    map
 }
 
 /// The file name a (possibly virtual) path ends in: `a.tar.gz!pkg/yarn.lock`
