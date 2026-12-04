@@ -866,3 +866,14 @@ fn updating_vuln_data_rechecks_unchanged_lockfiles() {
     let s = exfil_cfg(&j, &cfg, &["search", "rule=vulnerability-data-missing"]);
     assert_eq!(finding_count(&out(&s)), 0, "{}", out(&s));
 }
+
+#[test]
+fn an_unknown_osv_ecosystem_is_a_command_error_listing_the_known_ones() {
+    let sb = Journey::new("osv-unknown");
+    let cfg = write_config(&sb, false);
+    let out = exfil_cfg(&sb, &cfg, &["dataset", "update", "osv://nonsense"]);
+    assert!(!out.status.success(), "a mistyped ecosystem must fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("unknown OSV ecosystem"), "{err}");
+    assert!(err.contains("ubuntu") && err.contains("rocky-linux"), "{err}");
+}

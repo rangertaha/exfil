@@ -7,13 +7,13 @@
 //! is testable offline; [`update`] is the thin download layer.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use exfil_core::Severity;
 use exfil_scan::vuln::{
-    write_index, Advisory, Ecosystem, Event, Index, IndexMeta, Range, RangeKind,
+    os_key, write_index, Advisory, Ecosystem, Event, Index, IndexMeta, Range, RangeKind,
 };
 use serde::Deserialize;
 
@@ -25,6 +25,9 @@ struct OsvDoc {
     id: String,
     #[serde(default)]
     aliases: Vec<String>,
+    /// Distro records name the CVE they track here rather than in `aliases`.
+    #[serde(default)]
+    upstream: Vec<String>,
     #[serde(default)]
     summary: String,
     #[serde(default)]
@@ -59,6 +62,8 @@ struct OsvAffected {
     ranges: Vec<OsvRange>,
     #[serde(default)]
     versions: Vec<String>,
+    #[serde(default)]
+    ecosystem_specific: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +78,42 @@ struct OsvRange {
     kind: String,
     #[serde(default)]
     events: Vec<HashMap<String, String>>,
+}
+
+/// The release qualifier of an OSV ecosystem string for OS ecosystem `eco`,
+/// or `None` when the string is not one exfil matches against:
+/// `Debian:12` → `12`, `Ubuntu:22.04:LTS` → `22.04:LTS` (Ubuntu Pro/FIPS
+/// streams are dropped), `Alpine:v3.20` → `v3.20`, `Rocky Linux:9` → `9`,
+/// `Red Hat:enterprise_linux:9::appstream` → `9` (EUS/AUS/E4S/SAP streams are
+/// dropped: their fixes are not available to a plain RHEL/UBI image).
+pub fn release_of(eco: Ecosystem, osv_ecosystem: &str) -> Option<String> {
+    let rest = osv_ecosystem.strip_prefix(eco.osv_name())?.strip_prefix(':')?;
+    if rest.is_empty() {
+        return None;
+    }
+    match eco {
+        Ecosystem::Ubuntu if rest.starts_with("Pro:") => None,
+        Ecosystem::RedHat => {
+            let rest = rest.strip_prefix("enterprise_linux:")?;
+            let major = rest.split(':').next()?;
+            (!major.is_empty() && major.chars().all(|c| c.is_ascii_digit()))
+                .then(|| major.to_string())
+        }
+        _ => Some(rest.to_string()),
+    }
+}
+
+/// A distribution's own rating of an advisory, when it has one: Debian's
+/// per-release `urgency`, or Ubuntu's priority (a `severity` entry of type
+/// `Ubuntu`). "Not yet assigned" and the like are no rating at all.
+fn vendor_rating(label: &str) -> Option<Severity> {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "unimportant" | "negligible" | "low" => Some(Severity::Low),
+        "medium" => Some(Severity::Medium),
+        "high" => Some(Severity::High),
+        "critical" => Some(Severity::Critical),
+        _ => None,
+    }
 }
 
 /// One `(normalized package name, advisory)` per `affected` entry of the
@@ -91,6 +132,17 @@ pub fn parse_advisory(json: &[u8], eco: Ecosystem) -> Result<Vec<(String, Adviso
         "LOW" => Some(Severity::Low),
         _ => None,
     });
+    let ubuntu_rating = doc
+        .severity
+        .iter()
+        .find(|s| s.kind == "Ubuntu")
+        .and_then(|s| vendor_rating(&s.score));
+    let mut aliases = doc.aliases.clone();
+    for id in &doc.upstream {
+        if !aliases.contains(id) {
+            aliases.push(id.clone());
+        }
+    }
     let cvss = ["CVSS_V3", "CVSS_V4"].iter().find_map(|kind| {
         doc.severity
             .iter()
@@ -103,9 +155,23 @@ pub fn parse_advisory(json: &[u8], eco: Ecosystem) -> Result<Vec<(String, Adviso
         let Some(pkg) = affected.package else {
             continue;
         };
-        if pkg.ecosystem != eco.osv_name() {
+        let key = if eco.is_os() {
+            match release_of(eco, &pkg.ecosystem) {
+                Some(release) => os_key(&release, &pkg.name),
+                None => continue,
+            }
+        } else if pkg.ecosystem == eco.osv_name() {
+            eco.normalize(&pkg.name)
+        } else {
             continue;
-        }
+        };
+        let urgency = affected
+            .ecosystem_specific
+            .as_ref()
+            .and_then(|v| v.get("urgency"))
+            .and_then(|v| v.as_str())
+            .and_then(vendor_rating);
+        let severity = urgency.or(ubuntu_rating).or(severity);
         let ranges = affected
             .ranges
             .into_iter()
@@ -132,10 +198,10 @@ pub fn parse_advisory(json: &[u8], eco: Ecosystem) -> Result<Vec<(String, Adviso
             })
             .collect();
         out.push((
-            eco.normalize(&pkg.name),
+            key,
             Advisory {
                 id: doc.id.clone(),
-                aliases: doc.aliases.clone(),
+                aliases: aliases.clone(),
                 summary: doc.summary.clone(),
                 severity,
                 cvss: cvss.clone(),
@@ -152,8 +218,8 @@ pub fn parse_advisory(json: &[u8], eco: Ecosystem) -> Result<Vec<(String, Adviso
 /// Returns the index and how many advisories went into it. One malformed
 /// document is skipped rather than failing the whole export; a download that
 /// is not a zip at all is an error.
-pub fn index_from_zip(bytes: &[u8], eco: Ecosystem) -> Result<(Index, usize)> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+pub fn index_from_zip<R: Read + Seek>(reader: R, eco: Ecosystem) -> Result<(Index, usize)> {
+    let mut archive = zip::ZipArchive::new(reader)
         .context("OSV download is not a zip archive")?;
     let mut by_package: HashMap<String, Vec<Advisory>> = HashMap::new();
     let mut advisories = 0;
@@ -184,20 +250,47 @@ pub fn index_from_zip(bytes: &[u8], eco: Ecosystem) -> Result<(Index, usize)> {
     ))
 }
 
+/// The ecosystems an `osv://<which>` reference downloads: `all` is every
+/// ecosystem except Ubuntu (its ~920 MB export is its own opt-in,
+/// `osv://ubuntu`); otherwise one ecosystem by OSV name or file stem.
+pub fn ecosystems_for(which: &str) -> Result<Vec<Ecosystem>> {
+    if which == "all" {
+        return Ok(Ecosystem::DEFAULT_UPDATE.to_vec());
+    }
+    match Ecosystem::from_ref(which) {
+        Some(eco) => Ok(vec![eco]),
+        None => {
+            let known: Vec<&str> = Ecosystem::ALL.iter().map(|e| e.file_stem()).collect();
+            anyhow::bail!(
+                "unknown OSV ecosystem {which:?} (known: all, {})",
+                known.join(", ")
+            )
+        }
+    }
+}
+
 /// Download `eco`'s advisories and write its index under `dir`.
 pub async fn update(eco: Ecosystem, dir: &Path) -> Result<IndexMeta> {
-    let url = format!("{BASE_URL}/{}/all.zip", eco.osv_name());
-    let bytes = reqwest::Client::new()
+    let url = format!("{BASE_URL}/{}/all.zip", eco.osv_name().replace(' ', "%20"));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30 * 60))
+        .build()
+        .context("build HTTP client")?;
+    let mut response = client
         .get(&url)
         .send()
         .await
         .with_context(|| format!("GET {url}"))?
         .error_for_status()
-        .with_context(|| format!("fetch {url}"))?
-        .bytes()
-        .await
-        .context("read OSV download")?;
-    let (index, advisories) = index_from_zip(&bytes, eco)?;
+        .with_context(|| format!("fetch {url}"))?;
+    // Streamed to disk: Ubuntu's export is ~920 MB, too much to hold.
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let mut file = tempfile::tempfile_in(dir).context("create download file")?;
+    while let Some(chunk) = response.chunk().await.context("read OSV download")? {
+        file.write_all(&chunk).context("write OSV download")?;
+    }
+    file.rewind().context("rewind OSV download")?;
+    let (index, advisories) = index_from_zip(std::io::BufReader::new(file), eco)?;
     let meta = IndexMeta {
         ecosystem: eco.osv_name().to_string(),
         downloaded_unix: std::time::SystemTime::now()
@@ -310,7 +403,7 @@ mod tests {
             }
             w.finish().unwrap();
         }
-        let (index, advisories) = index_from_zip(&zip_bytes, Ecosystem::Npm).unwrap();
+        let (index, advisories) = index_from_zip(std::io::Cursor::new(&zip_bytes), Ecosystem::Npm).unwrap();
         assert_eq!(advisories, 3);
         assert_eq!(index.ecosystem, Ecosystem::Npm);
         assert_eq!(index.by_package["lodash"].len(), 2);
@@ -330,13 +423,87 @@ mod tests {
             w.write_all(GHSA.as_bytes()).unwrap();
             w.finish().unwrap();
         }
-        let (index, advisories) = index_from_zip(&zip_bytes, Ecosystem::Npm).unwrap();
+        let (index, advisories) = index_from_zip(std::io::Cursor::new(&zip_bytes), Ecosystem::Npm).unwrap();
         assert_eq!(advisories, 1);
         assert!(index.by_package.contains_key("lodash"));
     }
 
     #[test]
     fn a_non_zip_download_is_an_error() {
-        assert!(index_from_zip(b"<html>error</html>", Ecosystem::Npm).is_err());
+        assert!(index_from_zip(std::io::Cursor::new(b"<html>error</html>"), Ecosystem::Npm).is_err());
+    }
+
+    #[test]
+    fn debian_records_key_by_release_and_take_upstream_cves_and_urgency() {
+        let doc = r#"{"id":"DEBIAN-CVE-2023-5678","upstream":["CVE-2023-5678"],
+          "severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L"}],
+          "affected":[
+            {"package":{"name":"openssl","ecosystem":"Debian:12"},
+             "ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"3.0.13-1~deb12u1"}]}],
+             "ecosystem_specific":{"urgency":"high"}},
+            {"package":{"name":"openssl","ecosystem":"Debian:13"},
+             "ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"3.0.12-2"}]}],
+             "ecosystem_specific":{"urgency":"not yet assigned"}}]}"#;
+        let got = parse_advisory(doc.as_bytes(), Ecosystem::Debian).unwrap();
+        assert_eq!(
+            got.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["12|openssl", "13|openssl"]
+        );
+        assert_eq!(got[0].1.aliases, ["CVE-2023-5678"]);
+        assert_eq!(got[0].1.severity, Some(Severity::High));
+        assert_eq!(got[1].1.severity, None);
+    }
+
+    #[test]
+    fn ubuntu_pro_and_red_hat_side_streams_are_dropped() {
+        assert_eq!(
+            release_of(Ecosystem::Ubuntu, "Ubuntu:22.04:LTS").as_deref(),
+            Some("22.04:LTS")
+        );
+        assert_eq!(release_of(Ecosystem::Ubuntu, "Ubuntu:Pro:16.04:LTS"), None);
+        assert_eq!(
+            release_of(Ecosystem::RedHat, "Red Hat:enterprise_linux:9::appstream").as_deref(),
+            Some("9")
+        );
+        assert_eq!(release_of(Ecosystem::RedHat, "Red Hat:rhel_eus:9.2::baseos"), None);
+        assert_eq!(
+            release_of(Ecosystem::Alpine, "Alpine:v3.20").as_deref(),
+            Some("v3.20")
+        );
+        assert_eq!(release_of(Ecosystem::Debian, "Alpine:v3.20"), None);
+        assert_eq!(
+            release_of(Ecosystem::RockyLinux, "Rocky Linux:9").as_deref(),
+            Some("9")
+        );
+    }
+
+    #[test]
+    fn ubuntu_priority_is_the_vendor_rating() {
+        let doc = r#"{"id":"UBUNTU-CVE-2023-5678","upstream":["CVE-2023-5678"],
+          "severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+                      {"type":"Ubuntu","score":"negligible"}],
+          "affected":[{"package":{"name":"openssl","ecosystem":"Ubuntu:22.04:LTS"},
+             "ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"}]}]},
+             {"package":{"name":"openssl","ecosystem":"Ubuntu:Pro:16.04:LTS"},
+             "ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"}]}]}]}"#;
+        let got = parse_advisory(doc.as_bytes(), Ecosystem::Ubuntu).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "22.04:LTS|openssl");
+        assert_eq!(got[0].1.severity, Some(Severity::Low));
+    }
+
+    #[test]
+    fn index_from_zip_reads_a_file() {
+        let mut f = tempfile::tempfile().unwrap();
+        {
+            let mut w = zip::ZipWriter::new(&mut f);
+            let opts: zip::write::FileOptions<()> = zip::write::FileOptions::default();
+            w.start_file("GHSA.json", opts).unwrap();
+            w.write_all(GHSA.as_bytes()).unwrap();
+            w.finish().unwrap();
+        }
+        let (index, advisories) = index_from_zip(f, Ecosystem::Npm).unwrap();
+        assert_eq!(advisories, 1);
+        assert!(index.by_package.contains_key("lodash"));
     }
 }

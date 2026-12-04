@@ -19,6 +19,7 @@ roxmltree = "0.20"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
 tar = "0.4"
+tempfile = "3"
 
 [dev-dependencies]
 tokio = { workspace = true }

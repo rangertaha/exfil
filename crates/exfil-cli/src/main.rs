@@ -1350,7 +1350,7 @@ async fn cmd_datasets_update(
         // OSV vulnerability data is an index on disk, not rules in the
         // catalog: scans read it offline.
         if let Some(which) = reference.strip_prefix("osv://") {
-            update_osv(which).await;
+            update_osv(which).await?;
             continue;
         }
         match registry.fetch(&reference).await {
@@ -1370,29 +1370,18 @@ async fn cmd_datasets_update(
     Ok(())
 }
 
-/// Download a MITRE reference catalog into the local catalog store. Currently
-/// `cwe` (CVE/CPE are planned). These enrich findings; they are not rules.
-/// Download OSV data for one ecosystem (`osv://npm`) or every supported one
-/// (`osv://all`). One ecosystem failing does not stop the others.
-async fn update_osv(which: &str) {
-    use exfil_scan::vuln::Ecosystem;
-    let ecosystems: Vec<Ecosystem> = if which == "all" {
-        Ecosystem::ALL.to_vec()
-    } else if let Some(eco) = Ecosystem::from_osv_name(which) {
-        vec![eco]
-    } else {
-        let known: Vec<&str> = Ecosystem::ALL.iter().map(|e| e.osv_name()).collect();
-        eprintln!(
-            "unknown OSV ecosystem {which:?} (known: all, {})",
-            known.join(", ")
-        );
-        return;
-    };
+/// Download OSV data for one ecosystem (`osv://npm`, `osv://ubuntu`) or the
+/// default set (`osv://all`, everything but Ubuntu). One ecosystem failing to
+/// download does not stop the others and, like every other entry, is
+/// reported rather than fatal; an ecosystem name that means nothing is a
+/// mistake in the command, and is an error.
+async fn update_osv(which: &str) -> Result<()> {
+    let ecosystems = exfil_source::osv::ecosystems_for(which)?;
     let dir = match exfil_engine::setup::osv_dir() {
         Ok(d) => d,
         Err(e) => {
             eprintln!("failed to locate the catalog directory: {e:#}");
-            return;
+            return Ok(());
         }
     };
     for eco in ecosystems {
@@ -1403,11 +1392,14 @@ async fn update_osv(which: &str) {
                 eco.osv_name(),
                 meta.advisories
             ),
-            Err(e) => eprintln!("failed to update osv://{}: {e:#}", eco.osv_name()),
+            Err(e) => eprintln!("failed to update {}: {e:#}", eco.update_ref()),
         }
     }
+    Ok(())
 }
 
+/// Download a MITRE reference catalog into the local catalog store. Currently
+/// `cwe` (CVE/CPE are planned). These enrich findings; they are not rules.
 async fn update_mitre(catalog: &exfil_store::Store, kind: &str) -> Result<()> {
     match kind {
         "cwe" => {

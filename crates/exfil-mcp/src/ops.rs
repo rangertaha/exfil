@@ -652,17 +652,9 @@ pub async fn pull(ctx: &Ctx, reference: &str) -> Result<String> {
 /// Download OSV vulnerability data for one ecosystem (`osv://npm`) or all
 /// (`osv://all`) into the local index scans read offline.
 async fn pull_osv(which: &str) -> String {
-    use exfil_scan::vuln::Ecosystem;
-    let ecosystems: Vec<Ecosystem> = if which == "all" {
-        Ecosystem::ALL.to_vec()
-    } else if let Some(eco) = Ecosystem::from_osv_name(which) {
-        vec![eco]
-    } else {
-        let known: Vec<&str> = Ecosystem::ALL.iter().map(|e| e.osv_name()).collect();
-        return format!(
-            "unknown OSV ecosystem {which:?} (known: all, {})\n",
-            known.join(", ")
-        );
+    let ecosystems = match exfil_source::osv::ecosystems_for(which) {
+        Ok(e) => e,
+        Err(e) => return format!("{e:#}\n"),
     };
     let dir = match exfil_engine::setup::osv_dir() {
         Ok(d) => d,
@@ -676,7 +668,7 @@ async fn pull_osv(which: &str) -> String {
                 eco.osv_name(),
                 meta.advisories
             )),
-            Err(e) => out.push_str(&format!("failed to pull osv://{}: {e:#}\n", eco.osv_name())),
+            Err(e) => out.push_str(&format!("failed to pull {}: {e:#}\n", eco.update_ref())),
         }
     }
     out
