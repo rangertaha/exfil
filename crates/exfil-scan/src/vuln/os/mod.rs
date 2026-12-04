@@ -119,6 +119,58 @@ mod tests {
         assert_eq!(db_kind("x!/etc/passwd"), None);
     }
 
+    /// Package databases copied out of real images (Dec 2026): debian:12,
+    /// alpine:3.20, and ubi9/ubi-micro (its rpmdb.sqlite cut to the 15
+    /// smallest real headers, to keep the fixture small; two are gpg-pubkey).
+    fn fixture(name: &str) -> Vec<u8> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/os")
+            .join(name);
+        std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+    }
+
+    fn find<'a>(pkgs: &'a [OsPackage], name: &str) -> &'a OsPackage {
+        pkgs.iter().find(|p| p.name == name).unwrap_or_else(|| {
+            let names: Vec<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
+            panic!("no {name} in {names:?}")
+        })
+    }
+
+    #[test]
+    fn a_real_debian_12_status_file_parses() {
+        let pkgs = parse(DbKind::Dpkg, &fixture("debian12-status")).unwrap();
+        assert_eq!(pkgs.len(), 88);
+        let libc = find(&pkgs, "libc6");
+        assert_eq!(libc.version, "2.36-9+deb12u14");
+        assert_eq!(libc.source, "glibc");
+        assert_eq!(libc.source_version, "2.36-9+deb12u14");
+    }
+
+    #[test]
+    fn a_real_alpine_3_20_installed_file_parses() {
+        let pkgs = parse(DbKind::Apk, &fixture("alpine320-installed")).unwrap();
+        assert_eq!(pkgs.len(), 14);
+        let musl = find(&pkgs, "musl");
+        assert_eq!(musl.version, "1.2.5-r3");
+        assert_eq!(musl.source, "musl");
+    }
+
+    #[test]
+    fn a_real_ubi9_rpm_sqlite_database_parses() {
+        let pkgs = parse(DbKind::RpmSqlite, &fixture("ubi9-micro-rpmdb.sqlite")).unwrap();
+        // 15 headers, less the two gpg-pubkey entries (keys, not software).
+        assert_eq!(pkgs.len(), 13, "{pkgs:?}");
+        let glibc = find(&pkgs, "glibc-minimal-langpack");
+        assert_eq!(glibc.version, "2.34-290.el9_9");
+        assert_eq!(glibc.source, "glibc");
+        assert!(pkgs.iter().all(|p| p.version.contains(".el9")), "{pkgs:?}");
+        assert!(
+            pkgs.iter()
+                .all(|p| !p.source.is_empty() && !p.source.ends_with(".rpm")),
+            "{pkgs:?}"
+        );
+    }
+
     #[test]
     fn berkeley_rpm_databases_are_reported_unsupported() {
         let err = parse(DbKind::RpmBdb, b"\0\0").unwrap_err();
