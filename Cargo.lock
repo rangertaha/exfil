@@ -2181,6 +2181,7 @@ dependencies = [
  "tempfile",
  "tiny_http",
  "tokio",
+ "url",
  "zip 2.4.2",
 ]
 

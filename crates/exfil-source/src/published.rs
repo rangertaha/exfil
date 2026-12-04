@@ -190,6 +190,29 @@ async fn fetch_small(url: &str) -> Result<Vec<u8>> {
 /// Fetch and verify the manifest at `base`. Fails unless its signature
 /// verifies against one of `keys` and it is format [`FORMAT`].
 pub async fn fetch_manifest(base: &str, keys: &[&str]) -> Result<Manifest> {
+    if keys.is_empty() {
+        bail!("this exfil was built with no dataset signing keys, so it trusts no published build");
+    }
+    // A release swaps the manifest and then its signature, so a client can
+    // land between the two (a 404, or a new manifest beside the old
+    // signature): one more try, a moment later, gets the finished pair.
+    match fetch_manifest_once(base, keys).await {
+        Ok(m) => Ok(m),
+        Err(_) => {
+            tokio::time::sleep(RETRY_DELAY).await;
+            fetch_manifest_once(base, keys).await
+        }
+    }
+}
+
+/// How long to wait before fetching the manifest again.
+const RETRY_DELAY: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(600)
+} else {
+    std::time::Duration::from_secs(3)
+};
+
+async fn fetch_manifest_once(base: &str, keys: &[&str]) -> Result<Manifest> {
     let bytes = fetch_small(&join(base, &manifest_name())).await?;
     let sig = fetch_small(&join(base, &signature_name()))
         .await
@@ -671,7 +694,30 @@ mod tests {
         let (secret, _) = generate_keypair().unwrap();
         let site = Site::default();
         standard(&site, &secret);
-        assert!(fetch_manifest(&site.serve(), &[]).await.is_err());
+        let e = fetch_manifest(&site.serve(), &[]).await.unwrap_err();
+        // Said plainly, not as a signature mismatch that reads like tampering.
+        assert!(
+            format!("{e:#}").contains("no dataset signing keys"),
+            "{e:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_manifest_caught_mid_swap_is_fetched_again() {
+        // The release replaces the manifest, then its signature: a client in
+        // between sees a new manifest beside the old signature.
+        let (secret, public) = generate_keypair().unwrap();
+        let site = Site::default();
+        standard(&site, &secret);
+        let good_sig = site.files.lock().unwrap()[&signature_name()].clone();
+        site.put(&signature_name(), b"00");
+        let later = site.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            later.put(&signature_name(), &good_sig);
+        });
+        let got = fetch_manifest(&site.serve(), &[public.as_str()]).await;
+        assert!(got.is_ok(), "{:#}", got.unwrap_err());
     }
 
     #[tokio::test]
