@@ -397,8 +397,12 @@ Docker's default seccomp profile for a non-root user): then exfil retries once
 without it and says so in the scan's output.
 
 **Fallbacks.** Each one is announced; none is silent.
-- `[plugins.web] browser = "/path/to/chrome"` (or `EXFIL_CHROME`) uses that
-  browser instead. A path that does not exist is an error.
+- `EXFIL_CHROME=/path/to/chrome`, or `[plugins.web] browser = "/path/to/chrome"`,
+  uses that browser instead; the environment variable wins, so a CI job can
+  override a committed config. A path that does not exist is an error.
+- The download fails (no route to googleapis, an air-gapped runner): a Chrome
+  or Chromium on PATH is used. With none, the scan fails with the reason and
+  both remedies.
 - No pinned build for this platform (e.g. FreeBSD, 32-bit Linux): a Chrome or
   Chromium on PATH is used; with none, the crawl runs without JavaScript and
   says so.
@@ -410,6 +414,9 @@ without it and says so in the scan's output.
 `--static` crawls with plain HTTP and no browser: pages and the scripts they
 link, as before. `[plugins.web] render = false` makes that the default; the
 flag still wins. MCP `scan` takes `static: true` likewise.
+
+Ctrl-C during a rendered crawl closes Chrome and removes its temporary profile
+before exfil exits (status 130); a second Ctrl-C exits at once.
 
 ### Your own WebDriver server
 

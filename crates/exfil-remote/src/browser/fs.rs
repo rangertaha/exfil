@@ -205,11 +205,18 @@ impl BrowserFs {
             maps: Vec::new(),
             notes,
         };
-        let result = crawl
-            .pages(&browser, seed, max_pages.max(1), max_depth)
-            .await;
+        let result = {
+            let _running = super::Running::start();
+            tokio::select! {
+                result = crawl.pages(&browser, seed, max_pages.max(1), max_depth) => result,
+                // Ctrl-C: stop here, but still close Chrome properly below,
+                // so it and its profile are not left behind.
+                _ = super::interrupted() => Err(anyhow::anyhow!("interrupted")),
+            }
+        };
         shut_down(&mut browser).await;
         events.abort();
+        drop(profile); // only once Chrome is gone
         result?;
 
         fetch_maps(&crawl.client, &crawl.maps, &limits, &mut crawl.cap).await;

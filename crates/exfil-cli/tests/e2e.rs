@@ -1325,3 +1325,74 @@ fn mcp_scans_render_by_default_and_take_static() {
     assert!(replies[1].contains("page(s)"), "{}", replies[1]);
     assert!(replies[2].contains("browser://chrome"), "{}", replies[2]);
 }
+
+/// Ctrl-C during a rendered crawl stops the scan and takes Chrome and its
+/// temporary profile with it, rather than leaving them running.
+#[cfg(unix)]
+#[test]
+fn interrupting_a_rendered_crawl_leaves_no_chrome_behind() {
+    let chrome = std::env::var_os("EXFIL_CHROME")
+        .map(PathBuf::from)
+        .or_else(exfil_remote::browser::install::find_on_path);
+    let Some(chrome) = chrome else {
+        println!("skipped: no Chrome (set EXFIL_CHROME or install one on PATH)");
+        return;
+    };
+    let j = Journey::new("interrupt");
+    // A page that never finishes loading keeps the crawl busy: its image is
+    // on a socket that accepts nothing.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let page: &'static str = Box::leak(
+        format!(
+            r#"<html><body><img src="http://{}/never.png">hold</body></html>"#,
+            silent.local_addr().unwrap()
+        )
+        .into_boxed_str(),
+    );
+    let pages: &'static [(&str, &str, &str)] = Box::leak(Box::new([("/", "text/html", page)]));
+    let base = site(pages);
+    let tmp = j.base.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_exfil"))
+        .arg("--store")
+        .arg(&j.store)
+        .args(["scan", "-a", &format!("{base}/")])
+        .env("EXFIL_CATALOG_DIR", &j.catalog)
+        .env("EXFIL_CHROME", &chrome)
+        .env("TMPDIR", &tmp)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run exfil");
+    // Wait until Chrome is up: its profile appears in our TMPDIR.
+    let started = std::time::Instant::now();
+    while std::fs::read_dir(&tmp).unwrap().next().is_none() {
+        assert!(started.elapsed().as_secs() < 20, "Chrome never started");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let sent = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let left: Vec<_> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert!(left.is_empty(), "profile left behind: {left:?}");
+    let running = Command::new("pgrep")
+        .args(["-f", tmp.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        running.stdout.is_empty(),
+        "Chrome still running: {}",
+        String::from_utf8_lossy(&running.stdout)
+    );
+}
