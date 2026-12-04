@@ -644,6 +644,7 @@ fn extra_matches(&self, _path: &str, _content: &[u8]) -> Vec<Match> { Vec::new()
   - The gate scope is `outcome.scope` when Some (computed after the run). `unchecked` uses the same scope.
   - Notes are printed after `scan_hints`.
 - **MCP:** the `scan` tool gets `platform` and `ignore_unfixed` arguments. The result text includes the notes.
+- **Cache cleanup:** `exfil dataset prune-images` deletes the image layer cache (`catalog_dir()/images/`) and prints the bytes freed. This is how the spec's cache bound is met. e2e test: after a scan, prune leaves the directory empty.
 
 - [ ] **Step 1: Write the failing tests.**
   - `target.rs`: `parse(Some("image://nginx"), &o)` gives `Target::Image { reference: "nginx", platform: None }`; `--platform` passes through.
