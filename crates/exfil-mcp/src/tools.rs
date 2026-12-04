@@ -167,6 +167,11 @@ const TOOLS: &[Tool] = &[
             ("max_depth", "integer", "max link depth when crawling"),
             ("driver", "string", "WebDriver URL to render JS-heavy pages"),
             (
+                "ignore_unfixed",
+                "boolean",
+                "leave out vulnerabilities with no fixed version yet",
+            ),
+            (
                 "budget",
                 "string",
                 "cap the work, most-promising files first: '30s', '20%', '500mb', \
@@ -431,7 +436,19 @@ pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<Str
             } else {
                 Some(raw.parse().map_err(|e| anyhow::anyhow!("{e}"))?)
             };
-            ops::scan(ctx, &text("target"), &opts, budget, &text("name")).await
+            let ignore_unfixed = args
+                .get("ignore_unfixed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            ops::scan(
+                ctx,
+                &text("target"),
+                &opts,
+                budget,
+                &text("name"),
+                ignore_unfixed,
+            )
+            .await
         }
 
         // Catalog maintenance.

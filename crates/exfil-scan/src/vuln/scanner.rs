@@ -40,6 +40,7 @@ type Loaded = std::result::Result<Option<Arc<Index>>, String>;
 pub struct VulnScanner {
     dir: PathBuf,
     loaded: [OnceLock<Loaded>; 12],
+    ignore_unfixed: bool,
 }
 
 impl VulnScanner {
@@ -48,8 +49,83 @@ impl VulnScanner {
         Self {
             dir: index_dir,
             loaded: Default::default(),
+            ignore_unfixed: false,
         }
     }
+
+    /// Leave out vulnerabilities with no fixed version yet (`--ignore-unfixed`).
+    pub fn with_ignore_unfixed(mut self, on: bool) -> Self {
+        self.ignore_unfixed = on;
+        self
+    }
+}
+
+/// Advisories affecting one package that describe the same vulnerability:
+/// they share a CVE id (a GHSA and a RUSTSEC, a DSA and a DEBIAN-CVE), so
+/// they are one finding. An advisory with no CVE is its own group.
+struct Group<'a> {
+    cve: Option<String>,
+    advisories: Vec<&'a Advisory>,
+    /// The highest fixed version among the members: the one that clears all.
+    fix: Option<String>,
+}
+
+/// The first CVE id an advisory names.
+fn cve_of(adv: &Advisory) -> Option<String> {
+    adv.aliases.iter().find(|a| a.starts_with("CVE-")).cloned()
+}
+
+/// Group `hits` (affecting advisories with their fixed version) by CVE, in
+/// first-seen order.
+fn group_by_cve<'a>(eco: Ecosystem, hits: Vec<(&'a Advisory, Option<String>)>) -> Vec<Group<'a>> {
+    let mut groups: Vec<Group<'a>> = Vec::new();
+    for (adv, fix) in hits {
+        let cve = cve_of(adv);
+        let slot = cve
+            .as_ref()
+            .and_then(|c| groups.iter().position(|g| g.cve.as_ref() == Some(c)));
+        let g = match slot {
+            Some(k) => &mut groups[k],
+            None => {
+                groups.push(Group {
+                    cve,
+                    advisories: Vec::new(),
+                    fix: None,
+                });
+                groups.last_mut().expect("just pushed")
+            }
+        };
+        g.advisories.push(adv);
+        if let Some(f) = fix {
+            let higher = match &g.fix {
+                None => true,
+                Some(cur) => {
+                    crate::vuln::version::compare(eco, &f, cur) == Some(std::cmp::Ordering::Greater)
+                }
+            };
+            if higher {
+                g.fix = Some(f);
+            }
+        }
+    }
+    groups
+}
+
+/// A group's severity: the first member's own label, else the first CVSS
+/// score among members, else Medium.
+fn group_severity(g: &Group<'_>) -> Severity {
+    if let Some(s) = g.advisories.iter().find_map(|a| a.severity) {
+        return s;
+    }
+    if let Some(s) = g
+        .advisories
+        .iter()
+        .find_map(|a| a.cvss.as_deref().and_then(cvss_score))
+        .map(score_severity)
+    {
+        return s;
+    }
+    Severity::Medium
 }
 
 /// Severity for an advisory: its own label, else its CVSS score, else Medium.
@@ -60,13 +136,18 @@ pub fn severity_of(adv: &Advisory) -> Severity {
     adv.cvss
         .as_deref()
         .and_then(cvss_score)
-        .map_or(Severity::Medium, |score| match score {
-            s if s >= 9.0 => Severity::Critical,
-            s if s >= 7.0 => Severity::High,
-            s if s >= 4.0 => Severity::Medium,
-            s if s > 0.0 => Severity::Low,
-            _ => Severity::Info,
-        })
+        .map_or(Severity::Medium, score_severity)
+}
+
+/// The severity band of a CVSS base score.
+fn score_severity(score: f64) -> Severity {
+    match score {
+        s if s >= 9.0 => Severity::Critical,
+        s if s >= 7.0 => Severity::High,
+        s if s >= 4.0 => Severity::Medium,
+        s if s > 0.0 => Severity::Low,
+        _ => Severity::Info,
+    }
 }
 
 /// Base score of a CVSS v3.x or v4.0 vector.
@@ -139,56 +220,84 @@ impl VulnScanner {
         }
     }
 
-    /// The finding for one advisory affecting one package version.
-    fn finding(path: &Path, pkg: &Package, adv: &Advisory, fix: Option<String>) -> Match {
+    /// The finding for a known-malicious package.
+    fn malware(path: &Path, pkg: &Package, adv: &Advisory) -> Match {
         let link = format!("https://osv.dev/vulnerability/{}", adv.id);
-        let path_str = path.to_string_lossy().into_owned();
-        if adv.id.starts_with("MAL-") {
-            return Match {
-                rule: RULE_MALWARE.into(),
-                path: path_str,
-                line: pkg.line,
-                col: 1,
-                snippet: Snippet::describe(format!(
-                    "{}@{} — {}: known malicious package — remove it — {link}",
-                    pkg.name, pkg.version, adv.id
-                )),
-                severity: Some(Severity::Critical),
-                cwe: Some("CWE-506".into()),
-                cve: Some(adv.id.clone()),
-            };
+        Match {
+            rule: RULE_MALWARE.into(),
+            path: path.to_string_lossy().into_owned(),
+            line: pkg.line,
+            col: 1,
+            snippet: Snippet::describe(format!(
+                "{}@{} — {}: known malicious package — remove it — {link}",
+                pkg.name, pkg.version, adv.id
+            )),
+            severity: Some(Severity::Critical),
+            cwe: Some("CWE-506".into()),
+            cve: Some(adv.id.clone()),
         }
-        let cve = adv.aliases.iter().find(|a| a.starts_with("CVE-")).cloned();
-        let ids = match &cve {
-            Some(c) => format!("{} ({c})", adv.id),
-            None => adv.id.clone(),
+    }
+
+    /// `<ids> (<CVE>)[: <summary>]` for a group: every advisory id, the CVE,
+    /// and the first member's summary that has one, cut to a line.
+    fn describe_group(g: &Group<'_>) -> String {
+        let ids = g
+            .advisories
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ids = match &g.cve {
+            Some(c) if !g.advisories.iter().any(|a| &a.id == c) => format!("{ids} ({c})"),
+            _ => ids,
         };
-        let mut summary: String = adv.summary.chars().take(SUMMARY_CHARS).collect();
-        if adv.summary.chars().count() > SUMMARY_CHARS {
+        let full = g
+            .advisories
+            .iter()
+            .map(|a| a.summary.as_str())
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
+        let mut summary: String = full.chars().take(SUMMARY_CHARS).collect();
+        if full.chars().count() > SUMMARY_CHARS {
             summary.push('…');
         }
-        let remedy = match fix {
+        if summary.is_empty() {
+            ids
+        } else {
+            format!("{ids}: {summary}")
+        }
+    }
+
+    /// The finding for one vulnerability (a group of advisories sharing a
+    /// CVE) affecting one lockfile package.
+    fn finding(path: &Path, pkg: &Package, g: &Group<'_>) -> Match {
+        let link = format!("https://osv.dev/vulnerability/{}", g.advisories[0].id);
+        let remedy = match &g.fix {
             Some(v) => format!(
                 "fix: upgrade to {v} ({})",
-                fix_command(lockfile::file_name(path), &pkg.name, &v)
+                fix_command(lockfile::file_name(path), &pkg.name, v)
             ),
             None => "no fix available".to_string(),
         };
-        let head = format!("{}@{} — {ids}", pkg.name, pkg.version);
-        let text = if summary.is_empty() {
-            format!("{head} — {remedy} — {link}")
-        } else {
-            format!("{head}: {summary} — {remedy} — {link}")
-        };
+        let text = format!(
+            "{}@{} — {} — {remedy} — {link}",
+            pkg.name,
+            pkg.version,
+            Self::describe_group(g)
+        );
         Match {
             rule: RULE_VULNERABLE.into(),
-            path: path_str,
+            path: path.to_string_lossy().into_owned(),
             line: pkg.line,
             col: 1,
             snippet: Snippet::describe(text),
-            severity: Some(severity_of(adv)),
-            cwe: adv.cwe.first().cloned(),
-            cve: Some(cve.unwrap_or_else(|| adv.id.clone())),
+            severity: Some(group_severity(g)),
+            cwe: g.advisories.iter().find_map(|a| a.cwe.first().cloned()),
+            cve: Some(
+                g.cve
+                    .clone()
+                    .unwrap_or_else(|| g.advisories[0].id.clone()),
+            ),
         }
     }
 }
@@ -256,11 +365,22 @@ impl Scanner for VulnScanner {
             let Some(advisories) = index.by_package.get(&eco.normalize(&pkg.name)) else {
                 continue;
             };
+            let mut hits = Vec::new();
             for adv in advisories {
-                if range::affects(eco, adv, &pkg.version) {
-                    let fix = range::fixed_in(eco, adv, &pkg.version);
-                    out.push(Self::finding(path, pkg, adv, fix));
+                if !range::affects(eco, adv, &pkg.version) {
+                    continue;
                 }
+                if adv.id.starts_with("MAL-") {
+                    out.push(Self::malware(path, pkg, adv));
+                } else {
+                    hits.push((adv, range::fixed_in(eco, adv, &pkg.version)));
+                }
+            }
+            for g in group_by_cve(eco, hits) {
+                if self.ignore_unfixed && g.fix.is_none() {
+                    continue;
+                }
+                out.push(Self::finding(path, pkg, &g));
             }
         }
         Ok(out)
@@ -484,5 +604,28 @@ mod tests {
         let (_d, s) = scanner_with(vec![lodash_advisory(None)]);
         assert!(!s.applies(Path::new("src/main.rs")));
         assert!(s.loaded.iter().all(|l| l.get().is_none()));
+    }
+
+    #[test]
+    fn advisories_sharing_a_cve_are_one_finding() {
+        let mut rustsec = lodash_advisory(Some("4.17.19"));
+        rustsec.id = "RUSTSEC-2020-0001".into();
+        rustsec.severity = None;
+        let (_d, s) = scanner_with(vec![lodash_advisory(Some("4.17.19")), rustsec]);
+        let m = scan(&s, "package-lock.json", &lock("4.17.15"));
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(
+            m[0].snippet.contains("GHSA-p6mc-m468-83gw, RUSTSEC-2020-0001 (CVE-2020-8203)"),
+            "{}",
+            m[0].snippet
+        );
+        assert_eq!(m[0].severity, Some(Severity::High));
+    }
+
+    #[test]
+    fn ignore_unfixed_drops_findings_without_a_fix() {
+        let (_d, s) = scanner_with(vec![lodash_advisory(None)]);
+        let s = s.with_ignore_unfixed(true);
+        assert!(scan(&s, "package-lock.json", &lock("4.17.15")).is_empty());
     }
 }

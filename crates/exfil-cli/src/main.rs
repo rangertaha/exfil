@@ -231,6 +231,11 @@ enum Command {
         /// this when you need the value in order to go and revoke it.
         #[arg(long)]
         show_secrets: bool,
+        /// Leave out vulnerabilities that have no fixed version yet (also
+        /// `[plugins.vuln] ignore-unfixed = true`). They are otherwise
+        /// reported as "no fix released yet" and count for `--fail-on`.
+        #[arg(long)]
+        ignore_unfixed: bool,
         /// Skip files excluded by `.gitignore` (and `.ignore`) rules in the
         /// tree. Off by default: what a project keeps out of version control
         /// and what a security scanner should ignore are different questions,
@@ -513,6 +518,7 @@ async fn main() -> Result<()> {
             budget,
             respect_gitignore,
             show_secrets,
+            ignore_unfixed,
             ranked,
             model,
             name,
@@ -528,6 +534,7 @@ async fn main() -> Result<()> {
                 budget,
                 respect_gitignore,
                 show_secrets,
+                ignore_unfixed,
                 ranked,
                 &model,
                 name,
@@ -869,6 +876,7 @@ async fn cmd_scan(
     budget: Option<exfil_engine::Budget>,
     respect_gitignore: bool,
     show_secrets: bool,
+    ignore_unfixed: bool,
     ranked: bool,
     model_name: &str,
     name: Option<String>,
@@ -948,7 +956,7 @@ async fn cmd_scan(
     } else {
         exfil_core::SnippetPolicy::Redact
     };
-    let built = build_pipeline(config, snippet_policy).await?;
+    let built = build_pipeline(config, snippet_policy, ignore_unfixed).await?;
     if !built.skipped.is_empty() {
         eprintln!(
             "skipped {} rule(s) with unsupported patterns",
@@ -956,7 +964,7 @@ async fn cmd_scan(
         );
     }
     let store = open_findings(store_dir, config).await?;
-    let fingerprint = exfil_engine::setup::ruleset_fingerprint(config).await;
+    let fingerprint = exfil_engine::setup::ruleset_fingerprint_with(config, ignore_unfixed).await;
     // A local walk must exclude the store itself; remote targets have no
     // directory to skip.
     let skip = matches!(target, Target::Path(_)).then_some(store_dir);
