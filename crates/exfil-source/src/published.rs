@@ -251,8 +251,17 @@ pub fn destination(catalog: &Path, name: &str, role: &str) -> Option<PathBuf> {
     }
 }
 
-/// The record of what is installed: dataset → role → sha256.
-type Record = HashMap<String, HashMap<String, String>>;
+/// One installed dataset: the build it came from and its role → sha256.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Recorded {
+    /// The manifest's `built` (RFC 3339, UTC), so an older build is refused.
+    #[serde(default)]
+    built: String,
+    files: HashMap<String, String>,
+}
+
+/// The record of what is installed: dataset → what was installed.
+type Record = HashMap<String, Recorded>;
 
 fn record_path(catalog: &Path) -> PathBuf {
     catalog.join("published.json")
@@ -294,9 +303,9 @@ pub async fn install(
             });
             continue;
         };
-        let status = match install_one(base, entry, catalog, &record).await {
-            Ok(Some(shas)) => {
-                record.insert(name.clone(), shas);
+        let status = match install_one(base, manifest, entry, catalog, &record).await {
+            Ok(Some(installed)) => {
+                record.insert(name.clone(), installed);
                 match write_record(catalog, &record) {
                     Ok(()) => Status::Installed,
                     Err(e) => Status::Failed(format!("{e:#}")),
@@ -315,13 +324,14 @@ pub async fn install(
 }
 
 /// Install one dataset: `Ok(None)` when it is already installed, else the
-/// role → sha256 map of what was put in place.
+/// record of what was put in place.
 async fn install_one(
     base: &str,
+    manifest: &Manifest,
     entry: &DatasetEntry,
     catalog: &Path,
     record: &Record,
-) -> Result<Option<HashMap<String, String>>> {
+) -> Result<Option<Recorded>> {
     let mut plan = Vec::new();
     for f in &entry.files {
         if f.file.is_empty() || f.file.contains(['/', '\\']) || f.file == "." || f.file == ".." {
@@ -336,8 +346,20 @@ async fn install_one(
         .iter()
         .map(|f| (f.role.clone(), f.sha256.to_lowercase()))
         .collect();
-    if record.get(&entry.name) == Some(&wanted) && plan.iter().all(|(_, d)| d.exists()) {
+    let had = record.get(&entry.name);
+    if had.map(|r| &r.files) == Some(&wanted) && plan.iter().all(|(_, d)| d.exists()) {
         return Ok(None);
+    }
+    // A validly signed but older build (a stale mirror, a replayed release)
+    // would silently roll the data back.
+    if let Some(had) = had.filter(|r| manifest.built < r.built) {
+        bail!(
+            "the published build ({}) is older than the one installed ({}); \
+             refusing to roll back (to install it anyway, delete {})",
+            manifest.built,
+            had.built,
+            record_path(catalog).display()
+        );
     }
 
     // Download and check every file before placing any.
@@ -354,7 +376,10 @@ async fn install_one(
         tmp.persist(dest)
             .with_context(|| format!("install {}", dest.display()))?;
     }
-    Ok(Some(wanted))
+    Ok(Some(Recorded {
+        built: manifest.built.clone(),
+        files: wanted,
+    }))
 }
 
 /// Download `url` into a temp file in `dir`, checking its size and sha256
@@ -474,10 +499,14 @@ mod tests {
     type Fixture<'a> = (&'a str, Vec<(&'a str, &'a str, &'a [u8])>);
 
     fn publish(site: &Site, key: &str, datasets: &[Fixture<'_>]) {
+        publish_built(site, key, "2026-12-05T03:00:00Z", datasets)
+    }
+
+    fn publish_built(site: &Site, key: &str, built: &str, datasets: &[Fixture<'_>]) {
         let mut manifest = Manifest {
             format: FORMAT,
             exfil: "0.0.2".into(),
-            built: "2026-12-05T03:00:00Z".into(),
+            built: built.into(),
             datasets: Vec::new(),
         };
         for (name, files) in datasets {
@@ -563,6 +592,45 @@ mod tests {
         assert_eq!(status(&got, "kev"), Status::UpToDate);
         assert_eq!(site.hits("osv-npm-20261205.json.gz"), 1);
         assert_eq!(site.hits("kev-20261205.json.gz"), 1);
+    }
+
+    #[tokio::test]
+    async fn an_older_build_is_refused_and_the_newer_data_kept() {
+        let (secret, public) = generate_keypair().unwrap();
+        let site = Site::default();
+        standard(&site, &secret);
+        let base = site.serve();
+        let catalog = tempfile::tempdir().unwrap();
+        run(&base, &public, catalog.path(), &["osv/npm"]).await;
+
+        // A validly signed but older build is served (a stale mirror, or a
+        // replayed release): installing it would silently roll back.
+        publish_built(
+            &site,
+            &secret,
+            "2026-12-04T03:00:00Z",
+            &[(
+                "osv/npm",
+                vec![
+                    ("data", "osv-npm-20261204.json.gz", b"npm index v0"),
+                    ("meta", "osv-npm-20261204.meta.json", NPM_META),
+                ],
+            )],
+        );
+        let got = run(&base, &public, catalog.path(), &["osv/npm"]).await;
+        assert!(
+            matches!(status(&got, "osv/npm"), Status::Failed(ref e) if e.contains("older")),
+            "{got:?}"
+        );
+        assert_eq!(
+            std::fs::read(catalog.path().join("osv/npm.json.gz")).unwrap(),
+            NPM
+        );
+
+        // The same build again is fine (nothing to do).
+        standard(&site, &secret);
+        let got = run(&base, &public, catalog.path(), &["osv/npm"]).await;
+        assert_eq!(status(&got, "osv/npm"), Status::UpToDate, "{got:?}");
     }
 
     #[tokio::test]
