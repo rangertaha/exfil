@@ -117,25 +117,20 @@ async fn ensure_with(
     );
     let url =
         format!("{base_url}/{CHROME_VERSION}/{platform}/chrome-headless-shell-{platform}.zip");
-    let zip_path = root.join(format!(".download-{}.zip", std::process::id()));
-    let tmp = root.join(format!(".tmp-{}", std::process::id()));
-    let result = download_and_extract(&url, &zip_path, &tmp, pin.sha256).await;
-    let _ = std::fs::remove_file(&zip_path);
-    if let Err(e) = result {
-        let _ = std::fs::remove_dir_all(&tmp);
-        return Err(e);
-    }
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if dir.exists() {
-        // A partial install from an interrupted run: replace it.
-        std::fs::remove_dir_all(&dir)?;
-    }
-    std::fs::rename(&tmp, &dir).context("install headless Chrome")?;
-    if !exe.is_file() {
-        bail!("the headless Chrome download has no {}", exe.display());
-    }
+    // Unique names, not the pid: containers sharing a cached directory
+    // often run with the same low pids.
+    let zip_file = tempfile::Builder::new()
+        .prefix(".download-")
+        .suffix(".zip")
+        .tempfile_in(root)
+        .context("create a download file")?;
+    let tmp = tempfile::Builder::new()
+        .prefix(".tmp-")
+        .tempdir_in(root)
+        .context("create an extraction directory")?;
+    download_and_extract(&url, zip_file.path(), tmp.path(), pin.sha256).await?;
+    drop(zip_file);
+    place(&tmp.keep(), &dir, &exe)?;
     Ok(Installed {
         path: exe,
         version: CHROME_VERSION.into(),
@@ -144,6 +139,33 @@ async fn ensure_with(
 }
 
 /// Stream `url` to `zip_path`, check its sha256, and unpack it into `into`.
+/// Move an extracted install from `tmp` to `dir`. Another exfil may have
+/// finished first: its install, which may be running, is kept and ours
+/// thrown away. A directory without the executable is an interrupted
+/// install and is replaced.
+fn place(tmp: &Path, dir: &Path, exe: &Path) -> Result<()> {
+    if exe.is_file() {
+        let _ = std::fs::remove_dir_all(tmp);
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    if let Err(e) = std::fs::rename(tmp, dir) {
+        let _ = std::fs::remove_dir_all(tmp);
+        if !exe.is_file() {
+            return Err(e).context("install headless Chrome");
+        }
+    }
+    if !exe.is_file() {
+        bail!("the headless Chrome download has no {}", exe.display());
+    }
+    Ok(())
+}
+
 async fn download_and_extract(url: &str, zip_path: &Path, into: &Path, sha256: &str) -> Result<()> {
     use std::io::Write;
     let mut resp = reqwest::Client::builder()
@@ -359,5 +381,37 @@ mod tests {
             executable_in(Path::new("/x"), "win64"),
             Path::new("/x/chrome-headless-shell-win64/chrome-headless-shell.exe")
         );
+    }
+
+    #[test]
+    fn an_install_another_process_finished_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("v").join("linux64");
+        let exe = executable_in(&dir, "linux64");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "theirs").unwrap();
+        let tmp = root.path().join(".tmp-mine");
+        let mine = executable_in(&tmp, "linux64");
+        std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+        std::fs::write(&mine, "mine").unwrap();
+
+        place(&tmp, &dir, &exe).unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "theirs");
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn a_partial_install_is_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("v").join("linux64");
+        std::fs::create_dir_all(&dir).unwrap(); // no executable: interrupted
+        let exe = executable_in(&dir, "linux64");
+        let tmp = root.path().join(".tmp-mine");
+        let mine = executable_in(&tmp, "linux64");
+        std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+        std::fs::write(&mine, "mine").unwrap();
+
+        place(&tmp, &dir, &exe).unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "mine");
     }
 }
