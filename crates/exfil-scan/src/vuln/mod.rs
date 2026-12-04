@@ -18,6 +18,7 @@ pub mod lockfile;
 pub mod os;
 pub mod range;
 pub mod scanner;
+pub mod threat;
 pub mod version;
 
 /// A package ecosystem exfil can match, named as OSV names it.
@@ -310,7 +311,7 @@ pub fn write_index(dir: &Path, index: &Index, meta: &IndexMeta) -> Result<()> {
 }
 
 /// Write `bytes` to a sibling temp file, then rename it over `path`.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
