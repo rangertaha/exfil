@@ -2050,6 +2050,7 @@ fn cmd_clean(store_dir: &std::path::Path, yes: bool) -> Result<()> {
         println!("aborted");
         return Ok(());
     }
+    exfil_store::Store::release(store_dir);
     std::fs::remove_dir_all(store_dir)
         .with_context(|| format!("remove store {}", store_dir.display()))?;
     println!("removed store {}", store_dir.display());

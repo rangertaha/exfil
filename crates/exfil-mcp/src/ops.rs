@@ -9,11 +9,11 @@
 //!
 //! # Rust notes
 //!
-//! Every operation opens the store it needs and drops it on return, rather than
-//! holding one handle for the life of the server. That costs a little per call
-//! and buys two things: `clean` can delete the store directory without a live
-//! handle writing into unlinked files, and a `pull` is visible to the very next
-//! `scan` without any cache invalidation.
+//! Every operation asks for the store it needs and drops it on return.
+//! `exfil_store` hands back the one connection the process keeps per store
+//! (reopening an embedded store's files while the last connection was still
+//! closing corrupted reads), so this is cheap; `clean` releases that
+//! connection before it deletes the directory.
 
 use std::path::{Path, PathBuf};
 
@@ -892,6 +892,7 @@ pub fn clean(ctx: &Ctx) -> Result<String> {
     if !ctx.store_dir.exists() {
         return Ok(format!("no store at {}", ctx.store_dir.display()));
     }
+    Store::release(&ctx.store_dir);
     std::fs::remove_dir_all(&ctx.store_dir)
         .with_context(|| format!("remove store {}", ctx.store_dir.display()))?;
     Ok(format!("removed store {}", ctx.store_dir.display()))
