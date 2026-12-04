@@ -516,7 +516,7 @@ enum DatasetCmd {
         /// The directory to write into.
         #[arg(long)]
         out: std::path::PathBuf,
-        /// The build date, `YYYYMMDD`, used in the file names.
+        /// The build stamp, `YYYYMMDD` or `YYYYMMDDHHMM`, used in the file names.
         #[arg(long)]
         date: String,
     },

@@ -321,9 +321,15 @@ async fn load_cwe(catalog_dir: &Path, catalog: &Store) -> Result<()> {
     Ok(())
 }
 
+/// A build stamp for file names: `YYYYMMDD`, or `YYYYMMDDHHMM` so that two
+/// builds on one day never share a file name.
+fn valid_stamp(date: &str) -> bool {
+    matches!(date.len(), 8 | 12) && date.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Publish this catalog's datasets into `out` for the `datasets` release:
 /// every OSV ecosystem, KEV, EPSS and CWE, as dated files (`date` is
-/// `YYYYMMDD`), plus `manifest-v<N>.json` signed with the hex `secret` key.
+/// `YYYYMMDD` or `YYYYMMDDHHMM`), plus `manifest-v<N>.json` signed with the hex `secret` key.
 /// Anything missing is an error, so a half-built catalog is never published.
 pub async fn publish(
     catalog: &Store,
@@ -338,8 +344,8 @@ pub async fn publish(
     use std::io::Write;
 
     anyhow::ensure!(
-        date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()),
-        "--date must be YYYYMMDD, not {date:?}"
+        valid_stamp(date),
+        "--date must be YYYYMMDD or YYYYMMDDHHMM, not {date:?}"
     );
     std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
     let osv_dir = catalog_dir.join("osv");
@@ -586,6 +592,18 @@ mod tests {
             "{}",
             out[0].line
         );
+    }
+
+    #[test]
+    fn a_build_stamp_may_carry_the_time() {
+        // Two builds on one day must not share file names: the second would
+        // overwrite files the first's manifest still points at.
+        assert!(valid_stamp("20261206"));
+        assert!(valid_stamp("202612060315"));
+        assert!(!valid_stamp("2026-12-06"));
+        assert!(!valid_stamp("2026120"));
+        assert!(!valid_stamp("2026120603"));
+        assert!(!valid_stamp("20261206031500"));
     }
 
     #[test]
