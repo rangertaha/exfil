@@ -16,6 +16,12 @@
   malware. Fully offline once `exfil dataset update osv://all` has run; a
   lockfile with no data to check it against is reported, never passed as
   clean.
+- **Container images** — `exfil scan image://REF` pulls an image from its
+  registry with no Docker daemon, scans every file in the final filesystem and
+  every file a later layer deleted (with the layer and build step that added
+  it), and matches its OS packages (dpkg, apk, rpm) against Debian, Ubuntu,
+  Alpine, Red Hat, Rocky Linux and AlmaLinux advisories, offline. One finding
+  per package per CVE, with the distro's upgrade command.
 - **Supply-chain compromise detection** — dependency manifests (`package.json`,
   `requirements*.txt`, `Cargo.toml`) are checked for known-malicious packages,
   typosquats (Damerau-Levenshtein against popular package names), malicious

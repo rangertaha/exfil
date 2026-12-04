@@ -19,6 +19,8 @@ same scanners and into the same findings graph.
   host:port`), a host/CIDR port sweep (`--ports`), and crawled web pages
   (`exfil scan https://...`, with `--driver` for JavaScript-rendered sites) all
   flow through the same scanners as a local file.
+- **Container images** — `exfil scan image://REF` pulls straight from a
+  registry; every layer's files and the image's OS packages are scanned.
 - **Container & package artifacts** — zip/jar/war/tar/tar.gz/gz archives (image
   layers and build outputs included) are unpacked into virtual files that flow
   through the same scanners, depth- and size-capped against bombs.

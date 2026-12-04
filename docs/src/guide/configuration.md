@@ -60,14 +60,29 @@ database, downloaded with `exfil dataset update osv://all` (or listed as an
 [plugins.vuln]
 enabled = true     # set false to skip dependency vulnerability matching
 max-age = "7d"     # warn when downloaded data is older than this
+ignore-unfixed = false  # true: leave out vulnerabilities with no fix yet
 
 [[update]]
 name = "osv"
 ref = "osv://all"  # or osv://npm, osv://PyPI, osv://crates.io, osv://Go, …
+
+[[update]]          # Ubuntu images: large, so a separate opt-in
+name = "osv-ubuntu"
+ref = "osv://ubuntu"
 ```
 
 Scans never download anything; the data lives under the catalog directory in
 `osv/` and survives `exfil store clean`.
+
+## Container images (`[plugins.image]`)
+
+```toml
+[plugins.image]
+max-size = "10GiB"  # refuse an image whose layers would take more than this
+```
+
+`exfil scan image://REF` caches verified layers under the catalog directory
+in `images/`; `exfil dataset prune-images` deletes them.
 
 ## Database (`[database]`)
 

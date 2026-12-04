@@ -27,7 +27,11 @@ flowchart LR
   index) in lockfiles for npm, Python, Rust, Go, Ruby and PHP, with the fix
   for each; malicious/typosquatted packages in `package.json`,
   `requirements*.txt`, `Cargo.toml`
-- **Archives & container layers** — zip/jar/war/tar/tar.gz/gz, unpacked and scanned in place
+- **Containers** — `image://REF` pulls an image straight from its registry (no
+  Docker daemon) and scans every file in every layer, including secrets a later
+  layer deleted, plus its OS packages (Debian, Ubuntu, Alpine, RHEL, Rocky,
+  Alma) against the distro's advisories
+- **Archives** — zip/jar/war/tar/tar.gz/gz, unpacked and scanned in place
 - **Hosts** — the local filesystem and running processes
 - **Web & network** — crawled sites (incl. JavaScript-rendered pages via WebDriver) and TCP service banners
 
@@ -86,13 +90,14 @@ value itself in order to revoke it.
 |---|---|
 | `exfil scan [path]` | Scan a directory tree for secrets and security issues (including gitignored files — add `--respect-gitignore` to skip them) |
 | `exfil scan processes` | Scan the local host's running processes |
+| `exfil scan image://nginx:1.27` | Pull a container image and scan its files and OS packages (`--platform linux/arm64` for another architecture) |
 | `exfil scan -a example.com:22` | Grab and scan a TCP service banner (`-a` permits reaching the network; or `-a 10.0.0.0/28 --ports 22,80,443` to sweep a CIDR) |
 | `exfil search [query]` | Query stored findings (by field or free text) |
 | `exfil analyze` | Summarize the graph: counts, severities, where they cluster |
 | `exfil report` | Render the full report (`--format text\|json\|markdown\|junit\|sarif\|pdf`, `--out FILE`) |
 | `exfil dataset add <name> <ref>` | Add a rule/IOC dataset to the catalog |
 | `exfil dataset update` | Re-fetch every dataset configured under `[[update]]` |
-| `exfil dataset update osv://all` | Download OSV.dev vulnerability data so scans can match lockfiles offline |
+| `exfil dataset update osv://all` | Download OSV.dev vulnerability data so scans can match lockfiles and image packages offline (`osv://ubuntu` too for Ubuntu images) |
 | `exfil train` | Learn where findings tend to be, from the scans already stored |
 | `exfil scan --budget 20%` | Scan the most promising 20% first (also `30s`, `500mb`, a file count) |
 | `exfil store clean` | Delete the findings store (keeps downloaded datasets) |

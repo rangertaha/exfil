@@ -20,6 +20,7 @@ Every scanner is one command, `exfil scan [TARGET] [OPTIONS]` — the **shape of
 | `processes` | Scan the local host's running processes (command lines, exe paths) — passive |
 | `host:port`, or `host1:port1,host2:port2,…` | Grab and scan TCP service banners — active *(authorized testing only)* |
 | a host or IPv4 CIDR + `--ports <list\|ranges\|common>` | Sweep those ports across the host/CIDR, grab banners, and scan them — active *(authorized testing only)*. `common` sweeps the top N ports by real-world frequency (default 100 — see [Plugin settings](#plugin-settings)) |
+| `image://REF` (`image://nginx:1.27`, `image://ghcr.io/org/app@sha256:…`) | Pull the image from its registry and scan every layer's files plus its OS packages; `--platform os/arch[/variant]` picks one platform of a multi-platform image (default: this machine's). Needs no `--active` — the scheme is the opt-in — but `--passive` refuses it |
 | an `http://` or `https://` URL | Crawl the site and scan the pages; the `web` plugin's `max-pages`/`max-depth` bound the crawl (`exfil plugin get web`), `--driver <webdriver-url>` renders JS-heavy sites — active *(authorized testing only)* |
 
 **`-a`/`--active` is a permission, not a label.** Every target above marked
@@ -57,9 +58,49 @@ against is recorded as a `vulnerability-data-missing` finding rather than
 passed silently. Once you have opted in to vulnerability matching — an
 `[[update]]` entry with an `osv://` reference, or OSV data downloaded at any
 point — the gate fails (exit 2) on such a lockfile:
-`✗ gate not passed: lockfiles were not checked for vulnerabilities`. Before
+`✗ gate not passed: dependencies were not checked for vulnerabilities`. Before
 you opt in it passes with a `! gate passed, but N lockfile(s) not checked`
 warning, so upgrading exfil never breaks an existing pipeline by itself.
+
+**Unfixed vulnerabilities.** A vulnerability with no fixed version yet is
+reported as "no fix released yet" and counts for `--fail-on`. `--ignore-unfixed`
+(or `[plugins.vuln] ignore-unfixed = true`) leaves them out.
+
+**Where the time went.** `--timings` prints, after the scan, the time spent
+writing to the store and in each scanning task (summed over threads).
+
+### Container images
+
+`exfil scan image://REF` speaks the registry API itself (Docker Hub, GHCR,
+ECR, GCR, Quay, a private registry), with credentials from
+`~/.docker/config.json` — `credHelpers`, then `auths`, then `credsStore` — or
+`$XDG_RUNTIME_DIR/containers/auth.json`. Layers are verified against their
+digests and cached in the catalog's `images/` directory, so a rescan of the
+same image downloads nothing; `exfil dataset prune-images` empties the cache.
+
+- **Files** are scanned as the container sees them, at
+  `REF@sha256:…!/etc/app.conf`. A file a later layer deleted is still in the
+  image and still extractable, so it is scanned too, at
+  `REF@sha256:…!layer-N!/path`, and its findings say
+  `layer N: <the build step>, deleted in layer M`.
+- **OS packages** (dpkg, apk, rpm sqlite) are matched against the advisories of
+  the release in `/etc/os-release`, offline. Download them with
+  `exfil dataset update osv://all`; Ubuntu's data is large and separate:
+  `osv://ubuntu`. An image whose distribution is not recognised gets an
+  `os-packages-not-checked` finding, which fails the gate once you have opted
+  in, like an unchecked lockfile.
+- **Differences from Trivy**, from the OSV data exfil uses: Red Hat data lists
+  only released fixes, so RHEL/Rocky/Alma images show no unfixed CVEs; Ubuntu
+  data includes CVEs Ubuntu marked "ignored" (shown as no fix released yet;
+  `--ignore-unfixed` drops them); Debian's `TEMP-…` tracker entries are not
+  published. When a distro gives no rating, exfil scores the advisory's CVSS
+  vector.
+
+```sh
+exfil scan image://debian:12 --fail-on high
+exfil scan image://ghcr.io/org/app:1.4 --platform linux/arm64 --ignore-unfixed
+exfil dataset prune-images
+```
 
 See [Continuous Integration](./ci.md) for a full GitHub Actions example that
 also uploads a SARIF report to code scanning.
@@ -167,12 +208,14 @@ exfil dataset update security           # just that entry, by its config name
 exfil dataset update https://example.com/rules.csv   # or any source reference
 exfil dataset update mitre://cwe        # the MITRE CWE catalog `exfil cwe` reads
 exfil dataset update osv://all          # OSV vulnerability data, every ecosystem
-exfil dataset update osv://PyPI         # …or one: npm, PyPI, crates.io, Go, RubyGems, Packagist
+exfil dataset update osv://PyPI         # …or one: npm, PyPI, crates.io, Go, RubyGems, Packagist,
+                                        # Debian, Alpine, Rocky Linux, AlmaLinux, Red Hat
+exfil dataset update osv://ubuntu       # Ubuntu (large; not part of osv://all)
 ```
 
 `osv://` downloads OSV.dev's published advisories and builds a local index in
 the catalog directory (`osv/`). This is the only step that goes online; scans
-match lockfiles against the index offline. Re-run it regularly — a scan warns
+match lockfiles and image packages against the index offline. Re-run it regularly — a scan warns
 when the data is older than `[plugins.vuln] max-age` (7 days by default), and
 an update makes the next scan re-check every lockfile, changed or not.
 
