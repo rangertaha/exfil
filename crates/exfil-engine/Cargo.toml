@@ -29,6 +29,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 tempfile = "3"
 tiny_http = "0.12"
+url = "2"
 
 [lints]
 workspace = true

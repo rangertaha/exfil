@@ -287,6 +287,14 @@ async fn from_published(
                     Err(e) => Outcome::failed(r, &e),
                 }
             }
+            // The CWE file being current says nothing about the store (it may
+            // be new, or `[database]` may point elsewhere now): load it again.
+            published::Status::UpToDate if got.name == "cwe" => {
+                match load_cwe(&env.catalog_dir, catalog).await {
+                    Ok(()) => Outcome::ok(r, format!("{} is up to date", got.name)),
+                    Err(e) => Outcome::failed(r, &e),
+                }
+            }
             published::Status::UpToDate => Outcome::ok(r, format!("{} is up to date", got.name)),
             published::Status::Failed(why) => Outcome {
                 reference: r.clone(),
@@ -613,6 +621,73 @@ mod tests {
         assert_eq!(published_names(&resolve("mitre://cwe").unwrap()), ["cwe"]);
         assert_eq!(published_names(&resolve("cisa://kev").unwrap()), ["kev"]);
         assert_eq!(published_names(&resolve("first://epss").unwrap()), ["epss"]);
+    }
+
+    /// A signed `file://` site publishing only `cwe`; returns (base, public key).
+    fn cwe_site(dir: &Path) -> (String, String) {
+        use sha2::Digest;
+        use std::io::Write;
+        let site = dir.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(br#"[{"id":"CWE-1321","name":"Prototype Pollution"}]"#)
+            .unwrap();
+        let bytes = gz.finish().unwrap();
+        std::fs::write(site.join("cwe-20261205.json.gz"), &bytes).unwrap();
+        let manifest = published::Manifest {
+            format: published::FORMAT,
+            exfil: "0.0.2".into(),
+            built: "2026-12-05T03:00:00Z".into(),
+            datasets: vec![published::DatasetEntry {
+                name: "cwe".into(),
+                records: 1,
+                files: vec![published::FileEntry {
+                    role: "data".into(),
+                    file: "cwe-20261205.json.gz".into(),
+                    sha256: hex::encode(sha2::Sha256::digest(&bytes)),
+                    size: bytes.len() as u64,
+                }],
+            }],
+        };
+        let json = serde_json::to_vec(&manifest).unwrap();
+        let (secret, public) = published::generate_keypair().unwrap();
+        std::fs::write(site.join(published::manifest_name()), &json).unwrap();
+        std::fs::write(
+            site.join(published::signature_name()),
+            published::sign(&json, &secret).unwrap(),
+        )
+        .unwrap();
+        let base = url::Url::from_directory_path(&site).unwrap().to_string();
+        (base, public)
+    }
+
+    #[tokio::test]
+    async fn cwe_already_installed_still_reaches_a_fresh_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, public) = cwe_site(dir.path());
+        let mut env = Env::local(&dir.path().join("catalog"), SourceUrls::default());
+        env.base = base;
+        env.keys = vec![public];
+
+        let first = Store::open_catalog(&dir.path().join("db1")).await.unwrap();
+        let out = update_with("mitre://cwe", Origin::Published, &first, &env)
+            .await
+            .unwrap();
+        assert!(out[0].ok, "{}", out[0].line);
+        assert!(first.cwe_get("CWE-1321").await.unwrap().is_some());
+
+        // The store is recreated (or `[database]` now points elsewhere): the
+        // file is already installed, but its entries must still be loaded.
+        let fresh = Store::open_catalog(&dir.path().join("db2")).await.unwrap();
+        let out = update_with("mitre://cwe", Origin::Published, &fresh, &env)
+            .await
+            .unwrap();
+        assert!(out[0].ok, "{}", out[0].line);
+        assert!(
+            fresh.cwe_get("CWE-1321").await.unwrap().is_some(),
+            "{}",
+            out[0].line
+        );
     }
 
     #[tokio::test]
