@@ -50,6 +50,25 @@ Windows don't distinguish a config dir from a data dir, so the per-user
 catalog and config paths coincide there — only Linux splits them
 (`~/.config` vs `~/.local/share`).
 
+## Dependency vulnerabilities (`[plugins.vuln]`)
+
+Lockfiles are checked against a local copy of the [OSV.dev](https://osv.dev)
+database, downloaded with `exfil dataset update osv://all` (or listed as an
+`[[update]]` entry so a plain `exfil dataset update` fetches it):
+
+```toml
+[plugins.vuln]
+enabled = true     # set false to skip dependency vulnerability matching
+max-age = "7d"     # warn when downloaded data is older than this
+
+[[update]]
+name = "osv"
+ref = "osv://all"  # or osv://npm, osv://PyPI, osv://crates.io, osv://Go, …
+```
+
+Scans never download anything; the data lives under the catalog directory in
+`osv/` and survives `exfil store clean`.
+
 ## Database (`[database]`)
 
 By default exfil uses an embedded, on-disk SurrealDB (no server to run). To

@@ -14,9 +14,9 @@
 //!   base64, or eval.
 //! - **Insecure sources** — dependencies fetched over plain `http://`.
 //!
-//! Version-pinned compromise detection (packages that were briefly hijacked,
-//! e.g. `ua-parser-js`) needs version-aware IOC datasets and is tracked on
-//! the roadmap.
+//! Version-pinned detection (known vulnerabilities, and packages that were
+//! briefly hijacked, e.g. `ua-parser-js`) lives in [`crate::vuln`], which
+//! matches lockfiles against a local OSV.dev index.
 
 use std::path::Path;
 

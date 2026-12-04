@@ -30,9 +30,13 @@ same scanners and into the same findings graph.
   binary content (compiled binaries, image layers, …); text-oriented scanners
   (regex, PII, IOC) skip it, since matching binary noise as text would just
   produce garbage findings.
-- **Dependencies** — `package.json`, `requirements*.txt`, and `Cargo.toml`
-  manifests checked for known-malicious packages, typosquats, and malicious
-  install hooks.
+- **Dependencies** — lockfiles (`package-lock.json`, `yarn.lock`,
+  `pnpm-lock.yaml`, `poetry.lock`, `uv.lock`, `Pipfile.lock`,
+  `requirements*.txt`, `Cargo.lock`, `go.mod`, `Gemfile.lock`,
+  `composer.lock`) matched against a local OSV.dev index for known
+  vulnerabilities (CVE/GHSA) with fix guidance; `package.json`,
+  `requirements*.txt` and `Cargo.toml` manifests also checked for
+  known-malicious packages, typosquats, and malicious install hooks.
 
 ## What it prevents
 

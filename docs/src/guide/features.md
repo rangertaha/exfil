@@ -5,6 +5,17 @@
 - **Graph storage with provenance** — findings are records linked by real
   graph edges (`finding → in_file → file`, `scan → includes → file`), addressed
   by content hash for dedup, queryable with SurrealQL.
+- **Known-vulnerability matching (SCA)** — lockfiles for npm
+  (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`), Python (`poetry.lock`,
+  `uv.lock`, `Pipfile.lock`, pinned `requirements*.txt`), Rust (`Cargo.lock`),
+  Go (`go.mod`), Ruby (`Gemfile.lock`) and PHP (`composer.lock`) are matched
+  against a local OSV.dev index, with each ecosystem's own version ordering.
+  Each `vulnerable-dependency` finding names the advisory and CVE, the fixed
+  version, the upgrade command for that lockfile's tool, and a link to the
+  advisory. OSV's malicious-package reports (`MAL-…`) are flagged as known
+  malware. Fully offline once `exfil dataset update osv://all` has run; a
+  lockfile with no data to check it against is reported, never passed as
+  clean.
 - **Supply-chain compromise detection** — dependency manifests (`package.json`,
   `requirements*.txt`, `Cargo.toml`) are checked for known-malicious packages,
   typosquats (Damerau-Levenshtein against popular package names), malicious

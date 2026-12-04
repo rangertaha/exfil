@@ -260,11 +260,13 @@ release.
 - **Dataset management (CRUD)** — create, update, list, and view datasets per
   plugin: `exfil dataset` grows `add/get/remove`, backed by the catalog
   store, so users can maintain their own rule/IOC collections.
-- **Supply-chain detection, dataset-driven** — v1 ships (offline heuristics in
-  `exfil-scan::supply`: known-malware list, typosquats, install hooks,
-  insecure sources); next step is feeding it OSV/malicious-package datasets via
-  `update` for version-aware compromise detection (e.g. `ua-parser-js`-style
-  hijacks).
+- **Supply-chain detection, dataset-driven** — ✅ v1 heuristics in
+  `exfil-scan::supply` (known-malware list, typosquats, install hooks,
+  insecure sources), plus ✅ version-aware matching in `exfil-scan::vuln`:
+  lockfiles for six ecosystems against a local OSV.dev index (`osv://`
+  datasets), including OSV's malicious-package reports — which covers
+  `ua-parser-js`-style hijacks of specific versions. Next: more ecosystems
+  (Maven/Gradle, NuGet, Pub, Hex), OS packages in container images.
 - **Plugin orchestration** — evaluate a pipeline/DAG model where plugins
   declare inputs/outputs (bytes, AST, graph records) and the engine schedules
   them in dependency order; see discussion in session notes.
