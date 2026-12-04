@@ -470,7 +470,10 @@ mod tests {
     }
 
     /// Publish `datasets` (name → [(role, file, bytes)]) to `site`, signed.
-    fn publish(site: &Site, key: &str, datasets: &[(&str, Vec<(&str, &str, &[u8])>)]) {
+    /// A dataset to publish: its name and its (role, file name, bytes).
+    type Fixture<'a> = (&'a str, Vec<(&'a str, &'a str, &'a [u8])>);
+
+    fn publish(site: &Site, key: &str, datasets: &[Fixture<'_>]) {
         let mut manifest = Manifest {
             format: FORMAT,
             exfil: "0.0.2".into(),
