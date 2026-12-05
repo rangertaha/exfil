@@ -92,9 +92,12 @@ impl FromStr for Budget {
             return Err("empty budget".into());
         }
         let num = |v: &str| -> Result<f64, String> {
-            v.parse::<f64>().map_err(|_| {
-                format!("{s:?} is not a number with an optional s/m/h/%/kb/mb/gb suffix")
-            })
+            v.parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| {
+                    format!("{s:?} is not a number with an optional s/m/h/%/kb/mb/gb suffix")
+                })
         };
 
         // `90%c` / `90c` — confidence, distinguished from a plain `90%` file
@@ -115,7 +118,13 @@ impl FromStr for Budget {
         }
         for (suffix, mult) in [("gb", 1u64 << 30), ("mb", 1 << 20), ("kb", 1 << 10)] {
             if let Some(v) = raw.strip_suffix(suffix) {
-                return Ok(Budget::Bytes((num(v)?.max(0.0)) as u64 * mult));
+                // Multiply before converting, so `0.5gb` is half a gigabyte
+                // rather than zero.
+                let bytes = num(v)?.max(0.0) * mult as f64;
+                if bytes >= u64::MAX as f64 {
+                    return Err(format!("{s:?} is too large a size budget"));
+                }
+                return Ok(Budget::Bytes(bytes as u64));
             }
         }
         for (suffix, secs) in [("h", 3600.0), ("m", 60.0), ("s", 1.0)] {
@@ -124,7 +133,9 @@ impl FromStr for Budget {
                 if t <= 0.0 {
                     return Err("a time budget must be positive".into());
                 }
-                return Ok(Budget::Time(Duration::from_secs_f64(t * secs)));
+                return Duration::try_from_secs_f64(t * secs)
+                    .map(Budget::Time)
+                    .map_err(|_| format!("{s:?} is too long a time budget"));
             }
         }
         let n = num(&raw)?;
@@ -339,6 +350,22 @@ pub fn value(score: f64, size: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fractional_size_budget_is_not_rounded_to_zero() {
+        assert_eq!("0.5gb".parse(), Ok(Budget::Bytes(1 << 29)));
+        assert_eq!("1.5kb".parse(), Ok(Budget::Bytes(1536)));
+    }
+
+    #[test]
+    fn an_out_of_range_budget_is_an_error_not_a_panic() {
+        assert!("1e300h".parse::<Budget>().is_err());
+        assert!("infs".parse::<Budget>().is_err());
+        assert!("nanm".parse::<Budget>().is_err());
+        assert!("nangb".parse::<Budget>().is_err());
+        assert!("infgb".parse::<Budget>().is_err());
+        assert!("nan".parse::<Budget>().is_err());
+    }
 
     #[test]
     fn parses_every_suffix() {

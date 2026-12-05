@@ -327,7 +327,18 @@ impl Pipeline {
                 continue; // an upstream task didn't apply; nothing to feed this
             };
             let started = std::time::Instant::now();
-            let produced = task.run(path, input);
+            // A parser bug on one file must not end the scan, or the MCP
+            // server running it: a panic is that task's error on this file.
+            let produced =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task.run(path, input)))
+                    .unwrap_or_else(|payload| {
+                        let why = payload
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| payload.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "unknown cause".into());
+                        Err(anyhow::anyhow!("panicked: {why}"))
+                    });
             stat.nanos.fetch_add(
                 started.elapsed().as_nanos() as u64,
                 std::sync::atomic::Ordering::Relaxed,
@@ -495,6 +506,41 @@ mod tests {
                 .unwrap()
                 .calls,
             3
+        );
+    }
+
+    struct Panicking;
+    impl FileTask for Panicking {
+        fn name(&self) -> &str {
+            "panicking"
+        }
+        fn needs(&self) -> ArtifactKind {
+            ArtifactKind::Bytes
+        }
+        fn provides(&self) -> ArtifactKind {
+            ArtifactKind::Matches
+        }
+        fn run(&self, _p: &Path, _i: &Artifact) -> Result<Artifact> {
+            panic!("parser bug")
+        }
+    }
+
+    /// A task that panics on one file is that file's error, not the end of
+    /// the scan: the other tasks' results are kept.
+    #[test]
+    fn a_panicking_task_is_an_error_not_a_crash() {
+        let pipeline = Pipeline::new(vec![
+            Box::new(Panicking),
+            task("regex", ArtifactKind::Bytes, ArtifactKind::Matches),
+        ])
+        .unwrap();
+        let out = pipeline.run_file(Path::new("a.py"), b"x".to_vec()).unwrap();
+        assert_eq!(out.matches.len(), 1, "the other task's match is kept");
+        assert_eq!(out.errors.len(), 1);
+        let msg = format!("{:#}", out.errors[0]);
+        assert!(
+            msg.contains("panicking") && msg.contains("parser bug"),
+            "{msg}"
         );
     }
 
