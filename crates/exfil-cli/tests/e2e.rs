@@ -580,6 +580,7 @@ fn mcp_plugin_settings_validate_and_can_be_undone() {
     ));
     // Out of range is refused, not stored and then quietly ignored on read.
     assert!(replies[0].contains("out of range"), "{}", replies[0]);
+    assert!(replies[0].contains(r#""field":"value""#), "{}", replies[0]);
     assert!(replies[1].contains("200"), "{}", replies[1]);
 
     // The CLI sees exactly what the agent wrote.

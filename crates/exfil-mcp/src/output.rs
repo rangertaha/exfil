@@ -774,6 +774,72 @@ pub struct ModelsResult {
     pub models: Vec<String>,
 }
 
+/// One dataset `pull` tried.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PulledOut {
+    /// The reference (or dataset) pulled.
+    pub reference: String,
+    /// Whether it was pulled.
+    pub ok: bool,
+    /// What happened, or why it failed.
+    pub message: String,
+}
+
+/// `pull`: one entry per dataset tried. One failing does not fail the others.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PullResult {
+    /// Every dataset tried, in order.
+    pub datasets: Vec<PulledOut>,
+}
+
+/// What a change did.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeResult {
+    /// Whether anything was stored.
+    pub changed: bool,
+    /// What happened, in a sentence.
+    pub message: String,
+}
+
+/// What a pass over the stored findings did.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CountResult {
+    /// Whether any record was written.
+    pub changed: bool,
+    /// How many findings it wrote to.
+    pub count: u64,
+    /// What happened, in a sentence.
+    pub message: String,
+}
+
+/// `check_dns` and `check_whois`: the domains flagged, each now a finding.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FlaggedResult {
+    /// The flagged domains.
+    pub flagged: Vec<String>,
+    /// What happened, in a sentence.
+    pub message: String,
+}
+
+/// `gc`: what garbage collection removed.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GcResult {
+    /// Whether anything was removed.
+    pub changed: bool,
+    /// Old scans removed.
+    pub scans: u64,
+    /// Stale files removed.
+    pub files: u64,
+    /// Findings removed.
+    pub findings: u64,
+}
+
 /// How much of the target a scan examined.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

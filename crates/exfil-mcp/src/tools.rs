@@ -11,7 +11,7 @@
 
 use serde_json::{json, Value};
 
-use crate::error::ToolError;
+use crate::error::{ErrorKind, ToolError};
 use crate::ops::{self, Ctx};
 use exfil_remote::target::Options;
 
@@ -770,20 +770,10 @@ pub fn validate(tool: &str, args: &Value) -> Result<Value, ToolError> {
     Ok(Value::Object(out))
 }
 
-/// What a tool returns: typed data (sent as `structuredContent`, with the same
-/// JSON as text), or text for a tool not yet converted.
-#[derive(Debug)]
-pub enum ToolOutput {
-    /// Text, for a tool with no `outputSchema` yet.
-    Text(String),
-    /// Data conforming to the tool's `outputSchema`.
-    Data(Value),
-}
-
-/// A typed op's result as [`ToolOutput::Data`].
-fn data<T: serde::Serialize>(r: Result<T, ToolError>) -> Result<ToolOutput, ToolError> {
-    let value = serde_json::to_value(r?).map_err(|e| ToolError::from(anyhow::Error::from(e)))?;
-    Ok(ToolOutput::Data(value))
+/// A typed op's result as the JSON sent as `structuredContent` (and, verbatim,
+/// as the text block).
+fn data<T: serde::Serialize>(r: Result<T, ToolError>) -> Result<Value, ToolError> {
+    serde_json::to_value(r?).map_err(|e| ToolError::from(anyhow::Error::from(e)))
 }
 
 /// The `outputSchema` of a tool that returns typed data.
@@ -813,6 +803,12 @@ pub fn output_schema(tool: &str) -> Option<Value> {
         "model_eval" => schema_for::<EvalResult>(),
         "model_get" => schema_for::<ModelResult>(),
         "model_list" => schema_for::<ModelsResult>(),
+        "pull" => schema_for::<PullResult>(),
+        "feed_add" | "plugin_set" => schema_for::<ChangeResult>(),
+        "feed_rm" | "dataset_rm" | "plugin_remove" | "clean" => schema_for::<RemoveResult>(),
+        "normalize" | "annotate_cwe" => schema_for::<CountResult>(),
+        "check_dns" | "check_whois" => schema_for::<FlaggedResult>(),
+        "gc" => schema_for::<GcResult>(),
         _ => return None,
     })
 }
@@ -821,7 +817,7 @@ pub fn output_schema(tool: &str) -> Option<Value> {
 ///
 /// A bad `budget` is an `invalid_argument`; any other failure of a text tool
 /// is `failed`. Typed tools raise their own kinds.
-pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<ToolOutput, ToolError> {
+pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, ToolError> {
     let str_arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
     match name {
         "search" => {
@@ -863,18 +859,45 @@ pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<ToolOutput,
         "run_remove" => data(ops::run_remove(ctx, str_arg("name")).await),
         "model_list" => data(ops::model_list(ctx).await),
         "model_remove" => data(ops::model_remove(ctx, str_arg("name")).await),
-        _ => text_tool(ctx, name, args).await,
+        "pull" => {
+            let from_source = args
+                .get("from_source")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            data(ops::pull(ctx, str_arg("reference"), from_source).await)
+        }
+        "feed_add" => data(ops::feed_add(ctx, str_arg("name"), str_arg("url")).await),
+        "feed_rm" => data(ops::feed_rm(ctx, str_arg("name")).await),
+        "dataset_rm" => data(ops::dataset_rm(ctx, str_arg("name")).await),
+        "plugin_set" => {
+            data(ops::plugin_set(ctx, str_arg("plugin"), str_arg("key"), str_arg("value")).await)
+        }
+        "plugin_remove" => {
+            let key = str_arg("key");
+            data(ops::plugin_remove(ctx, str_arg("plugin"), (!key.is_empty()).then_some(key)).await)
+        }
+        "normalize" => data(ops::normalize(ctx).await),
+        "annotate_cwe" => data(ops::annotate_cwe(ctx).await),
+        "check_dns" => data(ops::check_dns(ctx).await),
+        "check_whois" => {
+            let days = args
+                .get("recent_days")
+                .and_then(Value::as_i64)
+                .unwrap_or(30);
+            data(ops::check_whois(ctx, days).await)
+        }
+        "gc" => data(ops::gc(ctx).await),
+        "clean" => data(ops::clean(ctx)),
+        other => Err(ToolError::new(
+            ErrorKind::Failed,
+            format!("tool {other:?} has no implementation"),
+        )),
     }
-}
-
-/// A tool that still returns text; any failure is `failed`.
-async fn text_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<ToolOutput, ToolError> {
-    Ok(ToolOutput::Text(run(ctx, name, args).await?))
 }
 
 /// `scan`, with its arguments turned into scan options. A bad `budget` is an
 /// `invalid_argument`.
-async fn scan_tool(ctx: &Ctx, args: &Value) -> Result<ToolOutput, ToolError> {
+async fn scan_tool(ctx: &Ctx, args: &Value) -> Result<Value, ToolError> {
     let text = |k: &str| {
         args.get(k)
             .and_then(Value::as_str)
@@ -924,62 +947,9 @@ async fn scan_tool(ctx: &Ctx, args: &Value) -> Result<ToolOutput, ToolError> {
     )
 }
 
-/// The tool itself.
-async fn run(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<String> {
-    let text = |k: &str| {
-        args.get(k)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
-    };
-
-    match name {
-        // Catalog maintenance.
-        "pull" => {
-            let from_source = args
-                .get("from_source")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            ops::pull(ctx, &text("reference"), from_source).await
-        }
-        "feed_add" => ops::feed_add(ctx, &text("name"), &text("url")).await,
-        "feed_rm" => ops::feed_rm(ctx, &text("name")).await,
-        "dataset_rm" => ops::dataset_rm(ctx, &text("name")).await,
-        "plugin_set" => ops::plugin_set(ctx, &text("plugin"), &text("key"), &text("value")).await,
-        "plugin_remove" => {
-            let key = text("key");
-            ops::plugin_remove(
-                ctx,
-                &text("plugin"),
-                (!key.is_empty()).then_some(key.as_str()),
-            )
-            .await
-        }
-
-        // Post-scan passes.
-        "normalize" => ops::normalize(ctx).await,
-        "annotate_cwe" => ops::annotate_cwe(ctx).await,
-        "check_dns" => ops::check_dns(ctx).await,
-        "check_whois" => {
-            let days = args
-                .get("recent_days")
-                .and_then(Value::as_i64)
-                .unwrap_or(30);
-            ops::check_whois(ctx, days).await
-        }
-
-        // Store maintenance.
-        "gc" => ops::gc(ctx).await,
-        "clean" => ops::clean(ctx),
-
-        other => anyhow::bail!("unknown tool {other:?}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ErrorKind;
 
     #[test]
     fn every_tool_is_dispatchable_and_tagged() {
