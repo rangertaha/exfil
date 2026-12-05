@@ -326,6 +326,19 @@ fn mcp_legacy_and_modern_sessions() {
         "path"
     );
 
+    // A finding's id from search is what get takes.
+    let id = legacy[3]["result"]["structuredContent"]["findings"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{}", legacy[3]))
+        .to_string();
+    let got = session(&[call(1, "get", json!({"id": id}))]);
+    assert_eq!(
+        got[0]["result"]["structuredContent"]["id"],
+        json!(id),
+        "{}",
+        got[0]
+    );
+
     // Modern: discover → a call carrying its version and capabilities → a
     // version this server does not speak.
     let meta = |v: &str| {
