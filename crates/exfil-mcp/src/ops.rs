@@ -1,7 +1,7 @@
 //! The operations behind the MCP tools.
 //!
 //! Each function here is one thing an agent can ask exfil to do, returning the
-//! text the agent sees. They are deliberately the *same* library calls the CLI
+//! typed result the agent sees as `structuredContent` (or a typed error). They are deliberately the *same* library calls the CLI
 //! makes — shared store opening and pipeline building come from
 //! [`exfil_engine::setup`], and scan-target dispatch from
 //! [`exfil_remote::target`] — so an agent-run scan applies exactly the ruleset
@@ -27,12 +27,12 @@ use exfil_store::Store;
 use crate::error::{ErrorKind, ToolError};
 use crate::output::{
     decode_cursor, encode_cursor, mask_secrets, severity_word, withheld_snippet, withhold_value,
-    AnalyzeResult, BySeverity, ComponentOut, ConfigResult, Coverage, CweResult, DatasetOut,
-    DatasetsResult, EvalPointOut, EvalResult, ExportResult, FeedOut, FeedsResult, Finding,
-    GetResult, GraphResult, ModelResult, ModelsResult, NeighborOut, NeighborsResult,
-    PluginSettingsResult, RemoveResult, RuleOut, RulesResult, RunOut, RunsResult, ScanResult,
-    ScoreResult, SearchResult, SettingOut, SourceOut, SourcesResult, StatsResult, TrainResult,
-    Warning,
+    AnalyzeResult, BySeverity, ChangeResult, ComponentOut, ConfigResult, CountResult, Coverage,
+    CweResult, DatasetOut, DatasetsResult, EvalPointOut, EvalResult, ExportResult, FeedOut,
+    FeedsResult, Finding, FlaggedResult, GcResult, GetResult, GraphResult, ModelResult,
+    ModelsResult, NeighborOut, NeighborsResult, PluginSettingsResult, PullResult, PulledOut,
+    RemoveResult, RuleOut, RulesResult, RunOut, RunsResult, ScanResult, ScoreResult, SearchResult,
+    SettingOut, SourceOut, SourcesResult, StatsResult, TrainResult, Warning,
 };
 use serde_json::Value;
 
@@ -820,16 +820,18 @@ pub async fn model_status(ctx: &Ctx) -> std::result::Result<ModelResult, ToolErr
 // ── Catalog maintenance ──────────────────────────────────────────────────────
 
 /// Download a dataset into the catalog: a specific reference, or every
-/// configured `[[update]]` entry when none is given.
-pub async fn pull(ctx: &Ctx, reference: &str, from_source: bool) -> Result<String> {
+/// configured `[[update]]` entry when none is given. Each is reported on its
+/// own; one failing does not fail the call.
+pub async fn pull(
+    ctx: &Ctx,
+    reference: &str,
+    from_source: bool,
+) -> std::result::Result<PullResult, ToolError> {
     let origin = if from_source {
         exfil_engine::datasets::Origin::Source
     } else {
         exfil_engine::datasets::Origin::Published
     };
-    let catalog = ctx.catalog().await?;
-    let registry = exfil_source::Registry::new();
-
     let refs: Vec<(String, String)> = if reference.is_empty() {
         exfil_config::load(ctx.config())?
             .update
@@ -840,119 +842,188 @@ pub async fn pull(ctx: &Ctx, reference: &str, from_source: bool) -> Result<Strin
         vec![(reference.to_string(), reference.to_string())]
     };
     if refs.is_empty() {
-        return Ok("nothing to pull (no reference and no [[update]] entries configured)".into());
+        return Err(ToolError::new(
+            ErrorKind::NotReady,
+            "nothing to pull: no reference and no [[update]] entries configured",
+        )
+        .with_hint("pass reference, or add [[update]] entries to the config"));
     }
+    let catalog = ctx.catalog().await?;
+    let registry = exfil_source::Registry::new();
 
-    let mut out = String::new();
+    let mut datasets = Vec::new();
+    let mut push = |reference: &str, ok: bool, message: String| {
+        datasets.push(PulledOut {
+            reference: reference.to_string(),
+            ok,
+            message,
+        })
+    };
     for (name, reference) in refs {
         if exfil_engine::datasets::is_builtin_dataset(&reference) {
             match exfil_engine::datasets::update(&reference, origin, &catalog, ctx.config()).await {
                 Ok(outcomes) => {
                     for o in outcomes {
-                        out.push_str(&o.line);
-                        out.push('\n');
+                        push(&o.reference, o.ok, o.line);
                     }
                 }
-                Err(e) => out.push_str(&format!("{e:#}\n")),
+                Err(e) => push(&reference, false, format!("{e:#}")),
             }
             continue;
         }
         if let Some(which) = reference.strip_prefix("browser://") {
             match exfil_remote::browser::install_named(which).await {
-                Ok(got) => out.push_str(&format!(
-                    "headless Chrome {} at {}\n",
-                    got.version,
-                    got.path.display()
-                )),
-                Err(e) => out.push_str(&format!("failed to pull {reference}: {e:#}\n")),
+                Ok(got) => push(
+                    &reference,
+                    true,
+                    format!("headless Chrome {} at {}", got.version, got.path.display()),
+                ),
+                Err(e) => push(
+                    &reference,
+                    false,
+                    format!("failed to pull {reference}: {e:#}"),
+                ),
             }
             continue;
         }
         match registry.fetch(&reference).await {
-            Ok(dataset) => {
-                let n = catalog.upsert_dataset(&dataset).await?;
-                out.push_str(&format!(
-                    "pulled {:?} ({n} rules) from {reference}\n",
-                    dataset.name
-                ));
-            }
-            Err(e) => out.push_str(&format!(
-                "failed to pull {name:?} from {reference}: {e:#}\n"
-            )),
+            Ok(dataset) => match catalog.upsert_dataset(&dataset).await {
+                Ok(n) => push(
+                    &reference,
+                    true,
+                    format!("pulled {:?} ({n} rules) from {reference}", dataset.name),
+                ),
+                Err(e) => push(&reference, false, format!("{e:#}")),
+            },
+            Err(e) => push(
+                &reference,
+                false,
+                format!("failed to pull {name:?} from {reference}: {e:#}"),
+            ),
         }
     }
-    Ok(out)
+    Ok(PullResult { datasets })
 }
 
 /// Add or update a URL feed.
-pub async fn feed_add(ctx: &Ctx, name: &str, url: &str) -> Result<String> {
+pub async fn feed_add(
+    ctx: &Ctx,
+    name: &str,
+    url: &str,
+) -> std::result::Result<ChangeResult, ToolError> {
     ctx.catalog().await?.upsert_feed(name, url).await?;
-    Ok(format!("feed {name:?} -> {url}"))
+    Ok(ChangeResult {
+        changed: true,
+        message: format!("feed {name:?} -> {url}"),
+    })
+}
+
+/// A [`RemoveResult`] for a removal of one named thing.
+fn removed_one(removed: bool, what: &str, name: &str) -> RemoveResult {
+    RemoveResult {
+        changed: removed,
+        removed: u64::from(removed),
+        message: if removed {
+            format!("removed {what} {name:?}")
+        } else {
+            format!("no {what} {name:?}")
+        },
+    }
 }
 
 /// Remove a URL feed.
-pub async fn feed_rm(ctx: &Ctx, name: &str) -> Result<String> {
+pub async fn feed_rm(ctx: &Ctx, name: &str) -> std::result::Result<RemoveResult, ToolError> {
     let removed = ctx.catalog().await?.remove_feed(name).await?;
-    Ok(if removed {
-        format!("removed feed {name:?}")
-    } else {
-        format!("no feed {name:?}")
-    })
+    Ok(removed_one(removed, "feed", name))
 }
 
 /// Remove a dataset and its rules from the catalog.
-pub async fn dataset_rm(ctx: &Ctx, name: &str) -> Result<String> {
+pub async fn dataset_rm(ctx: &Ctx, name: &str) -> std::result::Result<RemoveResult, ToolError> {
     let removed = ctx.catalog().await?.remove_dataset(name).await?;
-    Ok(if removed {
-        format!("removed dataset {name:?}")
-    } else {
-        format!("no dataset {name:?}")
-    })
+    Ok(removed_one(removed, "dataset", name))
+}
+
+/// `invalid_argument` on `plugin` unless it names a plugin with settings.
+fn known_plugin(plugin: &str) -> std::result::Result<(), ToolError> {
+    if exfil_remote::PLUGIN_SCHEMAS
+        .iter()
+        .any(|p| p.name == plugin)
+    {
+        return Ok(());
+    }
+    let names: Vec<&str> = exfil_remote::PLUGIN_SCHEMAS
+        .iter()
+        .map(|p| p.name)
+        .collect();
+    Err(ToolError::invalid(
+        "plugin",
+        format!(
+            "unknown plugin {plugin:?}; plugins with settings: {}",
+            names.join(", ")
+        ),
+    ))
 }
 
 /// Store a per-plugin setting override in the catalog.
-pub async fn plugin_set(ctx: &Ctx, plugin: &str, key: &str, value: &str) -> Result<String> {
+pub async fn plugin_set(
+    ctx: &Ctx,
+    plugin: &str,
+    key: &str,
+    value: &str,
+) -> std::result::Result<ChangeResult, ToolError> {
     // Validate against the plugin's own schema first. An override that fails
     // validation is ignored when the setting is read, so storing it unchecked
     // reports success for a change that never takes effect.
+    known_plugin(plugin)?;
     let Some((_, field)) = exfil_remote::find_plugin_field(plugin, key) else {
-        anyhow::bail!("unknown setting {plugin}.{key}");
+        return Err(
+            ToolError::invalid("key", format!("unknown setting {plugin}.{key}"))
+                .with_hint(format!("call plugin_settings with plugin {plugin:?}")),
+        );
     };
-    let normalized = field
-        .validate(value)
-        .map_err(|e| anyhow::anyhow!("invalid value for {plugin}.{key}: {e}"))?;
+    let normalized = field.validate(value).map_err(|e| {
+        ToolError::invalid("value", format!("invalid value for {plugin}.{key}: {e}"))
+    })?;
     ctx.catalog()
         .await?
         .set_plugin_setting(plugin, key, &normalized)
         .await?;
-    Ok(format!("{plugin}.{key} = {normalized}"))
+    Ok(ChangeResult {
+        changed: true,
+        message: format!("{plugin}.{key} = {normalized}"),
+    })
 }
 
 /// Drop a stored plugin override, restoring the config file's value or the
 /// built-in default. With no key, drops every override on the plugin.
-pub async fn plugin_remove(ctx: &Ctx, plugin: &str, key: Option<&str>) -> Result<String> {
-    if exfil_remote::PLUGIN_SCHEMAS
-        .iter()
-        .all(|p| p.name != plugin)
-    {
-        anyhow::bail!("unknown plugin {plugin:?}");
-    }
+pub async fn plugin_remove(
+    ctx: &Ctx,
+    plugin: &str,
+    key: Option<&str>,
+) -> std::result::Result<RemoveResult, ToolError> {
+    known_plugin(plugin)?;
     let n = ctx
         .catalog()
         .await?
         .remove_plugin_setting(plugin, key)
         .await?;
-    Ok(match (n, key) {
-        (0, Some(k)) => format!("no override on {plugin}.{k}\n"),
-        (0, None) => format!("no overrides on {plugin}\n"),
-        (n, _) => format!("removed {n} override(s); {plugin} now uses its config/default values\n"),
+    Ok(RemoveResult {
+        changed: n > 0,
+        removed: n as u64,
+        message: match (n, key) {
+            (0, Some(k)) => format!("no override on {plugin}.{k}"),
+            (0, None) => format!("no overrides on {plugin}"),
+            (n, _) => {
+                format!("removed {n} override(s); {plugin} now uses its config/default values")
+            }
+        },
     })
 }
 
 // ── Post-scan passes ─────────────────────────────────────────────────────────
 
 /// Normalize stored findings into CIM events for cross-source correlation.
-pub async fn normalize(ctx: &Ctx) -> Result<String> {
+pub async fn normalize(ctx: &Ctx) -> std::result::Result<CountResult, ToolError> {
     let store = ctx.findings().await?;
     let findings = store.findings_with_ids("").await?;
     for (fid, m) in &findings {
@@ -960,21 +1031,26 @@ pub async fn normalize(ctx: &Ctx) -> Result<String> {
         let value = serde_json::to_value(&event).unwrap_or_default();
         store.upsert_event(fid, &value).await?;
     }
-    let mut out = format!("normalized {} finding(s) into CIM events\n", findings.len());
+    let mut message = format!("normalized {} finding(s) into CIM events", findings.len());
     for (category, n) in store.event_summary().await? {
-        out.push_str(&format!("  {category:<16} {n}\n"));
+        message.push_str(&format!("; {category} {n}"));
     }
-    Ok(out)
+    Ok(CountResult {
+        changed: !findings.is_empty(),
+        count: findings.len() as u64,
+        message,
+    })
 }
 
 /// Annotate findings with authoritative CWE names from a pulled MITRE catalog.
-pub async fn annotate_cwe(ctx: &Ctx) -> Result<String> {
+pub async fn annotate_cwe(ctx: &Ctx) -> std::result::Result<CountResult, ToolError> {
     let findings = ctx.findings().await?;
     let catalog = ctx.catalog().await?.cwe_catalog().await?;
     if catalog.is_empty() {
-        return Ok("no CWE catalog pulled (pull mitre://cwe first)".into());
+        return Err(ToolError::new(ErrorKind::NotReady, "no CWE catalog pulled")
+            .with_hint("call pull with reference mitre://cwe"));
     }
-    let mut annotated = 0;
+    let mut annotated = 0u64;
     for (fid, m) in findings.findings_with_ids("").await? {
         if let Some(entry) = m.cwe.as_deref().and_then(|id| catalog.get(id)) {
             findings
@@ -983,17 +1059,19 @@ pub async fn annotate_cwe(ctx: &Ctx) -> Result<String> {
             annotated += 1;
         }
     }
-    Ok(format!(
-        "annotated {annotated} finding(s) with CWE names from the MITRE catalog"
-    ))
+    Ok(CountResult {
+        changed: annotated > 0,
+        count: annotated,
+        message: format!("annotated {annotated} finding(s) with CWE names from the MITRE catalog"),
+    })
 }
 
 /// Resolve every observed domain and flag those pointing at reserved addresses.
 /// Online: makes DNS queries.
-pub async fn check_dns(ctx: &Ctx) -> Result<String> {
+pub async fn check_dns(ctx: &Ctx) -> std::result::Result<FlaggedResult, ToolError> {
     let store = ctx.findings().await?;
     let domains = store.indicator_domains().await?;
-    let mut flagged = 0u64;
+    let mut flagged = Vec::new();
     for (hash, list) in domains {
         for domain in list {
             let d = domain.clone();
@@ -1004,20 +1082,26 @@ pub async fn check_dns(ctx: &Ctx) -> Result<String> {
                     .flatten();
             if let Some(m) = finding {
                 store.add_finding(&m, &hash).await?;
-                flagged += 1;
+                flagged.push(domain);
             }
         }
     }
-    Ok(format!("{flagged} domain(s) resolve to reserved addresses"))
+    Ok(FlaggedResult {
+        message: format!("{} domain(s) resolve to reserved addresses", flagged.len()),
+        flagged,
+    })
 }
 
 /// WHOIS-check every observed domain and flag newly-registered ones. Online:
 /// makes port-43 queries.
-pub async fn check_whois(ctx: &Ctx, recent_days: i64) -> Result<String> {
+pub async fn check_whois(
+    ctx: &Ctx,
+    recent_days: i64,
+) -> std::result::Result<FlaggedResult, ToolError> {
     let store = ctx.findings().await?;
     let domains = store.indicator_domains().await?;
     let today = exfil_scan::whois::today_epoch_days();
-    let mut flagged = 0u64;
+    let mut flagged = Vec::new();
     for (hash, list) in domains {
         for domain in list {
             let d = domain.clone();
@@ -1030,32 +1114,45 @@ pub async fn check_whois(ctx: &Ctx, recent_days: i64) -> Result<String> {
             .flatten();
             if let Some(m) = finding {
                 store.add_finding(&m, &hash).await?;
-                flagged += 1;
+                flagged.push(domain);
             }
         }
     }
-    Ok(format!("{flagged} newly-registered domain(s)"))
+    Ok(FlaggedResult {
+        message: format!("{} newly-registered domain(s)", flagged.len()),
+        flagged,
+    })
 }
 
 // ── Store maintenance ────────────────────────────────────────────────────────
 
 /// Garbage-collect records unreachable from the newest scan.
-pub async fn gc(ctx: &Ctx) -> Result<String> {
+pub async fn gc(ctx: &Ctx) -> std::result::Result<GcResult, ToolError> {
     let stats = ctx.findings().await?.gc().await?;
-    Ok(format!(
-        "gc: removed {} old scan(s), {} stale file(s), {} finding(s)",
-        stats.scans, stats.files, stats.findings
-    ))
+    Ok(GcResult {
+        changed: stats.scans + stats.files + stats.findings > 0,
+        scans: stats.scans as u64,
+        files: stats.files as u64,
+        findings: stats.findings as u64,
+    })
 }
 
 /// Delete the findings store directory. Destructive, and irreversible — the
 /// catalog (datasets, rules, CWE) lives elsewhere and is untouched.
-pub fn clean(ctx: &Ctx) -> Result<String> {
+pub fn clean(ctx: &Ctx) -> std::result::Result<RemoveResult, ToolError> {
+    let dir = ctx.store_dir.display();
     if !ctx.store_dir.exists() {
-        return Ok(format!("no store at {}", ctx.store_dir.display()));
+        return Ok(RemoveResult {
+            changed: false,
+            removed: 0,
+            message: format!("no store at {dir}"),
+        });
     }
     Store::release(&ctx.store_dir);
-    std::fs::remove_dir_all(&ctx.store_dir)
-        .with_context(|| format!("remove store {}", ctx.store_dir.display()))?;
-    Ok(format!("removed store {}", ctx.store_dir.display()))
+    std::fs::remove_dir_all(&ctx.store_dir).with_context(|| format!("remove store {dir}"))?;
+    Ok(RemoveResult {
+        changed: true,
+        removed: 1,
+        message: format!("removed store {dir}"),
+    })
 }

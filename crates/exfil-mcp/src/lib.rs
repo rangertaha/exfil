@@ -232,10 +232,7 @@ async fn call_tool(ctx: &Ctx, params: Option<&Value>) -> Result<Value, RpcError>
         Err(e) => return Ok(e.to_result()),
     };
     Ok(match tools::dispatch(ctx, name, &args).await {
-        Ok(tools::ToolOutput::Text(text)) => {
-            json!({ "content": [{ "type": "text", "text": text }] })
-        }
-        Ok(tools::ToolOutput::Data(data)) => json!({
+        Ok(data) => json!({
             "content": [{ "type": "text", "text": data.to_string() }],
             "structuredContent": data,
         }),
@@ -1131,6 +1128,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removals_are_idempotent() {
+        let (ctx, base) = ctx_with_finding().await;
+        // The catalog is the user's own: a name no one would choose, removed
+        // again below.
+        let feed = format!("exfil-test-feed-{}", std::process::id());
+        let r = call(
+            &ctx,
+            "feed_add",
+            json!({"name": feed, "url": "https://x.example"}),
+        )
+        .await;
+        assert_eq!(
+            r["result"]["structuredContent"]["changed"],
+            json!(true),
+            "{r}"
+        );
+        assert_conforms("feed_add", &r["result"]["structuredContent"]);
+        for expect in [true, false] {
+            let r = call(&ctx, "feed_rm", json!({"name": feed})).await;
+            let sc = &r["result"]["structuredContent"];
+            assert_eq!(sc["changed"], json!(expect), "{r}");
+            assert!(r["result"].get("isError").is_none(), "{r}");
+            assert_conforms("feed_rm", sc);
+        }
+        let r = call(&ctx, "dataset_rm", json!({"name": feed})).await;
+        assert_eq!(
+            r["result"]["structuredContent"]["changed"],
+            json!(false),
+            "{r}"
+        );
+        assert_conforms("dataset_rm", &r["result"]["structuredContent"]);
+        for expect in [1, 0] {
+            let r = call(&ctx, "clean", json!({})).await;
+            let sc = &r["result"]["structuredContent"];
+            assert_eq!(sc["removed"], json!(expect), "{r}");
+            assert_conforms("clean", sc);
+        }
+        assert!(!ctx.store_dir.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn plugin_set_names_the_bad_argument() {
+        let (ctx, base) = ctx_with_finding().await;
+        for (tool, args, field) in [
+            (
+                "plugin_set",
+                json!({"plugin": "web", "key": "nope", "value": "1"}),
+                "key",
+            ),
+            (
+                "plugin_set",
+                json!({"plugin": "nope", "key": "max-pages", "value": "1"}),
+                "plugin",
+            ),
+            (
+                "plugin_set",
+                json!({"plugin": "web", "key": "max-pages", "value": "99999"}),
+                "value",
+            ),
+            ("plugin_remove", json!({"plugin": "nope"}), "plugin"),
+        ] {
+            let r = call(&ctx, tool, args).await;
+            let sc = &r["result"]["structuredContent"];
+            assert_eq!(sc["error"]["kind"], "invalid_argument", "{r}");
+            assert_eq!(sc["error"]["field"], field, "{r}");
+            assert_conforms(tool, sc);
+        }
+        let r = call(
+            &ctx,
+            "plugin_set",
+            json!({"plugin": "web", "key": "max-pages", "value": "99999"}),
+        )
+        .await;
+        let msg = r["result"]["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap();
+        assert!(msg.contains("out of range"), "{msg}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn passes_report_counts() {
+        let (ctx, base) = ctx_with_finding().await;
+        let r = call(&ctx, "normalize", json!({})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["count"], json!(1), "{r}");
+        assert_eq!(sc["changed"], json!(true), "{r}");
+        assert_conforms("normalize", sc);
+        let r = call(&ctx, "gc", json!({})).await;
+        assert!(r["result"]["structuredContent"]["findings"].is_u64(), "{r}");
+        assert_conforms("gc", &r["result"]["structuredContent"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn pull_reports_per_dataset() {
+        let (ctx, base) = ctx_with_finding().await;
+        let r = call(&ctx, "pull", json!({"reference": "browser://firefox"})).await;
+        assert!(r["result"].get("isError").is_none(), "{r}");
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["datasets"][0]["reference"], "browser://firefox", "{r}");
+        assert_eq!(sc["datasets"][0]["ok"], json!(false), "{r}");
+        assert!(
+            sc["datasets"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("browser://chrome"),
+            "{r}"
+        );
+        assert_conforms("pull", sc);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn every_tool_publishes_an_output_schema() {
+        let defs = tools::definitions();
+        let tools = defs.as_array().unwrap();
+        assert_eq!(tools.len(), 36);
+        for t in tools {
+            assert_eq!(t["outputSchema"]["type"], "object", "{}", t["name"]);
+        }
+    }
+
+    #[tokio::test]
     async fn read_only_tools_over_the_wider_surface() {
         let (ctx, base) = ctx_with_finding().await;
 
@@ -1262,24 +1384,26 @@ mod tests {
         let (ctx, base) = ctx_with_finding().await;
 
         let norm = call(&ctx, "normalize", json!({})).await;
-        let text = norm["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("normalized 1 finding(s)"), "{text}");
+        let msg = norm["result"]["structuredContent"]["message"]
+            .as_str()
+            .unwrap();
+        assert!(msg.contains("normalized 1 finding(s)"), "{msg}");
 
         let gc = call(&ctx, "gc", json!({})).await;
-        let text = gc["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.starts_with("gc: removed"), "{text}");
+        assert!(gc["result"]["structuredContent"]["scans"].is_u64(), "{gc}");
 
         // clean deletes the store directory outright.
         assert!(ctx.store_dir.exists());
         let clean = call(&ctx, "clean", json!({})).await;
-        let text = clean["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.starts_with("removed store"), "{text}");
+        assert_eq!(clean["result"]["structuredContent"]["changed"], json!(true));
         assert!(!ctx.store_dir.exists());
 
         // A second clean is a no-op, not an error.
         let again = call(&ctx, "clean", json!({})).await;
-        let text = again["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.starts_with("no store at"), "{text}");
+        let msg = again["result"]["structuredContent"]["message"]
+            .as_str()
+            .unwrap();
+        assert!(msg.starts_with("no store at"), "{msg}");
 
         let _ = std::fs::remove_dir_all(&base);
     }
