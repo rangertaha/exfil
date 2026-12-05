@@ -89,7 +89,7 @@ pub fn templates() -> Value {
 
 /// The reply to `resources/read` of `uri`. An unknown URI, or one naming a
 /// record that does not exist, is invalid params.
-pub async fn read(ctx: &Ctx, uri: &str) -> Result<Value, RpcError> {
+pub(crate) async fn read(ctx: &Ctx, uri: &str) -> Result<Value, RpcError> {
     let unknown = || RpcError::new(INVALID_PARAMS, format!("unknown resource {uri}"));
     let contents =
         |mime: &str, text: String| json!([{ "uri": uri, "mimeType": mime, "text": text }]);
@@ -163,7 +163,7 @@ pub fn prompts() -> Value {
 }
 
 /// The reply to `prompts/get`: the named prompt filled with its argument.
-pub fn get_prompt(name: &str, args: &Value) -> Result<Value, RpcError> {
+pub(crate) fn get_prompt(name: &str, args: &Value) -> Result<Value, RpcError> {
     let arg = |key: &str| {
         args.get(key)
             .and_then(Value::as_str)
