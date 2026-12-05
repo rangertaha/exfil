@@ -141,7 +141,12 @@ pub async fn pull(
         );
     }
 
-    let config = client.blob_bytes(&config_digest).await?;
+    // The config's declared size, when the manifest gives one, bounds it.
+    let config_max = doc
+        .pointer("/config/size")
+        .and_then(Value::as_u64)
+        .map_or(MAX_CONFIG_BYTES, |n| n.min(MAX_CONFIG_BYTES));
+    let config = client.blob_bytes(&config_digest, config_max).await?;
     if sha256_of(&config) != config_digest {
         bail!("digest mismatch for image config {config_digest}");
     }
@@ -184,6 +189,13 @@ pub async fn pull(
         helper_used,
     })
 }
+
+/// The largest manifest or index read: registries cap them at 4 MiB.
+const MAX_MANIFEST_BYTES: u64 = 4 << 20;
+/// The largest auth-token reply read.
+const MAX_TOKEN_BYTES: u64 = 1 << 20;
+/// The largest image config read, whatever the manifest declares.
+const MAX_CONFIG_BYTES: u64 = 64 << 20;
 
 const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
 application/vnd.docker.distribution.manifest.list.v2+json, \
@@ -235,6 +247,9 @@ impl Client {
         let http = reqwest::Client::builder()
             .user_agent("exfil")
             .connect_timeout(std::time::Duration::from_secs(30))
+            // A registry that stops sending mid-body fails the pull instead
+            // of holding it forever.
+            .read_timeout(std::time::Duration::from_secs(120))
             .build()
             .context("build HTTP client")?;
         Ok(Client {
@@ -306,7 +321,8 @@ impl Client {
             .with_context(|| format!("GET {realm}"))?
             .error_for_status()
             .context("registry refused a token (check docker login)")?;
-        let v: Value = serde_json::from_slice(&resp.bytes().await?).context("token is not JSON")?;
+        let body = read_capped(resp, MAX_TOKEN_BYTES, "token").await?;
+        let v: Value = serde_json::from_slice(&body).context("token is not JSON")?;
         let token = v
             .get("token")
             .or_else(|| v.get("access_token"))
@@ -325,12 +341,17 @@ impl Client {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_string();
-        Ok((resp.bytes().await?.to_vec(), media))
+        Ok((
+            read_capped(resp, MAX_MANIFEST_BYTES, "manifest").await?,
+            media,
+        ))
     }
 
-    async fn blob_bytes(&mut self, digest: &str) -> Result<Vec<u8>> {
+    /// A small blob (the image config), read whole up to `max` bytes.
+    async fn blob_bytes(&mut self, digest: &str, max: u64) -> Result<Vec<u8>> {
         let url = format!("{}/blobs/{digest}", self.base);
-        Ok(self.get(&url, None).await?.bytes().await?.to_vec())
+        let resp = self.get(&url, None).await?;
+        read_capped(resp, max, "image config").await
     }
 
     /// The decompressed tar for layer `digest`, from the cache or downloaded
@@ -443,6 +464,22 @@ fn challenge_params(challenge: &str) -> Vec<(String, String)> {
     out
 }
 
+/// A response body, read in full unless it runs past `max` bytes.
+async fn read_capped(mut resp: reqwest::Response, max: u64, what: &str) -> Result<Vec<u8>> {
+    let over = || anyhow::anyhow!("registry {what} is over {} bytes", max);
+    if resp.content_length().is_some_and(|n| n > max) {
+        return Err(over());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.with_context(|| format!("read {what}"))? {
+        body.extend_from_slice(&chunk);
+        if body.len() as u64 > max {
+            return Err(over());
+        }
+    }
+    Ok(body)
+}
+
 /// The sum of the layers' declared sizes, saturating: the sizes are the
 /// registry's word, and a sum that wrapped would pass any limit.
 fn compressed_total(layers: &[(String, u64)]) -> u64 {
@@ -490,6 +527,30 @@ mod tests {
     fn declared_sizes_that_overflow_are_over_any_limit() {
         let layers = vec![("a".to_string(), u64::MAX), ("b".to_string(), 2)];
         assert_eq!(compressed_total(&layers), u64::MAX);
+    }
+
+    /// A body served without end (or far past what it should be) is cut
+    /// off at the cap rather than read into memory whole.
+    #[tokio::test]
+    async fn bodies_past_their_cap_are_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut c, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = c.read(&mut buf);
+            let _ = c.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+            let chunk = vec![b'a'; 64 * 1024];
+            for _ in 0..64 {
+                if c.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        let resp = reqwest::get(format!("http://{addr}/")).await.unwrap();
+        let err = read_capped(resp, 1 << 20, "manifest").await.unwrap_err();
+        assert!(err.to_string().contains("manifest"), "{err:#}");
     }
 
     #[tokio::test]
