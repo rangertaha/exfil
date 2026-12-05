@@ -449,8 +449,11 @@ fn hoist_imports(source: &str) -> String {
     out.join("\n")
 }
 
-/// The rules a module defines that report findings: Trivy runs the ones
-/// named `deny`, `warn` or `violation`, or starting with one of those.
+/// The rules a module defines that report findings: Trivy and conftest run
+/// the ones named `deny`, `warn` or `violation`, alone or with a `_<suffix>`
+/// (`deny_images`, `warn_latest`). A name that merely begins with one of
+/// those words (`warning`, `denylist`) is a different rule and is left out,
+/// so its value is not mistaken for a finding.
 fn report_rules(source: &str) -> Vec<String> {
     source
         .lines()
@@ -461,7 +464,12 @@ fn report_rules(source: &str) -> Vec<String> {
             let ident = &line[..end];
             ["deny", "warn", "violation"]
                 .iter()
-                .any(|p| ident.starts_with(p))
+                .any(|base| {
+                    ident == *base
+                        || ident
+                            .strip_prefix(base)
+                            .is_some_and(|rest| rest.starts_with('_'))
+                })
                 .then(|| ident.to_string())
         })
         .collect()
@@ -876,6 +884,26 @@ deny contains res if {
             assert_eq!(snippets, ["theirs"], "{id}: {found:?}");
             assert_eq!(found[0].rule, format!("misconfig:{id}"));
         }
+    }
+
+    /// A rule whose name merely begins with "warn"/"deny" (a helper like
+    /// `warning`) is not a report rule, so its value is not reported.
+    #[test]
+    fn a_rule_named_like_a_report_rule_is_not_one() {
+        let policy = Policy {
+            path: "w.rego".into(),
+            source: "package user.kubernetes.W1\nimport rego.v1\nwarning := \"be careful\"\ndenylist := [\"x\"]\ndeny contains \"real\" if input.kind == \"Pod\"\nwarn_latest contains \"old\" if input.kind == \"Pod\"\n".into(),
+        };
+        let s = RegoScanner::new(&[policy]).unwrap();
+        let found = scan(&s, "pod.yaml", PRIVILEGED);
+        let mut msgs: Vec<&str> = found
+            .iter()
+            .filter(|m| m.rule == "misconfig:W1")
+            .map(|m| m.snippet.as_str())
+            .collect();
+        msgs.sort_unstable();
+        // `deny` and `warn_latest` report; `warning`/`denylist` do not.
+        assert_eq!(msgs, ["old", "real"], "{found:#?}");
     }
 
     #[test]
