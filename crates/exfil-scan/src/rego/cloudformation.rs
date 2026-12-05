@@ -195,8 +195,10 @@ fn resolve_intrinsic(
 /// `Fn::Sub`: substitute the `${Name}` placeholders a parameter (or the
 /// function's own variable map) resolves. `${!Name}` is an escaped literal
 /// `${Name}`. A placeholder that stays unknown (a resource attribute, a
-/// pseudo-parameter) is left in place. `None` when nothing could be
-/// substituted, so the whole `Fn::Sub` stays unresolved text.
+/// pseudo-parameter) is left in place, so the known parts of the string
+/// survive even when nothing resolves (`arn:${AWS::Region}:…` keeps its
+/// literal text). `None` only when the argument is not a well-formed `Sub`,
+/// so that form stays unresolved text.
 fn resolve_sub(arg: &Json, params: &Map<String, Json>, mappings: &Json) -> Option<Json> {
     let (template, locals) = match arg {
         Json::String(s) => (s.as_str(), Map::new()),
@@ -211,7 +213,6 @@ fn resolve_sub(arg: &Json, params: &Map<String, Json>, mappings: &Json) -> Optio
     };
     let mut out = String::new();
     let mut rest = template;
-    let mut substituted = false;
     while let Some(start) = rest.find("${") {
         out.push_str(&rest[..start]);
         rest = &rest[start + 2..];
@@ -222,13 +223,12 @@ fn resolve_sub(arg: &Json, params: &Map<String, Json>, mappings: &Json) -> Optio
         let name = &rest[..end];
         rest = &rest[end + 1..];
         if let Some(literal) = name.strip_prefix('!') {
+            // `${!X}` is an escaped literal `${X}`.
             out.push_str("${");
             out.push_str(literal);
             out.push('}');
-            substituted = true;
         } else if let Some(v) = locals.get(name).or_else(|| params.get(name)) {
             out.push_str(&scalar(v));
-            substituted = true;
         } else {
             out.push_str("${");
             out.push_str(name);
@@ -236,7 +236,7 @@ fn resolve_sub(arg: &Json, params: &Map<String, Json>, mappings: &Json) -> Optio
         }
     }
     out.push_str(rest);
-    substituted.then(|| json!(out))
+    Some(json!(out))
 }
 
 /// Render every intrinsic left unresolved as text, so a check sees the same
@@ -278,13 +278,13 @@ fn scalar(v: &Json) -> String {
 /// Add `__defsec_metadata` with the source line of each resource's logical
 /// ID.
 fn stamp_lines(value: &mut Json, text: &str) {
-    let lines = line_of(text);
+    let ids = resource_lines(text);
     if let Some(resources) = value.get_mut("Resources").and_then(Json::as_object_mut) {
         for (id, resource) in resources.iter_mut() {
             let Some(obj) = resource.as_object_mut() else {
                 continue;
             };
-            let line = lines(id).unwrap_or(0);
+            let line = ids.get(id.as_str()).copied().unwrap_or(0);
             obj.insert(
                 "__defsec_metadata".into(),
                 json!({"startline": line, "endline": line}),
@@ -293,19 +293,61 @@ fn stamp_lines(value: &mut Json, text: &str) {
     }
 }
 
-/// A finder for the 1-based line a top-level key is declared on: the first
-/// line whose only content before the colon is that key (`  Id:` in YAML,
-/// `"Id":` in JSON).
-fn line_of(text: &str) -> impl Fn(&str) -> Option<u32> + '_ {
-    move |name: &str| {
-        text.lines().enumerate().find_map(|(i, line)| {
-            let t = line.trim_start();
-            let t = t.strip_prefix('"').unwrap_or(t);
-            let rest = t.strip_prefix(name)?;
-            let rest = rest.strip_prefix('"').unwrap_or(rest);
-            rest.trim_start().starts_with(':').then_some(i as u32 + 1)
-        })
+/// The 1-based line each resource's logical ID is declared on, found in the
+/// source. The search is scoped to the `Resources` section and to the exact
+/// indentation of its direct children, so a property or a parameter that
+/// happens to share a resource's name is not mistaken for the resource. Best
+/// effort: a minified single-line template, or one indented in a way this
+/// does not follow, leaves a resource without a line (0).
+fn resource_lines(text: &str) -> std::collections::HashMap<String, u32> {
+    let mut out = std::collections::HashMap::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let is_skippable = |l: &str| {
+        let t = l.trim();
+        t.is_empty() || t.starts_with('#')
+    };
+    // The `Resources` section header (`Resources:` in YAML, `"Resources":` in
+    // JSON), then the indentation its direct children sit at.
+    let Some(res) = lines.iter().position(|l| {
+        let t = l.trim_start();
+        t.starts_with("Resources:") || t.starts_with("\"Resources\"")
+    }) else {
+        return out;
+    };
+    let section_indent = indent(lines[res]);
+    let Some(child_indent) = lines[res + 1..]
+        .iter()
+        .find(|l| !is_skippable(l) && indent(l) > section_indent)
+        .map(|l| indent(l))
+    else {
+        return out;
+    };
+    for (off, line) in lines[res + 1..].iter().enumerate() {
+        if is_skippable(line) {
+            continue;
+        }
+        let ind = indent(line);
+        if ind <= section_indent {
+            break; // left the Resources section
+        }
+        if ind != child_indent {
+            continue; // a deeper property, not a logical ID
+        }
+        let t = line.trim_start();
+        if t.starts_with('-') {
+            continue;
+        }
+        let t = t.strip_prefix('"').unwrap_or(t);
+        if let Some(end) = t.find(['"', ':']) {
+            let id = &t[..end];
+            if !id.is_empty() {
+                out.entry(id.to_string())
+                    .or_insert((res + 1 + off) as u32 + 1);
+            }
+        }
     }
+    out
 }
 
 #[cfg(test)]
@@ -431,6 +473,28 @@ Resources:
         );
         // The function's own variable map wins; ${B} stays.
         assert_eq!(v["Resources"]["B"]["Properties"]["Other"], "x-${B}");
+    }
+
+    #[test]
+    fn sub_keeps_its_literal_text_when_nothing_resolves() {
+        let text = "Resources:\n  B:\n    Type: AWS::S3::Bucket\n    Properties:\n      BucketName: !Sub \"arn:aws:s3:::${AWS::Region}-logs\"\n      Static: !Sub \"just-text\"\n";
+        let v = input(text).unwrap();
+        // The literal parts survive; the pseudo-parameter is left in place.
+        assert_eq!(
+            v["Resources"]["B"]["Properties"]["BucketName"],
+            "arn:aws:s3:::${AWS::Region}-logs"
+        );
+        // A Sub with no placeholders is just its string.
+        assert_eq!(v["Resources"]["B"]["Properties"]["Static"], "just-text");
+    }
+
+    #[test]
+    fn a_resource_line_is_the_logical_id_not_a_property_of_the_same_name() {
+        let text = "Resources:\n  Thing:\n    Type: AWS::IAM::Role\n    Properties:\n      Policy: arn:aws:iam::x\n  Policy:\n    Type: AWS::IAM::ManagedPolicy\n    Properties:\n      PolicyDocument:\n        Statement: []\n";
+        let v = input(text).unwrap();
+        // The "Policy" resource is on line 6, not the "Policy:" property on line 5.
+        assert_eq!(v["Resources"]["Policy"]["__defsec_metadata"]["startline"], 6);
+        assert_eq!(v["Resources"]["Thing"]["__defsec_metadata"]["startline"], 2);
     }
 
     #[test]
