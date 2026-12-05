@@ -17,6 +17,8 @@ use exfil_core::{Match, Severity, Snippet};
 
 /// Connect timeout / read timeout for a WHOIS query.
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// The most of a WHOIS reply read. Real replies are a few KiB.
+const MAX_REPLY_BYTES: u64 = 1 << 20;
 /// Default "newly registered" threshold in days.
 pub const DEFAULT_RECENT_DAYS: i64 = 30;
 
@@ -37,9 +39,11 @@ fn query_addr(addr: std::net::SocketAddr, domain: &str) -> anyhow::Result<String
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     stream.write_all(format!("{domain}\r\n").as_bytes())?;
-    let mut out = String::new();
-    stream.read_to_string(&mut out)?;
-    Ok(out)
+    // Capped, because a server that never stops sending defeats the read
+    // timeout; lossy, because some registries reply in Latin-1.
+    let mut out = Vec::new();
+    stream.take(MAX_REPLY_BYTES).read_to_end(&mut out)?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// The WHOIS server for a domain's TLD, from the IANA referral. Falls back to
@@ -143,6 +147,27 @@ pub fn check(whois: &str, domain: &str, today: i64, recent_days: i64, path: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A WHOIS reply is read up to a cap, whatever its encoding: a server
+    /// that never stops sending cannot exhaust memory, and a Latin-1 reply is
+    /// still a reply.
+    #[test]
+    fn a_reply_is_capped_and_need_not_be_utf8() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 64];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(b"Registrant: Caf\xe9\n");
+                let chunk = vec![b'x'; 64 * 1024];
+                while sock.write_all(&chunk).is_ok() {}
+            }
+        });
+        let out = query_addr(addr, "example.test").unwrap();
+        assert!(out.starts_with("Registrant: Caf"), "{}", &out[..20]);
+        assert!(out.len() as u64 <= MAX_REPLY_BYTES + 4);
+    }
     use std::net::TcpListener;
     use std::thread;
 

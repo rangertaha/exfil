@@ -94,7 +94,9 @@ pub async fn fetch_feed(name: &str, url: &str) -> Result<Dataset> {
     if let Some(endpoint) = url.strip_prefix(TAXII_PREFIX) {
         return fetch_taxii(name, endpoint).await;
     }
-    let bytes = reqwest::get(url)
+    let bytes = crate::http_client()
+        .get(url)
+        .send()
         .await
         .with_context(|| format!("download feed {url}"))?
         .error_for_status()
@@ -115,7 +117,7 @@ pub async fn fetch_feed(name: &str, url: &str) -> Result<Dataset> {
 async fn fetch_taxii(name: &str, endpoint: &str) -> Result<Dataset> {
     const ACCEPT_TAXII: &str = "application/taxii+json;version=2.1";
     const MAX_PAGES: usize = 50;
-    let client = reqwest::Client::new();
+    let client = crate::http_client();
     let mut rules = Vec::new();
     let mut page_url = endpoint.to_string();
     for _ in 0..MAX_PAGES {

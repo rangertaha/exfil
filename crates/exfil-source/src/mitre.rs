@@ -69,7 +69,9 @@ fn normalize_ws(s: &str) -> String {
 /// Download the CWE catalog zip from `url`, unzip the single XML entry, and
 /// parse it. Online — this is the "pull" step; lookups afterward are offline.
 pub async fn fetch_cwe(url: &str) -> Result<Vec<CweEntry>> {
-    let bytes = reqwest::get(url)
+    let bytes = crate::http_client()
+        .get(url)
+        .send()
         .await
         .with_context(|| format!("download CWE catalog from {url}"))?
         .error_for_status()
