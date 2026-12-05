@@ -125,13 +125,14 @@ pub struct ThreatIntel {
 }
 
 impl ThreatIntel {
-    /// Load whatever KEV and EPSS data `dir` holds. A file that exists but
-    /// cannot be read is an error.
+    /// Load whatever KEV and EPSS data `dir` holds. Each is loaded on its own:
+    /// a file that exists but cannot be read leaves that one empty, so a
+    /// corrupt EPSS download does not take KEV annotations down with it.
     pub fn load(dir: &Path) -> Result<Self> {
-        let kev: Vec<KevEntry> = read_data(dir, KEV)?;
+        let kev: Vec<KevEntry> = read_data(dir, KEV).unwrap_or_default();
         Ok(Self {
             kev: kev.into_iter().map(|e| (e.cve.clone(), e)).collect(),
-            epss: read_data(dir, EPSS)?,
+            epss: read_data(dir, EPSS).unwrap_or_default(),
         })
     }
 
@@ -192,6 +193,23 @@ mod tests {
         let e = intel.epss("CVE-2021-44228").expect("scored");
         assert_eq!((e.score, e.percentile), (0.94, 0.97));
         assert!(intel.kev("CVE-2000-0001").is_none());
+    }
+
+    /// A corrupt EPSS file must not take KEV down with it.
+    #[test]
+    fn a_corrupt_epss_file_keeps_kev() {
+        let dir = tempfile::tempdir().unwrap();
+        let kev = vec![KevEntry {
+            cve: "CVE-2021-44228".into(),
+            date_added: "2021-12-10".into(),
+            due_date: String::new(),
+            ransomware: true,
+            name: "Apache Log4j2 RCE".into(),
+        }];
+        write_kev(dir.path(), &kev, &meta(1)).unwrap();
+        std::fs::write(data_path(dir.path(), EPSS), b"not gzip").unwrap();
+        let intel = ThreatIntel::load(dir.path()).unwrap();
+        assert!(intel.kev("CVE-2021-44228").is_some());
     }
 
     #[test]

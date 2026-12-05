@@ -86,6 +86,7 @@ pub(super) fn requirements(content: &str) -> Parsed {
         // The version ends at whitespace or a line continuation, before any
         // `--hash=` options on the same line.
         let version = rest
+            .trim_start()
             .split(|c: char| c.is_whitespace() || c == '\\')
             .next()
             .unwrap_or("");
@@ -99,6 +100,13 @@ pub(super) fn requirements(content: &str) -> Parsed {
 mod tests {
     use super::super::testutil::entries;
     use super::*;
+
+    /// pip accepts spaces around `==`.
+    #[test]
+    fn requirements_pins_may_space_their_operator() {
+        let p = requirements("requests == 2.19.0\nDjango[argon2] ==1.11.0\n");
+        assert_eq!(entries(&p), vec!["Django@1.11.0:2", "requests@2.19.0:1"]);
+    }
 
     #[test]
     fn requirements_with_hashes_continuations_and_tabs() {
