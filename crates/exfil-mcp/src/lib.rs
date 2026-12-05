@@ -65,17 +65,20 @@ const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 pub fn instructions() -> &'static str {
     "exfil is an offline scanner for secrets, vulnerable dependencies, malware and \
 misconfiguration. Every scan's findings are kept in a local store that the other tools read.
-Usual flow: `scan` a target, then `search` its findings (worst first), then `get` or \
-`neighbors` on a finding's id, and `analyze` for a report in json, sarif, markdown or junit.
+Usual flow: `scan` a target, then `search` its findings (worst first; scan's `next` gives the \
+query), then `get` or `neighbors` on a finding's id, and `analyze` for a report in json, \
+sarif, markdown or junit.
 Query syntax (search, graph, analyze): field=value with rule, cwe, severity, path or run \
 (e.g. severity=high, run=<name>); any other text matches rule names; empty means all.
-A budgeted or partial scan is not evidence that a target is clean: read what the scan \
-reports about its coverage and warnings.
+Paging: search returns `limit` findings; pass `next_cursor` back as `cursor` with the same query.
+A scan's `coverage.complete` false means it is not evidence that a target is clean. Read every \
+entry in its `warnings`: each says what happened, and `remedy` names the call that fixes it.
 If vulnerability data is missing or stale, call `pull` with the reference the warning names.
+Findings carry `known_exploited` (CISA KEV) and `epss` when their CVE has them: rank by these.
 Tools that reach the network: `scan` of a remote target (host:port, CIDR, URL, image), \
 `pull`, `check_dns` and `check_whois`. Scan remote systems for authorized testing only.
-Scans run through this server store redacted snippets, but findings stored by a CLI \
-`exfil scan --show-secrets` run may contain secret values: do not copy those into tickets or chats."
+Snippets are redacted. A snippet stored unredacted by a CLI `exfil scan --show-secrets` run is \
+withheld from every result, so secret values never appear in what this server returns."
 }
 
 /// A JSON-RPC error reply.
@@ -559,10 +562,55 @@ mod tests {
     }
 
     #[test]
-    fn instructions_do_not_promise_what_phase_one_cannot_keep() {
-        // Findings stored by a CLI `--show-secrets` scan are not withheld yet.
-        assert!(!instructions().contains("never appear"));
+    fn instructions_state_the_withholding_rule() {
         assert!(instructions().contains("--show-secrets"));
+        assert!(instructions().contains("withheld"));
+    }
+
+    #[tokio::test]
+    async fn no_mcp_output_carries_an_unredacted_snippet() {
+        let (ctx, base) = ctx_with_finding().await;
+        seed(&ctx, "zzz", "token=SEEDED-VALUE-123", false).await;
+        let store = Store::open_findings(&ctx.store_dir).await.unwrap();
+        let id = store
+            .search_stored("")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|f| f.m.rule == "rule-zzz")
+            .unwrap()
+            .id;
+        drop(store);
+
+        let mut replies = vec![
+            ("search", call(&ctx, "search", json!({})).await),
+            ("get", call(&ctx, "get", json!({"id": id})).await),
+            ("graph", call(&ctx, "graph", json!({})).await),
+            (
+                "neighbors",
+                call(&ctx, "neighbors", json!({"id": id})).await,
+            ),
+            (
+                "neighbors file",
+                call(&ctx, "neighbors", json!({"id": "file:zzz"})).await,
+            ),
+            ("export", call(&ctx, "export", json!({})).await),
+        ];
+        for format in ["text", "json", "markdown", "junit", "sarif"] {
+            replies.push((
+                "analyze",
+                call(&ctx, "analyze", json!({"format": format})).await,
+            ));
+        }
+        for (tool, reply) in &replies {
+            assert!(reply.get("result").is_some(), "{tool}: {reply}");
+            assert!(
+                !reply.to_string().contains("SEEDED-VALUE-123"),
+                "{tool} leaked: {reply}"
+            );
+        }
+        assert!(replies[0].1.to_string().contains(output::WITHHELD));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -585,6 +633,10 @@ mod tests {
             "pull",
             "check_dns",
             "check_whois",
+            "cursor",
+            "coverage",
+            "warnings",
+            "withheld",
         ] {
             assert!(text.contains(word), "instructions lack {word:?}");
         }
