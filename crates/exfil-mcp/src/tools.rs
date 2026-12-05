@@ -662,8 +662,8 @@ fn json_type(v: &Value) -> &'static str {
 
 /// Check a call's arguments against the tool's [`Param`]s before it runs, and
 /// return them normalized: a whole-number float given for an integer becomes
-/// an integer, and an empty string for an optional argument is dropped (it
-/// means "not given"). The first failure wins, and names the field at fault.
+/// an integer, and `null`, or an empty string for an optional argument, is
+/// dropped (both mean "not given"). The first failure wins, and names the field at fault.
 ///
 /// `tool` must be an advertised tool.
 pub fn validate(tool: &str, args: &Value) -> Result<Value, ToolError> {
@@ -698,6 +698,11 @@ pub fn validate(tool: &str, args: &Value) -> Result<Value, ToolError> {
     let mut out = serde_json::Map::new();
     for (k, v) in given {
         let p = param(&k).expect("checked above");
+        // null means "not given", as many agent frameworks send it for an
+        // unset optional field; a required one is then reported missing.
+        if v.is_null() {
+            continue;
+        }
         let ok = match p.kind {
             Kind::String => v.is_string(),
             Kind::Boolean => v.is_boolean(),
@@ -1071,6 +1076,24 @@ mod tests {
         assert_eq!(
             validate("search", &json!({"query": ""})).unwrap(),
             json!({})
+        );
+    }
+
+    #[test]
+    fn null_means_absent() {
+        // Many agent frameworks send null for an unset optional field.
+        assert_eq!(
+            validate("search", &json!({"query": null})).unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            validate("scan", &json!({"target": "/t", "budget": null})).unwrap(),
+            json!({"target": "/t"})
+        );
+        let (_, f, m) = kind_field_msg(validate("scan", &json!({"target": null})));
+        assert_eq!(
+            (f.as_deref(), m.as_str()),
+            (Some("target"), "missing required argument \"target\"")
         );
     }
 

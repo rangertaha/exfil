@@ -73,7 +73,8 @@ reports about its coverage and warnings.
 If vulnerability data is missing or stale, call `pull` with the reference the warning names.
 Tools that reach the network: `scan` of a remote target (host:port, CIDR, URL, image), \
 `pull`, `check_dns` and `check_whois`. Scan remote systems for authorized testing only.
-Snippets are always redacted: secret values never appear in results."
+Scans run through this server store redacted snippets, but findings stored by a CLI \
+`exfil scan --show-secrets` run may contain secret values: do not copy those into tickets or chats."
 }
 
 /// A JSON-RPC error reply.
@@ -545,6 +546,13 @@ mod tests {
         assert_eq!(r["result"]["isError"], json!(true));
         assert_eq!(r["result"]["resultType"], "complete");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn instructions_do_not_promise_what_phase_one_cannot_keep() {
+        // Findings stored by a CLI `--show-secrets` scan are not withheld yet.
+        assert!(!instructions().contains("never appear"));
+        assert!(instructions().contains("--show-secrets"));
     }
 
     #[test]
