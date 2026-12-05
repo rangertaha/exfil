@@ -350,6 +350,8 @@ impl Scanner for RegexScanner {
                     severity: c.rule.severity,
                     cwe: c.rule.cwe.clone(),
                     cve: c.rule.cve.clone(),
+                    known_exploited: None,
+                    epss: None,
                 });
             }
         }

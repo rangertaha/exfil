@@ -144,6 +144,8 @@ impl crate::Scanner for ClamavScanner {
             severity: Some(Severity::Critical),
             cwe: Some("CWE-506".into()),
             cve: None,
+            known_exploited: None,
+            epss: None,
         };
 
         // Hash signatures (size-gated).

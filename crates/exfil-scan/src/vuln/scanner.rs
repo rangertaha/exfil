@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
-use exfil_core::{Match, Severity, Snippet};
+use exfil_core::{EpssScore, KnownExploited, Match, Severity, Snippet};
 
 use super::os::{self, DbKind, OsPackage, OsRelease};
 use super::threat::{threat_dir, ThreatIntel};
@@ -86,40 +86,44 @@ impl VulnScanner {
             .get_or_init(|| ThreatIntel::load(&self.threat_dir).unwrap_or_default())
     }
 
-    /// ` — known exploited (…) — EPSS …` for the CVEs a group names, or
-    /// nothing when KEV and EPSS know none of them.
-    fn exploit_note(&self, g: &Group<'_>) -> String {
+    /// What KEV and EPSS know about the CVEs a group names: KEV's entry, and
+    /// the highest EPSS score.
+    fn exploit(&self, g: &Group<'_>) -> (Option<KnownExploited>, Option<EpssScore>) {
         let intel = self.threat();
         if intel.is_empty() {
-            return String::new();
+            return (None, None);
         }
-        // A finding is about its own CVE: an advisory naming several (an
-        // RHSA) is one finding per CVE, and KEV listing one of them says
-        // nothing about the others. Only a group with no CVE alias (a
-        // distribution tracker's `CVE-…` advisory id) looks further.
-        let mut cves: Vec<&str> = g.cve.as_deref().into_iter().collect();
-        if cves.is_empty() {
-            for adv in &g.advisories {
-                for id in std::iter::once(&adv.id).chain(&adv.aliases) {
-                    if id.starts_with("CVE-") && !cves.contains(&id.as_str()) {
-                        cves.push(id);
-                    }
-                }
-            }
-        }
-        let mut note = String::new();
-        if let Some(kev) = cves.iter().find_map(|c| intel.kev(c)) {
-            let ransomware = if kev.ransomware { ", ransomware" } else { "" };
-            note.push_str(&format!(
-                " — known exploited (CISA KEV since {}{ransomware})",
-                kev.date_added
-            ));
-        }
-        if let Some(e) = cves
+        let cves = exploit_cves(g);
+        let kev = cves
+            .iter()
+            .find_map(|c| intel.kev(c))
+            .map(|k| KnownExploited {
+                since: k.date_added.clone(),
+                ransomware: k.ransomware,
+            });
+        let epss = cves
             .iter()
             .filter_map(|c| intel.epss(c))
             .max_by(|a, b| a.score.total_cmp(&b.score))
-        {
+            .map(|e| EpssScore {
+                score: e.score,
+                percentile: e.percentile,
+            });
+        (kev, epss)
+    }
+
+    /// ` — known exploited (…) — EPSS …` for what [`exploit`](Self::exploit)
+    /// found, or nothing when KEV and EPSS know none of the group's CVEs.
+    fn exploit_note(kev: Option<&KnownExploited>, epss: Option<&EpssScore>) -> String {
+        let mut note = String::new();
+        if let Some(kev) = kev {
+            let ransomware = if kev.ransomware { ", ransomware" } else { "" };
+            note.push_str(&format!(
+                " — known exploited (CISA KEV since {}{ransomware})",
+                kev.since
+            ));
+        }
+        if let Some(e) = epss {
             note.push_str(" — ");
             note.push_str(&epss_text(e.score, e.percentile));
         }
@@ -131,6 +135,26 @@ impl VulnScanner {
         self.ignore_unfixed = on;
         self
     }
+}
+
+/// The CVEs whose KEV and EPSS entries describe a group's finding.
+///
+/// A finding is about its own CVE: an advisory naming several (an RHSA) is one
+/// finding per CVE, and KEV listing one of them says nothing about the others.
+/// Only a group with no CVE alias (a distribution tracker's `CVE-…` advisory
+/// id) looks further.
+fn exploit_cves<'g>(g: &'g Group<'_>) -> Vec<&'g str> {
+    let mut cves: Vec<&str> = g.cve.as_deref().into_iter().collect();
+    if cves.is_empty() {
+        for adv in &g.advisories {
+            for id in std::iter::once(&adv.id).chain(&adv.aliases) {
+                if id.starts_with("CVE-") && !cves.contains(&id.as_str()) {
+                    cves.push(id);
+                }
+            }
+        }
+    }
+    cves
 }
 
 /// `EPSS 3.1% (91st percentile)`. Most scores are well under 1%, so the
@@ -318,6 +342,8 @@ impl VulnScanner {
             severity: Some(Severity::Info),
             cwe: None,
             cve: None,
+            known_exploited: None,
+            epss: None,
         }
     }
 
@@ -332,6 +358,8 @@ impl VulnScanner {
             severity: Some(Severity::Info),
             cwe: None,
             cve: None,
+            known_exploited: None,
+            epss: None,
         }
     }
 
@@ -350,6 +378,8 @@ impl VulnScanner {
             severity: Some(Severity::Critical),
             cwe: Some("CWE-506".into()),
             cve: Some(adv.id.clone()),
+            known_exploited: None,
+            epss: None,
         }
     }
 
@@ -394,12 +424,13 @@ impl VulnScanner {
             ),
             None => "no fix available".to_string(),
         };
+        let (kev, epss) = self.exploit(g);
         let text = format!(
             "{}@{} — {}{} — {remedy} — {link}",
             pkg.name,
             pkg.version,
             Self::describe_group(g),
-            self.exploit_note(g)
+            Self::exploit_note(kev.as_ref(), epss.as_ref())
         );
         Match {
             rule: RULE_VULNERABLE.into(),
@@ -410,6 +441,8 @@ impl VulnScanner {
             severity: Some(group_severity(g)),
             cwe: g.advisories.iter().find_map(|a| a.cwe.first().cloned()),
             cve: Some(g.cve.clone().unwrap_or_else(|| g.advisories[0].id.clone())),
+            known_exploited: kev,
+            epss,
         }
     }
 }
@@ -470,6 +503,8 @@ impl VulnScanner {
             severity: Some(Severity::Info),
             cwe: None,
             cve: None,
+            known_exploited: None,
+            epss: None,
         }
     }
 
@@ -567,12 +602,13 @@ impl VulnScanner {
         } else {
             String::new()
         };
+        let (kev, epss) = self.exploit(g);
         let text = format!(
             "{} {}{source} — {}{} — {remedy} — {link}",
             pkg.name,
             pkg.version,
             Self::describe_group(g),
-            self.exploit_note(g)
+            Self::exploit_note(kev.as_ref(), epss.as_ref())
         );
         Match {
             rule: RULE_VULNERABLE.into(),
@@ -583,6 +619,8 @@ impl VulnScanner {
             severity: Some(self.os_severity(eco, g)),
             cwe: g.advisories.iter().find_map(|a| a.cwe.first().cloned()),
             cve: Some(g.cve.clone().unwrap_or_else(|| g.advisories[0].id.clone())),
+            known_exploited: kev,
+            epss,
         }
     }
 }
@@ -775,6 +813,35 @@ mod tests {
         );
         // Shown beside the rating, never changing it.
         assert_eq!(m[0].severity, Some(Severity::High));
+    }
+
+    #[test]
+    fn kev_and_epss_are_fields_on_the_finding() {
+        let (d, s) = scanner_with(vec![lodash_advisory(Some("4.17.19"))]);
+        with_kev(d.path(), "CVE-2020-8203");
+        with_epss(d.path(), "CVE-2020-8203");
+        let m = scan(&s, "package-lock.json", &lock("4.17.15"));
+        assert_eq!(
+            m[0].known_exploited,
+            Some(exfil_core::KnownExploited {
+                since: "2021-12-10".into(),
+                ransomware: true
+            })
+        );
+        assert_eq!(
+            m[0].epss,
+            Some(exfil_core::EpssScore {
+                score: 0.94,
+                percentile: 0.971
+            })
+        );
+
+        // KEV listing another CVE says nothing about this one.
+        let (d, s) = scanner_with(vec![lodash_advisory(Some("4.17.19"))]);
+        with_kev(d.path(), "CVE-1999-0001");
+        let m = scan(&s, "package-lock.json", &lock("4.17.15"));
+        assert!(m[0].known_exploited.is_none());
+        assert!(m[0].epss.is_none());
     }
 
     #[test]

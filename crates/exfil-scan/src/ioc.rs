@@ -144,6 +144,8 @@ impl Scanner for HashIocScanner {
                     severity: meta.severity.or(Some(Severity::Critical)),
                     cwe: meta.cwe.clone().or_else(|| Some("CWE-506".into())),
                     cve: None,
+                    known_exploited: None,
+                    epss: None,
                 });
             }
         }

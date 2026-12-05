@@ -719,6 +719,8 @@ impl FileTask for DangerousCallScanner {
                     severity: Some(sink.severity),
                     cwe: Some(sink.cwe.into()),
                     cve: None,
+                    known_exploited: None,
+                    epss: None,
                 });
             }
         }

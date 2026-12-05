@@ -672,6 +672,8 @@ mod tests {
             severity: Some(sev),
             cwe: None,
             cve: None,
+            known_exploited: None,
+            epss: None,
         }
     }
 
@@ -890,6 +892,8 @@ mod tests {
             severity: Some(sev),
             cwe: None,
             cve: None,
+            known_exploited: None,
+            epss: None,
         };
         Analysis {
             findings: vec![
@@ -930,6 +934,8 @@ mod tests {
             severity: Some(sev),
             cwe: None,
             cve: None,
+            known_exploited: None,
+            epss: None,
         };
         // Equal counts: the more severe directory must come first.
         let a = Analysis {
@@ -1026,6 +1032,8 @@ mod tests {
             severity: Some(Severity::High),
             cwe: None,
             cve: None,
+            known_exploited: None,
+            epss: None,
         };
         let a = Analysis {
             findings: vec![
@@ -1136,6 +1144,8 @@ mod tests {
             severity: Some(Severity::Critical),
             cwe: Some("CWE-798".into()),
             cve: None,
+            known_exploited: None,
+            epss: None,
         };
         let a = Analysis {
             findings: vec![hostile],

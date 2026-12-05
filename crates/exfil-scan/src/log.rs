@@ -135,6 +135,8 @@ impl Scanner for LogScanner {
                         severity: Some(p.severity),
                         cwe: Some(p.cwe.into()),
                         cve: None,
+                        known_exploited: None,
+                        epss: None,
                     });
                 }
             }

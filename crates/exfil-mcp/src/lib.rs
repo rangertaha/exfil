@@ -297,6 +297,8 @@ mod tests {
             severity: Some(Severity::High),
             cwe: Some("CWE-798".into()),
             cve: None,
+            known_exploited: None,
+            epss: None,
         }
     }
 
