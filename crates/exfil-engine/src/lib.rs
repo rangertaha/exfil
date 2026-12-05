@@ -396,6 +396,11 @@ async fn scan_streaming(
     plan: &ScanPlan,
 ) -> Result<Summary> {
     let redacted = pipeline.policy() == exfil_core::SnippetPolicy::Redact;
+    let persist = Persist {
+        store,
+        redacted,
+        ruleset: &plan.ruleset,
+    };
     if let Some(ev) = &events {
         let _ = ev.send(ScanEvent::Total(count_files(root, skip_dir, &plan.walk)));
     }
@@ -467,7 +472,7 @@ async fn scan_streaming(
     // walk that reports the same field.
     while let Ok(res) = rx.recv() {
         summary.candidates += 1;
-        persist_outcome(store, redacted, res, &mut summary, &mut hashes).await?;
+        persist_outcome(&persist, res, &mut summary, &mut hashes).await?;
     }
 
     drop_vanished(store, root, &host).await?;
@@ -518,7 +523,7 @@ async fn stat_index(store: &Store, plan: &ScanPlan) -> (std::sync::Arc<ScanIndex
     }
     (
         std::sync::Arc::new(ScanIndex {
-            files: store.file_index().await.unwrap_or_default(),
+            files: trusted(store.file_index().await.unwrap_or_default(), &plan.ruleset),
             contained: store.containment_index().await.unwrap_or_default(),
         }),
         false,
@@ -539,6 +544,16 @@ async fn drop_vanished(store: &Store, root: &Path, host: &str) -> Result<()> {
         }
     }
     store.drop_files(&stale).await
+}
+
+/// The stat rows a scan with `ruleset` may trust: those checked with it.
+/// A file last checked with other rules (another tree's scan moved the
+/// store's latest fingerprint without reading it) is read again.
+fn trusted(mut files: HashMap<String, FileStat>, ruleset: &str) -> HashMap<String, FileStat> {
+    if !ruleset.is_empty() {
+        files.retain(|_, f| f.ruleset.as_deref().is_none_or(|r| r == ruleset));
+    }
+    files
 }
 
 /// One file the walk found, with everything needed to decide whether it is
@@ -574,6 +589,11 @@ async fn scan_ranked(
     plan: &ScanPlan,
 ) -> Result<Summary> {
     let redacted = pipeline.policy() == exfil_core::SnippetPolicy::Redact;
+    let persist = Persist {
+        store,
+        redacted,
+        ruleset: &plan.ruleset,
+    };
     let (index, ruleset_changed) = stat_index(store, plan).await;
     let host = gethostname::gethostname().to_string_lossy().into_owned();
     let started_at = SystemTime::now()
@@ -741,7 +761,7 @@ async fn scan_ranked(
     let mut attempted = 0u64;
     while let Ok(res) = rx.recv() {
         attempted += 1;
-        persist_outcome(store, redacted, res, &mut summary, &mut hashes).await?;
+        persist_outcome(&persist, res, &mut summary, &mut hashes).await?;
     }
     summary.skipped = total.saturating_sub(attempted);
     // What the budget left unexamined still exists and still holds what the
@@ -788,9 +808,16 @@ fn is_changed(abs: &Path, md: Option<&std::fs::Metadata>, index: &ScanIndex) -> 
 
 /// Write one walk outcome into the store, accumulating counters. Shared by the
 /// streaming and ranked walks so both persist identically.
-async fn persist_outcome(
-    store: &Store,
+/// Where and how a scan writes its results: the store, whether snippets
+/// were redacted, and the ruleset fingerprint the files were checked with.
+struct Persist<'a> {
+    store: &'a Store,
     redacted: bool,
+    ruleset: &'a str,
+}
+
+async fn persist_outcome(
+    p: &Persist<'_>,
     outcome: WalkOutcome,
     summary: &mut Summary,
     hashes: &mut Vec<String>,
@@ -798,7 +825,7 @@ async fn persist_outcome(
     match outcome {
         WalkOutcome::Scanned(results) => {
             for fr in results {
-                persist_file_result(store, redacted, fr, summary, hashes).await?;
+                persist_file_result(p, fr, summary, hashes).await?;
             }
         }
         // One unchanged path can stand for several stored records (an archive
@@ -823,25 +850,24 @@ async fn persist_outcome(
 /// with edges on one code path and not the other, which is precisely the shape
 /// of the bug where an unchanged archive lost its contents.
 async fn persist_file_result(
-    store: &Store,
-    redacted: bool,
+    p: &Persist<'_>,
     fr: FileResult,
     summary: &mut Summary,
     hashes: &mut Vec<String>,
 ) -> Result<()> {
     let started = std::time::Instant::now();
-    let r = persist_file_result_inner(store, redacted, fr, summary, hashes).await;
+    let r = persist_file_result_inner(p, fr, summary, hashes).await;
     summary.store_time += started.elapsed();
     r
 }
 
 async fn persist_file_result_inner(
-    store: &Store,
-    redacted: bool,
+    p: &Persist<'_>,
     fr: FileResult,
     summary: &mut Summary,
     hashes: &mut Vec<String>,
 ) -> Result<()> {
+    let (store, redacted) = (p.store, p.redacted);
     summary.files += 1;
     summary.matches += fr.matches.len() as u64;
     match fr.examined {
@@ -891,6 +917,7 @@ async fn persist_file_result_inner(
             indicators,
             contained_in: fr.contained_in.as_deref(),
             redacted,
+            ruleset: p.ruleset,
         })
         .await?;
     hashes.push(fr.meta.hash);
@@ -981,6 +1008,11 @@ pub async fn scan_remote(
     events: Option<mpsc::Sender<ScanEvent>>,
 ) -> Result<Summary> {
     let redacted = pipeline.policy() == exfil_core::SnippetPolicy::Redact;
+    let persist = Persist {
+        store,
+        redacted,
+        ruleset: "",
+    };
     let host = fs.host().to_string();
     let started_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1075,7 +1107,7 @@ pub async fn scan_remote(
                     let _ = ev.send(ScanEvent::Match(m.clone()));
                 }
             }
-            persist_file_result(store, redacted, fr, &mut summary, &mut hashes).await?;
+            persist_file_result(&persist, fr, &mut summary, &mut hashes).await?;
         }
         if let Some(ev) = &events {
             let _ = ev.send(ScanEvent::FileDone);
@@ -1406,6 +1438,40 @@ mod tests {
             assert!(s.matches >= 1, "pass {pass}: the secret is still found");
         }
         assert!(!store.search_stored("").await.unwrap().is_empty());
+    }
+
+    /// A ruleset change is per file, not per store: scanning tree B with new
+    /// rules must not make tree A's unchanged files look already checked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_ruleset_reaches_every_tree_not_just_the_next_one() {
+        let base =
+            std::env::temp_dir().join(format!("exfil-engine-ruleset2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for t in ["a", "b"] {
+            std::fs::create_dir_all(base.join(t)).unwrap();
+            std::fs::write(base.join(t).join("x.txt"), format!("tree {t}\n")).unwrap();
+        }
+        let pipeline = default_pipeline().unwrap();
+        let store = Store::open_findings(&base.join("store")).await.unwrap();
+        let plan = |r: &str| ScanPlan {
+            ruleset: r.into(),
+            ..Default::default()
+        };
+        scan_with_plan(&base.join("a"), &pipeline, &store, None, None, &plan("r1"))
+            .await
+            .unwrap();
+        scan_with_plan(&base.join("b"), &pipeline, &store, None, None, &plan("r2"))
+            .await
+            .unwrap();
+        let again = scan_with_plan(&base.join("a"), &pipeline, &store, None, None, &plan("r2"))
+            .await
+            .unwrap();
+        assert_eq!(again.unchanged, 0, "tree a has not seen r2 yet");
+        let third = scan_with_plan(&base.join("a"), &pipeline, &store, None, None, &plan("r2"))
+            .await
+            .unwrap();
+        assert_eq!(third.unchanged, 1, "now it has");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// An archive whose inner entry a task failed on is read again next
