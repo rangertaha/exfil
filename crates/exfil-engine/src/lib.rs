@@ -190,6 +190,11 @@ struct FileResult {
     indicators: Option<exfil_task::Indicators>,
     /// `Some(container_hash)` when this file was expanded from an archive.
     contained_in: Option<String>,
+    /// Whether this record replaces whatever an earlier scan stored for its
+    /// path: true for a file read off the local disk, whose `abs` names one
+    /// place; false for expanded entries and remote sources, whose records
+    /// are kept or dropped with their container or source.
+    replaces_path: bool,
 }
 
 /// Whether a file's content was searched.
@@ -465,6 +470,7 @@ async fn scan_streaming(
         persist_outcome(store, redacted, res, &mut summary, &mut hashes).await?;
     }
 
+    drop_vanished(store, root, &host).await?;
     let run = plan.run_name(started_at);
     summary.run = Some(run.clone());
     store
@@ -517,6 +523,22 @@ async fn stat_index(store: &Store, plan: &ScanPlan) -> (std::sync::Arc<ScanIndex
         }),
         false,
     )
+}
+
+/// Drop what earlier scans stored for files under `root` that are no longer
+/// on disk, so a deleted file's findings stop counting.
+async fn drop_vanished(store: &Store, root: &Path, host: &str) -> Result<()> {
+    let Ok(root) = std::fs::canonicalize(root) else {
+        return Ok(());
+    };
+    let mut stale = Vec::new();
+    for abs in store.top_level_paths(host).await? {
+        let path = Path::new(&abs);
+        if path.starts_with(&root) && std::fs::symlink_metadata(path).is_err() {
+            stale.extend(store.files_at(&abs, host, "").await?);
+        }
+    }
+    store.drop_files(&stale).await
 }
 
 /// One file the walk found, with everything needed to decide whether it is
@@ -733,6 +755,7 @@ async fn scan_ranked(
         }
     }
 
+    drop_vanished(store, root, &host).await?;
     let run = plan.run_name(started_at);
     summary.run = Some(run.clone());
     store
@@ -852,6 +875,14 @@ async fn persist_file_result_inner(
         };
         &retry
     };
+    // The path held other content last time: that record, what was expanded
+    // out of it and their findings describe a file that no longer exists.
+    if fr.replaces_path {
+        let stale = store
+            .files_at(&fr.meta.abs, &fr.meta.host, &fr.meta.hash)
+            .await?;
+        store.drop_files(&stale).await?;
+    }
     store
         .write_file(&exfil_store::FileWrite {
             meta,
@@ -1011,6 +1042,7 @@ pub async fn scan_remote(
             ast: processed.ast,
             indicators: processed.indicators,
             contained_in: None,
+            replaces_path: false,
         });
         expand_into(
             &hash,
@@ -1163,6 +1195,7 @@ fn process_file(
         ast: processed.ast,
         indicators: processed.indicators,
         contained_in: None,
+        replaces_path: true,
     });
     expand_into(
         &hash,
@@ -1280,6 +1313,7 @@ fn expand_into(
             ast: processed.ast,
             indicators: processed.indicators,
             contained_in: Some(container_hash.to_string()),
+            replaces_path: false,
         });
         expand_into(
             &hash,
@@ -1731,6 +1765,54 @@ mod tests {
         keys.into_iter().next().unwrap()
     }
 
+    /// A file whose secret was removed, and a file that was deleted, leave
+    /// nothing behind: their old findings would otherwise fail every later
+    /// `--fail-on` gate.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fixed_and_deleted_files_drop_their_old_findings() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("exfil-engine-stale-{}", std::process::id()));
+        let tree = base.join("tree");
+        let store_dir = base.join("store");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("fixed.env"), "AWS_KEY=AKIA0123456789ABCDEF\n").unwrap();
+        std::fs::write(tree.join("gone.env"), "AWS_KEY=AKIA0123456789ABCDE1\n").unwrap();
+        let mut zip_bytes = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+            let opts: zip::write::FileOptions<()> = zip::write::FileOptions::default();
+            w.start_file("app/.env", opts).unwrap();
+            w.write_all(b"AWS_KEY=AKIA0123456789ABCDE2\n").unwrap();
+            w.finish().unwrap();
+        }
+        std::fs::write(tree.join("bundle.zip"), &zip_bytes).unwrap();
+        let pipeline = default_pipeline().unwrap();
+        let store = Store::open_findings(&store_dir).await.unwrap();
+        scan(&tree, &pipeline, &store, Some(&store_dir), None)
+            .await
+            .unwrap();
+        assert_eq!(store.search_findings("").await.unwrap().len(), 3);
+
+        std::fs::write(tree.join("fixed.env"), "nothing here any more\n").unwrap();
+        std::fs::remove_file(tree.join("gone.env")).unwrap();
+        std::fs::write(tree.join("bundle.zip"), b"not a zip now\n").unwrap();
+        scan(&tree, &pipeline, &store, Some(&store_dir), None)
+            .await
+            .unwrap();
+        let left = store.search_findings("").await.unwrap();
+        assert!(left.is_empty(), "stale findings: {left:?}");
+        let mut res = store
+            .db()
+            .query("SELECT VALUE path FROM file")
+            .await
+            .unwrap();
+        let mut paths: Vec<String> = res.take(0).unwrap();
+        paths.sort();
+        assert_eq!(paths.len(), 2, "one record per file on disk: {paths:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// The same bytes at two paths are two files: each keeps its findings,
     /// and a rescan finds both unchanged.
     #[tokio::test(flavor = "multi_thread")]
@@ -1849,9 +1931,8 @@ mod tests {
         assert_eq!(third.unchanged, 2, "only the modified file is re-read");
         assert_eq!(third.matches, 2, "both secrets in the new content");
         let found = store.search_findings("").await.unwrap();
-        // The new content contributes exactly two findings; the old content's
-        // single finding stays attached to the now-orphaned old hash until gc.
-        assert_eq!(found.len(), 3, "{found:?}");
+        // The new content's two findings replace the old content's one.
+        assert_eq!(found.len(), 2, "{found:?}");
         let github = found.iter().filter(|m| m.rule == "github-token").count();
         assert_eq!(github, 1, "{found:?}");
 
@@ -2437,14 +2518,15 @@ rule Detect_Evil {
         .unwrap();
         scan(&tree, &pipeline, &store, None, None).await.unwrap();
 
-        // Two file versions and two scans exist before gc.
+        // The rescan already replaced the old content's record; two scans
+        // exist before gc.
         let (files_before, scans_before) = store.counts().await.unwrap();
         assert_eq!(scans_before, 2);
-        assert_eq!(files_before, 2, "old + new content versions");
+        assert_eq!(files_before, 1, "the new content replaced the old");
 
         let stats = store.gc().await.unwrap();
         assert_eq!(stats.scans, 1, "one old scan pruned");
-        assert_eq!(stats.files, 1, "one stale file pruned");
+        assert_eq!(stats.files, 0, "no stale file left to prune");
 
         // The current finding survives; the superseded one is gone.
         let (files_after, scans_after) = store.counts().await.unwrap();

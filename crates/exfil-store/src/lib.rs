@@ -95,6 +95,7 @@ DEFINE TABLE IF NOT EXISTS contained_in TYPE RELATION FROM file TO file;
 DEFINE INDEX IF NOT EXISTS finding_cwe ON finding FIELDS cwe;
 DEFINE INDEX IF NOT EXISTS finding_severity ON finding FIELDS severity;
 DEFINE INDEX IF NOT EXISTS file_path ON file FIELDS path;
+DEFINE INDEX IF NOT EXISTS file_abs ON file FIELDS abs;
 "#;
 
 /// Everything one scanned file contributes to the store, for
@@ -359,6 +360,90 @@ impl Store {
             .content(meta.clone())
             .await
             .with_context(|| format!("upsert file {}", meta.path))?;
+        Ok(())
+    }
+
+    /// The record keys of the files stored for `abs` on `host`, other than
+    /// `keep`: what an earlier scan recorded for a path that now holds other
+    /// content (or, with an empty `keep`, everything recorded for it).
+    pub async fn files_at(&self, abs: &str, host: &str, keep: &str) -> Result<Vec<String>> {
+        let mut res = self
+            .db
+            .query(
+                "SELECT VALUE record::id(id) FROM file \
+                 WHERE abs = $abs AND host = $host AND record::id(id) != $keep",
+            )
+            .bind(("abs", abs.to_string()))
+            .bind(("host", host.to_string()))
+            .bind(("keep", keep.to_string()))
+            .await
+            .context("look up a path's file records")?;
+        Ok(res.take(0)?)
+    }
+
+    /// The absolute paths of the files recorded on `host` that were found on
+    /// disk, not expanded out of a container.
+    pub async fn top_level_paths(&self, host: &str) -> Result<Vec<String>> {
+        let mut res = self
+            .db
+            .query(
+                "SELECT VALUE abs FROM file \
+                 WHERE host = $host AND abs != NONE AND count(->contained_in) = 0",
+            )
+            .bind(("host", host.to_string()))
+            .await
+            .context("list top-level files")?;
+        let mut paths: Vec<String> = res.take(0)?;
+        paths.sort_unstable();
+        paths.dedup();
+        Ok(paths)
+    }
+
+    /// Delete the file records keyed `keys`, everything expanded out of them
+    /// (transitively), and their findings and edges.
+    pub async fn drop_files(&self, keys: &[String]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut all: Vec<RecordId> = keys
+            .iter()
+            .map(|k| RecordId::from(("file", k.as_str())))
+            .collect();
+        let mut seen: std::collections::HashSet<String> = keys.iter().cloned().collect();
+        let mut frontier = all.clone();
+        while !frontier.is_empty() {
+            let mut res = self
+                .db
+                .query("SELECT VALUE in FROM contained_in WHERE out IN $ids")
+                .bind(("ids", frontier))
+                .await
+                .context("find expanded files")?;
+            let kids: Vec<RecordId> = res.take(0)?;
+            frontier = kids
+                .into_iter()
+                .filter(|k| seen.insert(k.to_string()))
+                .collect();
+            all.extend(frontier.iter().cloned());
+        }
+        self.db
+            .query(
+                "BEGIN TRANSACTION; \
+                 FOR $f IN $ids { \
+                   DELETE $f<-in_file<-finding; \
+                   DELETE in_file WHERE out = $f; \
+                   DELETE has_ast WHERE in = $f; \
+                   DELETE has_indicators WHERE in = $f; \
+                   DELETE contained_in WHERE in = $f OR out = $f; \
+                   DELETE includes WHERE out = $f; \
+                   DELETE $f; \
+                 }; \
+                 COMMIT TRANSACTION;",
+            )
+            .bind(("ids", all))
+            .await
+            .context("drop file records")?
+            .check()
+            .context("drop statement failed")?;
         Ok(())
     }
 

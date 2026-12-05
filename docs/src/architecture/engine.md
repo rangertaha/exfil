@@ -416,8 +416,10 @@ times and asserts the finding count stays correct
 
 Because a file's record id is the blake3 hash of its path and content (so the
 same bytes at two paths are two records, each with its own findings), editing a
-file produces a *new* record at the new id; the old content's record
-lingers, orphaned, until [garbage collection](./store.md#gc) prunes it.
+file produces a *new* record at the new id, and the old content's record,
+anything expanded out of it and their findings are dropped before the new one
+is written. After the walk, records for files under the scanned root that are
+no longer on disk are dropped too.
 
 Finally, `commit_scan` ([`lib.rs:302`](../../crates/exfil-engine/src/lib.rs#L302))
 writes a `scan` record with an `includes` edge to every file hash this scan saw —

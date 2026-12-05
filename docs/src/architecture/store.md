@@ -109,8 +109,10 @@ Consequences that ripple through the whole design:
 - **Archives just work.** A file inside a zip is hashed the same way as a file on
   disk; if they're identical, they're the same node.
 - **Rescans are safe.** Editing a file changes its bytes, so it gets a *new* id;
-  the old content's record lingers (orphaned) until [gc](#gc). This is why
-  findings hang off the file's record and are replaced per record, never duplicated.
+  the rescan drops the old content's record, what was expanded out of it and
+  their findings, and a scan drops the records of files that are gone from
+  disk. Findings hang off the file's record, so they are never duplicated and
+  a fixed file stops failing `--fail-on`.
 - **Portable, diffable snapshots.** Two machines scanning the same file at the same path produce the
   same ids, so an [exported snapshot](#7-export) diffs cleanly.
 
@@ -174,7 +176,7 @@ finding, then from the finding hops back to the file
 
 ## 6. Garbage collection {#gc}
 
-Because content addressing leaves orphaned records when files change, `gc`
+Scans of other roots and older runs leave records the latest scan does not reach; `gc`
 ([`lib.rs:311`](../../crates/exfil-store/src/lib.rs#L311)) prunes everything not
 reachable from the **latest scan**:
 
