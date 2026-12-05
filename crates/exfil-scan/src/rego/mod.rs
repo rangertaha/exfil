@@ -9,14 +9,22 @@
 //! reports through `deny` (or `warn`, `violation`), usually with
 //! `result.new(msg, cause)`.
 //!
+//! Terraform files are read as conftest reads them
+//! (`input.resource.aws_s3_bucket.logs`; see [`terraform`]): Trivy's own
+//! Terraform checks read a cloud model built by its Go code instead, and do
+//! not run here. Helm charts are rendered with `helm template` and checked
+//! as the Kubernetes manifests they produce (see [`helm`]).
+//!
 //! A small set of checks is built in; more come from `.rego` files listed
 //! under `[plugins.rego] policies`.
 
 pub mod dockerfile;
+pub mod helm;
 pub mod kubernetes;
+pub mod terraform;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use exfil_core::{Match, Severity, Snippet};
@@ -34,7 +42,7 @@ pub struct Policy {
 }
 
 /// The checks exfil ships, and the library they share.
-const BUILTIN: [(&str, &str); 10] = [
+const BUILTIN: [(&str, &str); 19] = [
     (
         "builtin/lib_k8s.rego",
         include_str!("policies/lib_k8s.rego"),
@@ -48,6 +56,15 @@ const BUILTIN: [(&str, &str); 10] = [
     ("builtin/ksv009.rego", include_str!("policies/ksv009.rego")),
     ("builtin/ksv017.rego", include_str!("policies/ksv017.rego")),
     ("builtin/ksv023.rego", include_str!("policies/ksv023.rego")),
+    ("builtin/lib_tf.rego", include_str!("policies/lib_tf.rego")),
+    ("builtin/tf001.rego", include_str!("policies/tf001.rego")),
+    ("builtin/tf002.rego", include_str!("policies/tf002.rego")),
+    ("builtin/tf003.rego", include_str!("policies/tf003.rego")),
+    ("builtin/tf004.rego", include_str!("policies/tf004.rego")),
+    ("builtin/tf005.rego", include_str!("policies/tf005.rego")),
+    ("builtin/tf006.rego", include_str!("policies/tf006.rego")),
+    ("builtin/tf007.rego", include_str!("policies/tf007.rego")),
+    ("builtin/tf008.rego", include_str!("policies/tf008.rego")),
 ];
 
 /// The configuration a check reads.
@@ -55,6 +72,15 @@ const BUILTIN: [(&str, &str); 10] = [
 enum Input {
     Dockerfile,
     Kubernetes,
+    Terraform,
+}
+
+/// What a file is, for the checks: one of the inputs, or a Helm chart whose
+/// rendered manifests are Kubernetes input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileKind {
+    Read(Input),
+    Chart,
 }
 
 /// A package that reports findings, and what it needs to run.
@@ -80,10 +106,14 @@ struct Package {
     builtin: bool,
 }
 
-/// Evaluates Rego checks against Dockerfiles and Kubernetes manifests.
+/// Evaluates Rego checks against Dockerfiles, Kubernetes manifests,
+/// Terraform files and Helm charts.
 pub struct RegoScanner {
     engine: regorus::Engine,
     checks: Vec<Check>,
+    /// The `helm` binary that renders charts; without one, charts are
+    /// reported as not checked.
+    helm: Option<PathBuf>,
 }
 
 impl RegoScanner {
@@ -161,7 +191,22 @@ impl RegoScanner {
         engine
             .eval_query("true".into(), false)
             .context("prepare the Rego policies")?;
-        Ok((Self { engine, checks }, skipped))
+        let helm = helm::find_on_path();
+        Ok((
+            Self {
+                engine,
+                checks,
+                helm,
+            },
+            skipped,
+        ))
+    }
+
+    /// Render Helm charts with `helm` (`None`: do not render them), in place
+    /// of the one found on `PATH`.
+    pub fn with_helm(mut self, helm: Option<PathBuf>) -> Self {
+        self.helm = helm;
+        self
     }
 
     /// The findings `checks` report for one input, the document starting at
@@ -213,7 +258,12 @@ impl RegoScanner {
                     };
                     if !out
                         .iter()
-                        .any(|o| o.rule == m.rule && o.line == m.line && o.snippet == m.snippet)
+                        .any(|o| {
+                            o.rule == m.rule
+                                && o.line == m.line
+                                && o.path == m.path
+                                && o.snippet == m.snippet
+                        })
                     {
                         out.push(m);
                     }
@@ -223,8 +273,9 @@ impl RegoScanner {
     }
 }
 
-/// What a file holds for the checks: a Dockerfile or YAML manifests.
-fn input_kind(path: &Path) -> Option<Input> {
+/// What a file holds for the checks: a Dockerfile, YAML manifests, a
+/// Terraform file, or a Helm chart's `Chart.yaml`.
+fn file_kind(path: &Path) -> Option<FileKind> {
     let name = path.to_string_lossy();
     let name = name
         .rsplit(['/', '\\', '!'])
@@ -232,8 +283,14 @@ fn input_kind(path: &Path) -> Option<Input> {
         .unwrap_or_default()
         .to_ascii_lowercase();
     let ext = name.rsplit_once('.').map(|(_, e)| e);
+    if name == "chart.yaml" {
+        return Some(FileKind::Chart);
+    }
     if matches!(ext, Some("yaml" | "yml")) {
-        return Some(Input::Kubernetes);
+        return Some(FileKind::Read(Input::Kubernetes));
+    }
+    if ext == Some("tf") {
+        return Some(FileKind::Read(Input::Terraform));
     }
     let docker = name == "dockerfile"
         || name == "containerfile"
@@ -243,7 +300,7 @@ fn input_kind(path: &Path) -> Option<Input> {
                 ext,
                 Some("md" | "txt" | "rst" | "dockerignore" | "orig" | "bak")
             ));
-    docker.then_some(Input::Dockerfile)
+    docker.then_some(FileKind::Read(Input::Dockerfile))
 }
 
 /// The check a package makes, if it reports findings and says (in its
@@ -307,6 +364,7 @@ fn input_named(s: &str) -> Option<Input> {
     match s.to_ascii_lowercase().as_str() {
         "dockerfile" | "docker" => Some(Input::Dockerfile),
         "kubernetes" | "k8s" | "kube" => Some(Input::Kubernetes),
+        "terraform" | "tf" => Some(Input::Terraform),
         _ => None,
     }
 }
@@ -439,38 +497,89 @@ impl Scanner for RegoScanner {
     }
 
     fn applies(&self, path: &Path) -> bool {
-        input_kind(path).is_some_and(|k| self.checks.iter().any(|c| c.input == k))
+        let input = match file_kind(path) {
+            Some(FileKind::Read(input)) => input,
+            Some(FileKind::Chart) => Input::Kubernetes,
+            None => return false,
+        };
+        self.checks.iter().any(|c| c.input == input)
     }
 
     fn scan(&self, path: &Path, content: &[u8]) -> Result<Vec<Match>> {
-        let (Some(kind), Ok(text)) = (input_kind(path), std::str::from_utf8(content)) else {
+        let (Some(kind), Ok(text)) = (file_kind(path), std::str::from_utf8(content)) else {
             return Ok(Vec::new());
         };
         let shown = path.to_string_lossy().into_owned();
-        let inputs: Vec<(u32, Json)> = match kind {
-            Input::Dockerfile => {
-                let input = dockerfile::input(&shown, text);
-                let empty = input["Stages"].as_array().is_none_or(Vec::is_empty);
-                if empty {
-                    Vec::new()
-                } else {
-                    vec![(1, input)]
-                }
+        // Each input with the file it is reported against and the line its
+        // document starts on.
+        let mut inputs: Vec<(String, u32, Json)> = Vec::new();
+        let input = match kind {
+            FileKind::Chart => {
+                inputs = self.chart(path, &shown)?;
+                Input::Kubernetes
             }
-            Input::Kubernetes => kubernetes::manifests(text)
-                .into_iter()
-                .map(|m| (m.line, m.value))
-                .collect(),
+            FileKind::Read(Input::Dockerfile) => {
+                let input = dockerfile::input(&shown, text);
+                if !input["Stages"].as_array().is_none_or(Vec::is_empty) {
+                    inputs.push((shown, 1, input));
+                }
+                Input::Dockerfile
+            }
+            FileKind::Read(Input::Kubernetes) => {
+                // A chart's template is checked through the rendered chart.
+                if self.helm.is_none() || !helm::is_template(path) {
+                    inputs.extend(
+                        kubernetes::manifests(text)
+                            .into_iter()
+                            .map(|m| (shown.clone(), m.line, m.value)),
+                    );
+                }
+                Input::Kubernetes
+            }
+            FileKind::Read(Input::Terraform) => {
+                inputs.extend(terraform::input(text).map(|v| (shown, 1, v)));
+                Input::Terraform
+            }
         };
         let mut out = Vec::new();
         if inputs.is_empty() {
             return Ok(out);
         }
         let mut engine = self.engine.clone();
-        for (line, input) in inputs {
-            self.evaluate(&mut engine, input, kind, line, &shown, &mut out);
+        for (file, line, value) in inputs {
+            self.evaluate(&mut engine, value, input, line, &file, &mut out);
         }
         Ok(out)
+    }
+}
+
+impl RegoScanner {
+    /// The manifests the chart whose `Chart.yaml` is at `path` renders to,
+    /// each with the template it came from. A chart that is not on disk, or
+    /// is a subchart its parent renders, gives none; one that cannot be
+    /// rendered is an error, so the scan says it went unchecked.
+    fn chart(&self, path: &Path, shown: &str) -> Result<Vec<(String, u32, Json)>> {
+        let Some(dir) = helm::chart_dir(path) else {
+            return Ok(Vec::new());
+        };
+        if helm::is_subchart(dir) {
+            return Ok(Vec::new());
+        }
+        let Some(bin) = &self.helm else {
+            anyhow::bail!("Helm chart not checked: helm is not installed (or not on PATH)");
+        };
+        let rendered = helm::render(bin, dir)?;
+        let base = Path::new(shown).parent().unwrap_or(Path::new(""));
+        Ok(helm::documents(&rendered)
+            .into_iter()
+            .flat_map(|doc| {
+                let file = base.join(&doc.template).to_string_lossy().into_owned();
+                // Lines in the rendered output are not the template's.
+                kubernetes::manifests(&doc.text)
+                    .into_iter()
+                    .map(move |m| (file.clone(), 1, m.value))
+            })
+            .collect())
     }
 }
 
@@ -704,7 +813,7 @@ deny contains res if {
     }
 
     #[test]
-    fn applies_to_dockerfiles_and_yaml() {
+    fn applies_to_dockerfiles_yaml_terraform_and_charts() {
         let s = builtin();
         for p in [
             "Dockerfile",
@@ -714,10 +823,12 @@ deny contains res if {
             "k8s/pod.yaml",
             "deploy.YML",
             "images.tar!app/Dockerfile",
+            "infra/main.tf",
+            "chart/Chart.yaml",
         ] {
             assert!(s.applies(Path::new(p)), "{p}");
         }
-        for p in ["main.rs", "Dockerfile.md", "README", "values.json"] {
+        for p in ["main.rs", "Dockerfile.md", "README", "values.json", "main.tf.json", "x.tfvars"] {
             assert!(!s.applies(Path::new(p)), "{p}");
         }
     }
@@ -800,6 +911,239 @@ deny contains res if {
         assert!(rules(&pod).contains(&"misconfig:KSV-0017"), "{pod:#?}");
         assert!(rules(&docker).contains(&"misconfig:DS-0002"), "{docker:#?}");
         assert!(skipped.is_empty(), "{skipped:#?}");
+    }
+
+    const RISKY_TF: &str = r#"resource "aws_s3_bucket" "logs" {
+  bucket = "logs"
+  acl    = "public-read"
+}
+
+resource "aws_s3_bucket_public_access_block" "logs" {
+  bucket             = aws_s3_bucket.logs.id
+  block_public_acls  = true
+  block_public_policy = false
+  ignore_public_acls = true
+  restrict_public_buckets = true
+}
+
+resource "aws_security_group" "bastion" {
+  ingress {
+    from_port   = 0
+    to_port     = 1024
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+resource "aws_ebs_volume" "data" {
+  size = 10
+}
+
+resource "aws_db_instance" "main" {
+  engine              = "postgres"
+  storage_encrypted   = true
+  publicly_accessible = true
+}
+
+resource "aws_iam_policy" "admin" {
+  policy = <<POLICY
+{"Version": "2012-10-17", "Statement": {"Effect": "Allow", "Action": "*", "Resource": "*"}}
+POLICY
+}
+
+resource "google_storage_bucket_iam_member" "pub" {
+  bucket = "b"
+  role   = "roles/storage.objectViewer"
+  member = "allUsers"
+}
+
+resource "google_compute_firewall" "ssh" {
+  source_ranges = ["0.0.0.0/0"]
+  allow {
+    protocol = "tcp"
+    ports    = ["80", "20-30"]
+  }
+}
+
+resource "azurerm_storage_container" "c" {
+  container_access_type = "blob"
+}
+"#;
+
+    #[test]
+    fn risky_terraform_is_reported_at_its_lines() {
+        let found = scan(&builtin(), "infra/main.tf", RISKY_TF);
+        assert_eq!(
+            rules(&found),
+            [
+                "misconfig:TF-0001",
+                "misconfig:TF-0002",
+                "misconfig:TF-0003",
+                "misconfig:TF-0004",
+                "misconfig:TF-0005",
+                "misconfig:TF-0006",
+                "misconfig:TF-0007",
+                "misconfig:TF-0008",
+            ],
+            "{found:#?}"
+        );
+        let at = |rule: &str| {
+            let mut l: Vec<u32> = found
+                .iter()
+                .filter(|m| m.rule == rule)
+                .map(|m| m.line)
+                .collect();
+            l.sort_unstable();
+            l
+        };
+        assert_eq!(at("misconfig:TF-0001"), [3], "the acl line");
+        assert_eq!(at("misconfig:TF-0002"), [9], "only the setting that is off");
+        assert_eq!(at("misconfig:TF-0003"), [15, 47], "the ingress and allow blocks");
+        assert_eq!(at("misconfig:TF-0004"), [23], "a missing setting points at the block");
+        let tf3 = found.iter().find(|m| m.rule == "misconfig:TF-0003").unwrap();
+        assert_eq!(tf3.severity, Some(Severity::Critical));
+        assert!(tf3.snippet.contains("bastion") || tf3.snippet.contains("ssh"));
+    }
+
+    #[test]
+    fn careful_terraform_and_unknown_values_are_clean() {
+        let text = r#"variable "public" { default = false }
+
+resource "aws_s3_bucket" "logs" {
+  bucket = "logs"
+}
+
+resource "aws_s3_bucket_acl" "logs" {
+  bucket = aws_s3_bucket.logs.id
+  acl    = var.acl
+}
+
+resource "aws_security_group" "web" {
+  ingress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = [var.office_cidr]
+  }
+}
+
+resource "aws_ebs_volume" "data" {
+  encrypted = var.encrypt
+}
+
+resource "aws_db_instance" "aurora" {
+  engine = "aurora-postgresql"
+}
+
+data "aws_iam_policy_document" "read" {
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["*"]
+  }
+}
+"#;
+        let found = scan(&builtin(), "main.tf", text);
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    /// A Terraform check people write themselves reads the same input.
+    #[test]
+    fn a_users_terraform_check_runs() {
+        let policy = Policy {
+            path: "mine/tags.rego".into(),
+            source: "package mine.terraform.TAG1\nimport rego.v1\ndeny contains res if {\n\tsome name, b in input.resource.aws_s3_bucket\n\tnot b.tags.owner\n\tres := result.new(sprintf(\"bucket %s has no owner tag\", [name]), b)\n}\n".into(),
+        };
+        let s = RegoScanner::new(&[policy]).unwrap();
+        let found = scan(&s, "main.tf", RISKY_TF);
+        let tag: Vec<&Match> = found.iter().filter(|m| m.rule == "misconfig:TAG1").collect();
+        assert_eq!(tag.len(), 1, "{found:#?}");
+        assert_eq!(tag[0].line, 1);
+    }
+
+    #[test]
+    fn terraform_that_does_not_parse_is_clean() {
+        assert!(scan(&builtin(), "main.tf", "resource \"x\" {\n  a = \n").is_empty());
+    }
+
+    /// A chart on disk: a privileged pod when its default values are used.
+    fn chart(root: &Path) -> PathBuf {
+        let dir = root.join("web");
+        std::fs::create_dir_all(dir.join("templates")).unwrap();
+        std::fs::write(
+            dir.join("Chart.yaml"),
+            "apiVersion: v2\nname: webapp\nversion: 0.1.0\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("values.yaml"), "privileged: true\n").unwrap();
+        std::fs::write(
+            dir.join("templates/pod.yaml"),
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: {{ .Release.Name }}\nspec:\n  containers:\n  - name: app\n    image: nginx:1.27\n    securityContext:\n      privileged: {{ .Values.privileged }}\n      allowPrivilegeEscalation: false\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_helm_chart_is_rendered_and_reported_against_its_template() {
+        let Some(bin) = helm::find_on_path() else {
+            eprintln!("helm is not installed; skipping");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let dir = chart(root.path());
+        let s = builtin().with_helm(Some(bin));
+        let manifest = dir.join("Chart.yaml");
+        let found = s
+            .scan(&manifest, &std::fs::read(&manifest).unwrap())
+            .unwrap();
+        assert_eq!(rules(&found), ["misconfig:KSV-0017"], "{found:#?}");
+        let template = dir.join("templates/pod.yaml");
+        assert_eq!(found[0].path, template.to_string_lossy());
+        // The template itself is checked through the chart, not again as
+        // written.
+        let raw = s.scan(&template, &std::fs::read(&template).unwrap()).unwrap();
+        assert!(raw.is_empty(), "{raw:#?}");
+    }
+
+    #[test]
+    fn a_chart_that_cannot_be_rendered_is_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = chart(root.path());
+        let manifest = dir.join("Chart.yaml");
+        let bytes = std::fs::read(&manifest).unwrap();
+        let err = builtin()
+            .with_helm(None)
+            .scan(&manifest, &bytes)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("helm is not installed"), "{err:#}");
+        if let Some(bin) = helm::find_on_path() {
+            std::fs::write(dir.join("templates/bad.yaml"), "{{ .Values.x | nosuchfunc }}\n").unwrap();
+            let err = builtin()
+                .with_helm(Some(bin))
+                .scan(&manifest, &bytes)
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("helm template failed"), "{err:#}");
+        }
+    }
+
+    /// A chart inside an archive has no directory to render: nothing is
+    /// reported, and no error.
+    #[test]
+    fn a_chart_in_an_archive_is_not_rendered() {
+        let found = builtin()
+            .with_helm(None)
+            .scan(
+                Path::new("charts.tgz!web/Chart.yaml"),
+                b"apiVersion: v2\nname: web\n",
+            )
+            .unwrap();
+        assert!(found.is_empty());
     }
 
     #[test]

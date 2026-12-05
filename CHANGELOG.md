@@ -17,6 +17,14 @@ and this project adheres to
   Kubernetes manifests, nine built-in checks (`misconfig:DS-0001`…`KSV-0023`),
   and Trivy-compatible inputs so Trivy's own checks and custom Trivy policies
   run from `[plugins.rego] policies` (files or directories of `.rego`).
+- Rego misconfiguration scanning of Terraform (`.tf`) files and Helm charts.
+  Terraform is read as conftest reads it (`input.resource.<type>.<name>`),
+  with eight built-in checks (`misconfig:TF-0001`…`TF-0008`) for AWS, Google
+  Cloud and Azure — public buckets and storage, SSH/RDP open to the internet,
+  unencrypted storage, public databases and wildcard IAM; custom Terraform
+  checks run from `[plugins.rego] policies` too. Helm charts are rendered with
+  `helm template` (when `helm` is on `PATH`) and checked as the Kubernetes
+  manifests they produce; without `helm`, a chart is reported as unchecked.
 
 ## [0.0.1] - 2026-08-05
 

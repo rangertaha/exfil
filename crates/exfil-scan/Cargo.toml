@@ -44,6 +44,7 @@ yara-x = "1.19"
 # OPA extras a config check does not use (HTTP, time zones, JSON schema).
 regorus = { version = "0.15", default-features = false, features = ["std", "arc", "regex", "glob", "graph", "jsonpatch", "semver", "base64", "hex", "net"] }
 yaml_serde = "0.10"
+hcl-edit = "0.10"
 serde = { workspace = true, features = ["derive"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 tempfile = "3"

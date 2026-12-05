@@ -278,6 +278,28 @@ release.
 - **Remote code repository targets** — `git://`/`github://` (and GitLab,
   Bitbucket) targets that clone a repository and scan it, including **secrets
   in git history** (committed then deleted), which a working-tree scan misses.
+- **Cloud storage targets** — scan buckets and containers in place:
+  `s3://bucket/prefix`, `gs://bucket/prefix`, `az://account/container/prefix`
+  (and S3-compatible stores such as MinIO and R2 through an endpoint
+  setting). List objects, stream each through the normal pipeline (archives
+  expanded as usual), with the provider's standard credentials chain, size
+  and object-count caps, and unexamined objects reported rather than
+  skipped silently. Read-only; online, so only for storage the user is
+  authorized to read.
+- **Datastore targets** — scan the contents of a running data store the way
+  the SQLite expander scans database files: `elasticsearch://host/index`,
+  `opensearch://host/index` (read documents over the REST API), `sqlite://`
+  for a database file or server, and `ftp://host/path` (and FTPS) to walk and
+  read files over FTP. Each streams records or files through the normal
+  pipeline, read-only, with credentials from the target or config, size and
+  count caps, and unexamined items reported. Online, so only for stores the
+  user is authorized to read.
+- **Pivot to hosts found in findings** — when a scan turns up SSH material
+  (a private key, or a username/password/host), offer to connect over SSH
+  with it and scan that remote system too, following the chain. Opt-in and
+  bounded (a host allowlist, a hop limit, no loops), since it reaches out to
+  other machines; reuses the removed SSH remote-host scanner as a starting
+  point. Online and sensitive — only hosts the user is authorized to access.
 - **Ship an initial trained dataset** — exfil ships no trained model today:
   `exfil train` fits a path model from the user's own scan history, so
   `--budget`/`--ranked` start in walk order on a fresh install. Ship a
@@ -315,11 +337,12 @@ release.
   `chore/deps`, not yet pushed.
 - **IaC and config misconfiguration, the rest** — Dockerfile and Kubernetes
   checks are done (Rego, Trivy-compatible inputs; all 203 of trivy-checks'
-  Docker and Kubernetes checks load and run). Still to do: Terraform and
-  CloudFormation (Trivy's checks for them read its Go cloud model, which
-  would have to be rebuilt), Helm (render templates first), per-field line
-  numbers in manifests, and fetching trivy-checks with `exfil update` rather
-  than a manual checkout.
+  Docker and Kubernetes checks load and run), and Terraform (conftest-style
+  input, exfil's own checks) and Helm (rendered with `helm template`). Still
+  to do: CloudFormation; Trivy's Terraform/cloud checks (they read its Go
+  cloud model, which would have to be rebuilt); Terraform variables across
+  files and modules; per-field line numbers in manifests; and fetching
+  trivy-checks with `exfil update` rather than a manual checkout.
 - **License detection** — identify each dependency's and file's license with
   `askalono` (pure Rust, SPDX license list), for license findings and an
   allow/deny policy.
