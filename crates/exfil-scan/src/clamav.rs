@@ -41,6 +41,9 @@ pub struct ClamavScanner {
     hashes: HashMap<(HashKind, String), HashSig>,
     /// Which hash kinds are present (compute only those digests).
     kinds: Vec<HashKind>,
+    /// Every size a hash signature names, or `None` when one matches any
+    /// size: a file of another size cannot match, so it is not hashed.
+    sizes: Option<std::collections::HashSet<u64>>,
     /// Aho–Corasick automaton over literal body signatures, if any.
     body: Option<AhoCorasick>,
     /// Malware names parallel to the body automaton's patterns.
@@ -82,6 +85,7 @@ impl ClamavScanner {
         if hashes.keys().any(|(k, _)| *k == HashKind::Sha256) {
             kinds.push(HashKind::Sha256);
         }
+        let sizes = hashes.values().map(|s: &HashSig| s.size).collect();
         let body = if body_patterns.is_empty() {
             None
         } else {
@@ -92,6 +96,7 @@ impl ClamavScanner {
             Self {
                 hashes,
                 kinds,
+                sizes,
                 body,
                 body_names,
             },
@@ -107,6 +112,12 @@ impl ClamavScanner {
     /// Whether no signatures are loaded.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Whether a file of `len` bytes could match a hash signature, and so is
+    /// worth hashing at all.
+    fn needs_digest(&self, len: u64) -> bool {
+        !self.kinds.is_empty() && self.sizes.as_ref().is_none_or(|s| s.contains(&len))
     }
 
     fn digest(kind: HashKind, content: &[u8]) -> String {
@@ -149,7 +160,12 @@ impl crate::Scanner for ClamavScanner {
         };
 
         // Hash signatures (size-gated).
-        for &kind in &self.kinds {
+        let kinds = if self.needs_digest(content.len() as u64) {
+            &self.kinds[..]
+        } else {
+            &[]
+        };
+        for &kind in kinds {
             let digest = Self::digest(kind, content);
             if let Some(sig) = self.hashes.get(&(kind, digest)) {
                 if sig.size.is_none_or(|s| s == content.len() as u64) {
@@ -246,6 +262,21 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    /// Hash signatures carry the file size, so a file of a size none of them
+    /// has is never hashed; a signature with a wildcard size (`*`) needs
+    /// every file hashed.
+    #[test]
+    fn only_files_of_a_signature_size_are_hashed() {
+        let md5 = "44d88612fea8a8f36de82e1278abb02f";
+        let (sc, _) = ClamavScanner::from_signatures(&format!("{md5}:68:Eicar\n"));
+        assert!(sc.needs_digest(68));
+        assert!(!sc.needs_digest(69));
+        let (any, _) = ClamavScanner::from_signatures(&format!("{md5}:*:Eicar\n"));
+        assert!(any.needs_digest(69));
+        let (none, _) = ClamavScanner::from_signatures("Body:0:*:4d5a\n");
+        assert!(!none.needs_digest(68));
+    }
+
     use super::*;
 
     /// A short signature must not hide a longer one that overlaps it.
