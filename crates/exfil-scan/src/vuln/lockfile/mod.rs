@@ -215,7 +215,8 @@ pub(crate) static LOCKFILES: &[Kind] = &[
         matches: |n| n == "go.mod",
         eco: Ecosystem::Go,
         parse: |c| Ok(golang::go_mod(c)),
-        fix: |n, v| format!("go get {n}@{v}"),
+        // OSV writes Go versions without the `v` the go tool requires.
+        fix: |n, v| format!("go get {n}@v{}", v.trim_start_matches('v')),
     },
     Kind {
         matches: |n| n == "Gemfile.lock",
@@ -319,12 +320,27 @@ mod tests {
             ("Pipfile.lock", "pipenv install a==1"),
             ("requirements-dev.txt", "pip install a==1"),
             ("Cargo.lock", "cargo update -p a --precise 1"),
-            ("go.mod", "go get a@1"),
+            ("go.mod", "go get a@v1"),
             ("Gemfile.lock", "bundle update a"),
             ("composer.lock", "composer require a:1"),
         ] {
             let k = kind_for(Path::new(file)).expect(file);
             assert_eq!((k.fix)("a", "1"), want, "{file}");
         }
+    }
+
+    /// Go versions carry a `v`; OSV writes Go fixes without one, and
+    /// `go get x@0.17.0` is refused as an invalid version.
+    #[test]
+    fn go_fix_commands_keep_a_single_v() {
+        let k = kind_for(Path::new("go.mod")).unwrap();
+        assert_eq!(
+            (k.fix)("golang.org/x/net", "0.17.0"),
+            "go get golang.org/x/net@v0.17.0"
+        );
+        assert_eq!(
+            (k.fix)("golang.org/x/net", "v0.17.0"),
+            "go get golang.org/x/net@v0.17.0"
+        );
     }
 }
