@@ -798,6 +798,13 @@ pub fn output_schema(tool: &str) -> Option<Value> {
         "cwe" => schema_for::<CweResult>(),
         "datasets" => schema_for::<DatasetsResult>(),
         "scan" => schema_for::<ScanResult>(),
+        "graph" => schema_for::<GraphResult>(),
+        "neighbors" => schema_for::<NeighborsResult>(),
+        "export" => schema_for::<ExportResult>(),
+        "feeds" => schema_for::<FeedsResult>(),
+        "sources" => schema_for::<SourcesResult>(),
+        "config" => schema_for::<ConfigResult>(),
+        "plugin_settings" => schema_for::<PluginSettingsResult>(),
         _ => return None,
     })
 }
@@ -824,6 +831,13 @@ pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<ToolOutput,
         "cwe" => data(ops::cwe(ctx, str_arg("id")).await),
         "datasets" => data(ops::datasets(ctx).await),
         "scan" => scan_tool(ctx, args).await,
+        "graph" => data(ops::graph(ctx, str_arg("query")).await),
+        "neighbors" => data(ops::neighbors(ctx, str_arg("id")).await),
+        "export" => data(ops::export(ctx).await),
+        "feeds" => data(ops::feeds(ctx).await),
+        "sources" => data(Ok(ops::sources())),
+        "config" => data(ops::config(ctx)),
+        "plugin_settings" => data(ops::plugin_settings(ctx, str_arg("plugin")).await),
         _ => text_tool(ctx, name, args).await,
     }
 }
@@ -896,18 +910,6 @@ async fn run(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<String> {
     let number = |k: &str| args.get(k).and_then(Value::as_u64).map(|n| n as usize);
 
     match name {
-        // Reading the findings graph.
-        "graph" => ops::graph(ctx, &text("query")).await,
-        "neighbors" => ops::neighbors(ctx, &text("id")).await,
-        "export" => ops::export(ctx).await,
-
-        // Reading the catalog and config.
-        "feeds" => ops::feeds(ctx).await,
-        "sources" => Ok(ops::sources()),
-        "config" => ops::config(ctx),
-        "plugin_settings" => ops::plugin_settings(ctx, &text("plugin")).await,
-
-        // Scanning.
         // Catalog maintenance.
         "pull" => {
             let from_source = args

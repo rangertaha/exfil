@@ -348,6 +348,197 @@ pub struct DatasetsResult {
     pub datasets: Vec<DatasetOut>,
 }
 
+/// One node of the findings graph.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GraphNodeOut {
+    /// Node id within this graph (`finding:<n>`, `file:<path>`, `rule:<name>`).
+    pub id: String,
+    /// Node kind: `finding`, `file` or `rule`.
+    pub kind: String,
+    /// Display label.
+    pub label: String,
+}
+
+/// One directed edge of the findings graph.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GraphEdgeOut {
+    /// Source node id.
+    pub from: String,
+    /// Target node id.
+    pub to: String,
+    /// Relation: `in_file` or `flagged_by`.
+    pub rel: String,
+}
+
+/// `graph`: findings, their files and rules, and the edges between them.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GraphResult {
+    /// Every node.
+    pub nodes: Vec<GraphNodeOut>,
+    /// Every edge.
+    pub edges: Vec<GraphEdgeOut>,
+}
+
+impl From<exfil_store::Graph> for GraphResult {
+    fn from(g: exfil_store::Graph) -> Self {
+        Self {
+            nodes: g
+                .nodes
+                .into_iter()
+                .map(|n| GraphNodeOut {
+                    id: n.id,
+                    kind: n.kind,
+                    label: n.label,
+                })
+                .collect(),
+            edges: g
+                .edges
+                .into_iter()
+                .map(|e| GraphEdgeOut {
+                    from: e.from,
+                    to: e.to,
+                    rel: e.rel,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// A record one edge away from another.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NeighborOut {
+    /// The edge relation (`in_file`, `flagged_by`, …).
+    pub rel: String,
+    /// True when the edge points from the asked-for record to this one.
+    pub outgoing: bool,
+    /// This record's id (`table:key`), usable with `get` and `neighbors`.
+    pub id: String,
+    /// This record's kind (its table).
+    pub kind: String,
+    /// Short display label.
+    pub label: String,
+    /// The record's fields; an unredacted finding snippet is withheld.
+    pub data: Value,
+}
+
+/// `neighbors`: everything one edge away from a record.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NeighborsResult {
+    /// The record id asked for.
+    pub id: String,
+    /// Its neighbors.
+    pub neighbors: Vec<NeighborOut>,
+}
+
+/// `export`: the whole findings graph as a portable snapshot.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExportResult {
+    /// The snapshot (`tables` by name); unredacted finding snippets are
+    /// withheld.
+    pub snapshot: Value,
+}
+
+/// One configured URL feed.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FeedOut {
+    /// The feed's name.
+    pub name: String,
+    /// Where it is fetched from.
+    pub url: String,
+}
+
+/// `feeds`: the configured URL feeds.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FeedsResult {
+    /// Every feed, by name.
+    pub feeds: Vec<FeedOut>,
+}
+
+/// One dataset source plugin.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SourceOut {
+    /// The plugin's name.
+    pub name: String,
+    /// The references it handles, as `pull` takes them.
+    pub schemes: String,
+}
+
+/// `sources`: the dataset source plugins.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SourcesResult {
+    /// Every source plugin.
+    pub sources: Vec<SourceOut>,
+}
+
+/// `config`: the resolved config file.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigResult {
+    /// The config file's path.
+    pub path: String,
+    /// Its contents, with every password, token and secret value masked.
+    pub contents: String,
+}
+
+/// One stored plugin setting.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SettingOut {
+    /// The setting's key.
+    pub key: String,
+    /// Its stored value.
+    pub value: String,
+}
+
+/// `plugin_settings`: a plugin's stored overrides.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSettingsResult {
+    /// The plugin asked for.
+    pub plugin: String,
+    /// Its stored overrides; empty when it runs on defaults.
+    pub settings: Vec<SettingOut>,
+}
+
+/// What a masked config value reads as.
+const MASK: &str = "\"••••\"";
+
+/// `toml` with the value of every `password`, `token` or `secret` key (or one
+/// ending in `_password`, `_token` or `_secret`) replaced by [`MASK`]. Every
+/// other line is kept as written.
+pub fn mask_secrets(toml: &str) -> String {
+    let secret = |key: &str| {
+        ["password", "token", "secret"]
+            .iter()
+            .any(|w| key == *w || key.ends_with(&format!("_{w}")))
+    };
+    let mut out = String::with_capacity(toml.len());
+    for line in toml.split_inclusive('\n') {
+        let (body, end) = match line.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (line, ""),
+        };
+        match body.split_once('=') {
+            Some((key, _)) if secret(key.trim().trim_matches('"')) => {
+                let indent = &body[..body.len() - body.trim_start().len()];
+                out.push_str(&format!("{indent}{} = {MASK}{end}", key.trim()));
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
+}
+
 /// How much of the target a scan examined.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -415,6 +606,17 @@ pub struct ScanResult {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn mask_secrets_keeps_other_lines() {
+        let out = mask_secrets(
+            "endpoint = \"x\"\n  password=\"y\"\nsecret = 'z'\ndb_token = \"t\"\ntokens = 3\n",
+        );
+        assert_eq!(
+            out,
+            "endpoint = \"x\"\n  password = \"••••\"\nsecret = \"••••\"\ndb_token = \"••••\"\ntokens = 3\n"
+        );
+    }
 
     #[test]
     fn withhold_value_replaces_only_unredacted_findings() {
