@@ -339,6 +339,9 @@ const TOOLS: &[Tool] = &[
                       optionally filtered by name, description, CWE, or severity.",
         params: &[
             Param::string("filter", "optional substring filter"),
+            Param::integer("limit", "rules to show")
+                .default(DefaultValue::Int(100))
+                .range(Some(1.0), Some(1000.0)),
         ],
     },
     Tool {
@@ -789,6 +792,11 @@ pub fn output_schema(tool: &str) -> Option<Value> {
     Some(match tool {
         "search" => schema_for::<SearchResult>(),
         "get" => schema_for::<GetResult>(),
+        "stats" => schema_for::<StatsResult>(),
+        "analyze" => schema_for::<AnalyzeResult>(),
+        "rules" => schema_for::<RulesResult>(),
+        "cwe" => schema_for::<CweResult>(),
+        "datasets" => schema_for::<DatasetsResult>(),
         _ => return None,
     })
 }
@@ -806,6 +814,14 @@ pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<ToolOutput,
             data(ops::search(ctx, str_arg("query"), limit, cursor).await)
         }
         "get" => data(ops::get(ctx, str_arg("id")).await),
+        "stats" => data(ops::stats(ctx).await),
+        "analyze" => data(ops::analyze(ctx, str_arg("query"), str_arg("format")).await),
+        "rules" => {
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+            data(ops::rules(ctx, str_arg("filter"), limit).await)
+        }
+        "cwe" => data(ops::cwe(ctx, str_arg("id")).await),
+        "datasets" => data(ops::datasets(ctx).await),
         _ => text_tool(ctx, name, args).await,
     }
 }
@@ -841,14 +857,9 @@ async fn run(
         // Reading the findings graph.
         "graph" => ops::graph(ctx, &text("query")).await,
         "neighbors" => ops::neighbors(ctx, &text("id")).await,
-        "analyze" => ops::analyze(ctx, &text("query"), &text("format")).await,
-        "stats" => ops::stats(ctx).await,
         "export" => ops::export(ctx).await,
 
         // Reading the catalog and config.
-        "rules" => ops::rules(ctx, &text("filter")).await,
-        "cwe" => ops::cwe(ctx, &text("id")).await,
-        "datasets" => ops::datasets(ctx).await,
         "feeds" => ops::feeds(ctx).await,
         "sources" => Ok(ops::sources()),
         "config" => ops::config(ctx),
