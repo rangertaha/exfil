@@ -726,43 +726,9 @@ fn explicit_scan_mode(active: bool, passive: bool) -> Option<ScanMode> {
 /// The plugin registry and field lookup live in `exfil-remote`, beside the
 /// plugins that publish them, so the MCP server can validate against the same
 /// schemas this binary does.
-use exfil_remote::{find_plugin_field, PLUGIN_SCHEMAS};
-
-/// Resolve a setting's effective value: a catalog override, else the config
-/// file's `[plugins.<plugin>]` table, else the field's own schema default.
-/// Best-effort — a store/config read failure, or a value that fails the
-/// field's own validation (e.g. a hand-edited config out of range), just
-/// falls through to the next layer rather than erroring, with a warning so
-/// an ignored value isn't silently mistaken for one that took effect.
-async fn resolve_plugin_setting(
-    config: Option<&std::path::Path>,
-    plugin: &str,
-    field: &exfil_config::FieldSchema,
-) -> String {
-    if let Ok(catalog) = open_catalog(config).await {
-        if let Ok(Some(v)) = catalog.get_plugin_setting(plugin, field.key).await {
-            match field.validate(&v) {
-                Ok(normalized) => return normalized,
-                Err(e) => eprintln!(
-                    "warning: stored {plugin}.{} override {v:?} is invalid ({e}); ignoring",
-                    field.key
-                ),
-            }
-        }
-    }
-    if let Ok(cfg) = exfil_config::load(config) {
-        if let Some(v) = cfg.plugin_field(plugin, field.key) {
-            match field.validate(&v) {
-                Ok(normalized) => return normalized,
-                Err(e) => eprintln!(
-                    "warning: config [plugins.{plugin}] {}={v:?} is invalid ({e}); ignoring",
-                    field.key
-                ),
-            }
-        }
-    }
-    field.default.to_string()
-}
+use exfil_remote::{
+    find_plugin_field, plugin_number, render_by_default, resolve_plugin_setting, PLUGIN_SCHEMAS,
+};
 
 /// List the plugins that publish a config schema.
 fn cmd_plugin_list() {
@@ -944,37 +910,16 @@ async fn cmd_scan(
     name: Option<String>,
 ) -> Result<()> {
     GATE_PENDING.store(fail_on.is_some(), std::sync::atomic::Ordering::SeqCst);
-    // Bounds come from the plugins that own them, not from flags on `scan`.
-    // `setting` resolves override → config → schema default, so the fallback
-    // here only fires if a plugin stops publishing the field at all.
-    async fn setting(
-        config: Option<&std::path::Path>,
-        plugin: &str,
-        key: &str,
-        fallback: usize,
-    ) -> usize {
-        match find_plugin_field(plugin, key) {
-            Some((_, field)) => resolve_plugin_setting(config, plugin, field)
-                .await
-                .parse()
-                .unwrap_or(fallback),
-            None => fallback,
-        }
-    }
-    async fn render_by_default(config: Option<&std::path::Path>) -> bool {
-        match find_plugin_field("web", "render") {
-            Some((_, field)) => resolve_plugin_setting(config, "web", field).await != "false",
-            None => true,
-        }
-    }
     let opts = target::Options {
         ports,
-        max_pages: Some(setting(config, "web", "max-pages", 64).await),
-        max_depth: Some(setting(config, "web", "max-depth", 2).await),
+        // Bounds come from the plugins that own them, not from flags on
+        // `scan`: a stored override, the config, or the schema default.
+        max_pages: Some(plugin_number(config, "web", "max-pages", 64).await),
+        max_depth: Some(plugin_number(config, "web", "max-depth", 2).await),
         driver: driver.map(String::from),
         // The flag beats config: `render = false` only changes the default.
         static_crawl: static_crawl || !render_by_default(config).await,
-        top_ports: setting(config, "scan", "top-ports", 100).await as u16,
+        top_ports: plugin_number(config, "scan", "top-ports", 100).await as u16,
         platform,
     };
     let target = target::parse(spec.as_deref(), &opts)?;

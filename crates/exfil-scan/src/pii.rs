@@ -24,6 +24,10 @@ use regex::Regex;
 
 use crate::Scanner;
 
+/// Narrows a match that failed validation to the part that passes, as
+/// a byte range of the match.
+type Window = fn(&str) -> Option<(usize, usize)>;
+
 /// One kind of PII, with how to detect and classify it.
 struct Pattern {
     /// Rule id carried onto the finding, e.g. `pii-email`.
@@ -39,7 +43,7 @@ struct Pattern {
     cwe: &'static str,
     /// For a match `validate` rejects, the byte range of a part of it that
     /// passes, if any: a card number with other digits run up against it.
-    window: Option<fn(&str) -> Option<(usize, usize)>>,
+    window: Option<Window>,
 }
 
 /// Flags personally identifiable information (PII) in text content.
