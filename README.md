@@ -37,7 +37,7 @@ flowchart LR
 
 **What it finds** — leaked credentials, vulnerable dependencies (with the fix), code-injection flows, supply-chain
 risks (malicious & typosquatted dependencies), malware signatures (YARA ·
-ClamAV), IOCs (bad domains/IPs/hashes), PII, photo metadata (EXIF GPS location, owner, serials), and Dockerfile and Kubernetes misconfigurations (Rego checks; Trivy's own checks run unchanged). Findings land in an embedded
+ClamAV), IOCs (bad domains/IPs/hashes), PII, photo metadata (EXIF GPS location, owner, serials), and misconfigurations in Dockerfiles, Kubernetes manifests, Terraform and Helm charts (Rego checks; Trivy's own Docker/Kubernetes checks run unchanged). Findings land in an embedded
 graph DB (or a remote cluster) you can query from the CLI or over MCP.
 
 📖 **Full documentation: <https://rangertaha.github.io/exfil/>**

@@ -78,6 +78,20 @@
   [trivy-checks](https://github.com/aquasecurity/trivy-checks) or your own
   Trivy policies load from `[plugins.rego] policies`; a check with a built-in
   check's ID (or alias) replaces it.
+  Terraform (`.tf`) files are read the way conftest reads them
+  (`input.resource.<type>.<name>`), with eight built-in checks
+  (`misconfig:TF-0001`…`TF-0008`) across AWS, Google Cloud and Azure: public
+  S3/Cloud Storage/Azure buckets, SSH or RDP open to the internet, unencrypted
+  EBS/EFS/RDS storage, publicly reachable databases, and wildcard IAM
+  policies. A value exfil cannot resolve without Terraform (`var.x`, a
+  reference) is left as its source text, so a check that compares against a
+  literal does not fire on an unknown — each file is read on its own, without
+  following variables across files or modules. (Trivy's own Terraform checks
+  read a cloud model built by its Go code and do not run here.) Helm charts
+  are rendered with `helm template` when `helm` is on `PATH`, and the manifests
+  they produce are checked like any other Kubernetes manifest, each reported
+  against the template that produced it; without `helm`, a chart is reported as
+  unchecked rather than skipped silently.
 - **Plugin DAG orchestration** — plugins are tasks declaring the artifact kinds
   they consume/produce (`Bytes → Ast → Matches`, `Bytes → Files`); a
   topological scheduler wires them by dependency, so new analyzers slot in

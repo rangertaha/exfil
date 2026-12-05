@@ -96,13 +96,21 @@ policies = ["/opt/trivy-checks/checks", "/opt/trivy-checks/lib", "policies/"]
 
 Each entry is a `.rego` file or a directory searched for them (`_test.rego`
 files are skipped; `~` is not expanded). Checks follow Trivy's conventions: a `# METADATA` block
-gives `custom.id`, `custom.severity` and `custom.input.selector` (`dockerfile`
-or `kubernetes`), and findings come from `deny` (or `warn`, `violation`)
-rules, usually through `result.new(msg, cause)`. Without metadata, the
+gives `custom.id`, `custom.severity` and `custom.input.selector` (`dockerfile`,
+`kubernetes` or `terraform`), and findings come from `deny` (or `warn`,
+`violation`) rules, usually through `result.new(msg, cause)`. Without metadata, the
 package name decides (`package mine.kubernetes.TEAM1` reads manifests and
 reports `misconfig:TEAM1`). A module that does not parse is skipped and
 reported; the built-in checks always run unless a configured check takes
 their ID.
+
+Dockerfiles, Kubernetes manifests, Terraform (`.tf`) files and Helm charts
+are all checked. Terraform is read as conftest reads it
+(`input.resource.<type>.<name>`); Trivy's own Terraform checks read a cloud
+model built by its Go code and do not run. A Helm chart (a directory with a
+`Chart.yaml`) is rendered with `helm template` — so `helm` must be on `PATH`,
+and it runs offline — and the rendered manifests are checked; without `helm`,
+the chart is reported as unchecked.
 
 ## Container images (`[plugins.image]`)
 
