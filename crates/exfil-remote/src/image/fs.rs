@@ -168,10 +168,6 @@ impl RemoteFs for ImageFs {
         read_entry(&self.pulled.layers, &listed.entry, limit_for(path))
     }
 
-    fn occurrence_keyed(&self) -> bool {
-        true
-    }
-
     fn annotate(&self, path: &str) -> Option<String> {
         let listed = self.files.get(path)?;
         let n = listed.entry.layer + 1;

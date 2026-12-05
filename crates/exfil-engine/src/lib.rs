@@ -939,17 +939,6 @@ pub trait RemoteFs: Send + Sync {
     /// Read one remote file's bytes.
     async fn read(&self, path: &str) -> Result<Vec<u8>>;
 
-    /// Whether each *occurrence* of a file is its own record. File records
-    /// are normally keyed by content alone, so identical bytes at two paths
-    /// share one record and its findings. A container image shares base
-    /// layers with other images, and a file can exist in an earlier layer
-    /// and again in the final view; keyed by content, scanning image B would
-    /// overwrite image A's paths and findings. When true, a record's id is
-    /// `blake3(path \0 content-hash)` instead.
-    fn occurrence_keyed(&self) -> bool {
-        false
-    }
-
     /// Provenance appended to every finding's snippet for `path` (and for
     /// files expanded out of it), as `<snippet> — <note>`.
     fn annotate(&self, _path: &str) -> Option<String> {
@@ -982,18 +971,18 @@ const DEPENDENCY_RULES: [&str; 5] = [
     exfil_scan::vuln::scanner::RULE_OS_UNCHECKED,
 ];
 
-/// The record id for `content_hash` at `path`: the content hash itself, or,
-/// for occurrence-keyed sources, one derived from the path too.
-fn record_id(content_hash: &str, path: &str, keyed: bool) -> String {
-    if keyed {
-        let mut h = blake3::Hasher::new();
-        h.update(path.as_bytes());
-        h.update(b"\0");
-        h.update(content_hash.as_bytes());
-        h.finalize().to_hex().to_string()
-    } else {
-        content_hash.to_string()
-    }
+/// The record id for `content_hash` at `path`: `blake3(path \0 hash)`.
+///
+/// Every occurrence of a file is its own record. Keyed by content alone,
+/// identical bytes at two places (two copies in a tree, two URLs serving one
+/// bundle, a file in two images) shared one record, and the last write took
+/// the other place's path and findings with it.
+fn record_id(content_hash: &str, path: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(path.as_bytes());
+    h.update(b"\0");
+    h.update(content_hash.as_bytes());
+    h.finalize().to_hex().to_string()
 }
 
 /// Scan a remote host's files with `pipeline`, persisting file and finding
@@ -1034,8 +1023,7 @@ pub async fn scan_remote(
                 continue;
             }
         };
-        let keyed = fs.occurrence_keyed();
-        let hash = record_id(&blake3::hash(&content).to_hex(), &path, keyed);
+        let hash = record_id(&blake3::hash(&content).to_hex(), &path);
         let extra = fs.extra_matches(&path, &content);
         let meta = FileMeta {
             path: path.clone(),
@@ -1076,15 +1064,7 @@ pub async fn scan_remote(
             contained_in: None,
             replaces_path: false,
         });
-        expand_into(
-            &hash,
-            processed.expanded,
-            &host,
-            pipeline,
-            1,
-            &mut results,
-            keyed,
-        );
+        expand_into(&hash, processed.expanded, &host, pipeline, 1, &mut results);
 
         let dependency_checks = fs.dependency_checks(&path);
         let note = fs.annotate(&path);
@@ -1196,7 +1176,7 @@ fn process_file(
     // Keyed by where the file is as well as what it holds: the same bytes at
     // two paths are two files, each with its own findings and stat entry.
     let abs_str = abs.display().to_string();
-    let hash = record_id(&content_hash, &abs_str, true);
+    let hash = record_id(&content_hash, &abs_str);
     let own = ownership(&md);
 
     let meta = FileMeta {
@@ -1229,15 +1209,7 @@ fn process_file(
         contained_in: None,
         replaces_path: true,
     });
-    expand_into(
-        &hash,
-        processed.expanded,
-        host,
-        pipeline,
-        1,
-        &mut results,
-        true,
-    );
+    expand_into(&hash, processed.expanded, host, pipeline, 1, &mut results);
     // An entry inside it that was not fully examined leaves the container
     // without its mtime too: otherwise the next scan would take the archive
     // as unchanged and never get back to that entry.
@@ -1316,13 +1288,12 @@ fn expand_into(
     pipeline: &Pipeline,
     depth: u32,
     out: &mut Vec<FileResult>,
-    keyed: bool,
 ) {
     if depth > MAX_EXPAND_DEPTH {
         return;
     }
     for vf in expanded {
-        let hash = record_id(&blake3::hash(&vf.content).to_hex(), &vf.path, keyed);
+        let hash = record_id(&blake3::hash(&vf.content).to_hex(), &vf.path);
         let size = vf.content.len() as u64;
         let vpath = PathBuf::from(&vf.path);
         let processed = run_pipeline(&vpath, vf.content, pipeline);
@@ -1347,15 +1318,7 @@ fn expand_into(
             contained_in: Some(container_hash.to_string()),
             replaces_path: false,
         });
-        expand_into(
-            &hash,
-            processed.expanded,
-            host,
-            pipeline,
-            depth + 1,
-            out,
-            keyed,
-        );
+        expand_into(&hash, processed.expanded, host, pipeline, depth + 1, out);
     }
 }
 
@@ -1377,9 +1340,7 @@ mod tests {
                 format!("AWS_KEY=AKIA0123456789ABCDE{}\n", i % 10),
             )
             .unwrap();
-            // Content must differ per file: `file` records are keyed by
-            // content hash, so identical files collapse to one record and the
-            // stat index would only know one of their paths.
+            // Distinct content per file keeps the fixture realistic.
             std::fs::write(
                 tree.join("docs").join(format!("d{i}.md")),
                 format!("just some prose, document {i}\n"),
@@ -2124,9 +2085,6 @@ mod tests {
         async fn read(&self, path: &str) -> Result<Vec<u8>> {
             self.inner.read(path).await
         }
-        fn occurrence_keyed(&self) -> bool {
-            true
-        }
         fn annotate(&self, _path: &str) -> Option<String> {
             self.note.clone()
         }
@@ -2237,6 +2195,39 @@ mod tests {
         assert!(s.store_time > std::time::Duration::ZERO, "{s:?}");
     }
 
+    /// Two URLs serving the same bytes (a shared bundle, a soft-404 page)
+    /// are two findings, one per place.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scan_remote_keeps_identical_files_apart() {
+        let base = std::env::temp_dir().join(format!("exfil-remote-dup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let body = b"AWS=AKIA0123456789ABCDEF\n".to_vec();
+        let fs = MemoryFs {
+            host: "site".into(),
+            files: [
+                ("/a.js".to_string(), body.clone()),
+                ("/b/a.js".to_string(), body),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let pipeline = default_pipeline().unwrap();
+        let store = Store::open_findings(&base).await.unwrap();
+        scan_remote(&fs, "/", &pipeline, &store, None)
+            .await
+            .unwrap();
+        let mut paths: Vec<String> = store
+            .search_findings("aws-access-key-id")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.path)
+            .collect();
+        paths.sort();
+        assert_eq!(paths, ["/a.js", "/b/a.js"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn scan_remote_finds_and_tags_host() {
         let base = std::env::temp_dir().join(format!("exfil-remote-test-{}", std::process::id()));
@@ -2264,9 +2255,7 @@ mod tests {
         let found = store.search_findings("aws-access-key-id").await.unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, "/srv/app/.env");
-        let hash = blake3::hash(b"AWS=AKIA0123456789ABCDEF\n")
-            .to_hex()
-            .to_string();
+        let hash = file_key(&store, "/srv/app/.env").await;
         let rec = store
             .get_record(&format!("file:{hash}"))
             .await
@@ -2759,7 +2748,7 @@ rule Detect_Evil {
         let stat = index.get(&abs).expect("oversize file is in the index");
         assert_eq!(
             stat.hash,
-            record_id(&expected, &abs, true),
+            record_id(&expected, &abs),
             "oversize file keeps a real hash"
         );
         assert_eq!(stat.size, MAX_SCAN_BYTES + 1);
