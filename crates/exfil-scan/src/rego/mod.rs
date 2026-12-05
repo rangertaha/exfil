@@ -182,7 +182,7 @@ impl RegoScanner {
             .iter()
             .map(|p| (false, p.path.as_str(), p.source.as_str()));
         for (is_builtin, path, source) in builtin.chain(extra) {
-            let name = match engine.add_policy(path.to_string(), source.to_string()) {
+            let name = match engine.add_policy(path.to_string(), hoist_imports(source)) {
                 Ok(name) => name,
                 Err(e) if strict || is_builtin => {
                     return Err(e).with_context(|| format!("load Rego policy {path}"));
@@ -402,6 +402,51 @@ fn input_named(s: &str) -> Option<Input> {
         "cloudformation" | "cloud_formation" | "cfn" => Some(Input::CloudFormation),
         _ => None,
     }
+}
+
+/// Move a module's `import` statements to just after its `package` line.
+///
+/// regorus (like OPA in strict mode) rejects an `import` that appears after a
+/// rule or definition, but some Trivy checks place one there, and OPA accepts
+/// them, so for Trivy compatibility we put every top-level import back where
+/// the language wants it. Only lines that begin an `import` statement at the
+/// start of the line are moved, so an `import` inside a rule body or a string
+/// is left alone. Line numbers below the package line may shift, which only
+/// affects a parse error's reported line, never a finding's (those come from
+/// the scanned file).
+fn hoist_imports(source: &str) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    let is_import = |l: &&str| l.starts_with("import ");
+    let Some(pkg) = lines.iter().position(|l| l.starts_with("package ")) else {
+        return source.to_string();
+    };
+    // The first line after the package that is not blank, a comment, or an
+    // import: where rules begin. An import after it is out of order.
+    let first_rule = lines[pkg + 1..].iter().position(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('#') && !l.starts_with("import ")
+    });
+    let Some(first_rule) = first_rule else {
+        return source.to_string();
+    };
+    if !lines[pkg + 1 + first_rule..].iter().any(is_import) {
+        return source.to_string(); // every import is already before the rules
+    }
+    let imports: Vec<&str> = lines[pkg + 1..]
+        .iter()
+        .copied()
+        .filter(|l| is_import(l))
+        .collect();
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if i == pkg {
+            out.push(*line);
+            out.extend(imports.iter().copied());
+        } else if !(i > pkg && is_import(line)) {
+            out.push(*line);
+        }
+    }
+    out.join("\n")
 }
 
 /// The rules a module defines that report findings: Trivy runs the ones
@@ -1342,6 +1387,38 @@ Resources:
         assert_eq!(rules(&scan(&builtin(), "pod.yaml", PRIVILEGED)), ["misconfig:KSV-0017"]);
         let found = scan(&builtin(), "stack.yaml", RISKY_CFN);
         assert!(!rules(&found).iter().any(|r| r.starts_with("misconfig:KSV")), "{found:#?}");
+    }
+
+    /// A check whose `import` comes after a definition (some Trivy checks do
+    /// this; OPA accepts it, regorus does not) is loaded by hoisting the
+    /// import, so it runs instead of being skipped.
+    #[test]
+    fn a_check_with_a_late_import_is_loaded_and_runs() {
+        let policy = Policy {
+            path: "late.rego".into(),
+            source: "# METADATA\n# title: late import\n# custom:\n#   id: LATE1\n#   severity: HIGH\n#   input:\n#     selector:\n#     - type: kubernetes\npackage user.kubernetes.LATE1\n\nimport rego.v1\n\nbad := \"default\"\n\nimport data.exfil.lib.k8s\n\ndeny contains res if {\n\tinput.metadata.namespace == bad\n\tsome c in k8s.containers\n\tres := result.new(sprintf(\"%s in the default namespace\", [c.name]), c)\n}\n".into(),
+        };
+        // new() is strict: it would error if the module did not parse.
+        let s = RegoScanner::new(&[policy]).unwrap();
+        let pod = PRIVILEGED.replace("name: web", "name: web\n  namespace: default");
+        let found = scan(&s, "pod.yaml", &pod);
+        assert!(rules(&found).contains(&"misconfig:LATE1"), "{found:#?}");
+    }
+
+    #[test]
+    fn hoist_imports_reorders_only_when_needed() {
+        // Already-ordered source is returned unchanged.
+        let ok = "package a\nimport rego.v1\n\ndeny := true\n";
+        assert_eq!(hoist_imports(ok), ok);
+        // A late import is moved up to just after the package line.
+        let late = "package a\nimport rego.v1\n\nx := 1\n\nimport data.lib.b\n\ndeny := true\n";
+        let fixed = hoist_imports(late);
+        let lines: Vec<&str> = fixed.lines().collect();
+        assert_eq!(lines[0], "package a");
+        assert_eq!(lines[1], "import rego.v1");
+        assert_eq!(lines[2], "import data.lib.b");
+        assert!(!fixed.contains("x := 1\n\nimport"), "{fixed}");
+        assert_eq!(fixed.matches("import data.lib.b").count(), 1);
     }
 
     #[test]
