@@ -18,6 +18,7 @@
 //! it belongs in the result the model sees, not in the transport's error slot.
 //! Only malformed protocol (an unknown method) is a JSON-RPC error.
 
+pub mod error;
 pub mod ops;
 pub mod tools;
 
@@ -77,10 +78,7 @@ async fn call_tool(ctx: &Ctx, params: Option<&Value>) -> std::result::Result<Val
 
     Ok(match tools::dispatch(ctx, name, &args).await {
         Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
-        Err(e) => json!({
-            "content": [{ "type": "text", "text": format!("error: {e:#}") }],
-            "isError": true,
-        }),
+        Err(e) => e.to_result(),
     })
 }
 
@@ -277,15 +275,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_failure_reports_is_error() {
+    async fn tool_failure_is_a_typed_error() {
         let (ctx, base) = ctx_with_finding().await;
-        // An invalid search field makes the tool return an error result.
         let resp = call(&ctx, "search", json!({"query": "bogus=1"})).await;
-        assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
-        assert!(resp["result"]["content"][0]["text"]
+        let r = &resp["result"];
+        assert_eq!(r["isError"], json!(true), "{resp}");
+        assert_eq!(r["structuredContent"]["error"]["kind"], "failed");
+        assert!(r["structuredContent"]["error"]["message"]
             .as_str()
             .unwrap()
-            .starts_with("error:"));
+            .contains("bogus"));
+        // The text block is the same JSON.
+        let text: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, r["structuredContent"]);
         let _ = std::fs::remove_dir_all(&base);
     }
 

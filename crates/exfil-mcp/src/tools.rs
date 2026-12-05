@@ -11,6 +11,7 @@
 
 use serde_json::{json, Value};
 
+use crate::error::ToolError;
 use crate::ops::{self, Ctx};
 use exfil_remote::target::Options;
 
@@ -411,7 +412,26 @@ pub fn exists(name: &str) -> bool {
 }
 
 /// Run one named tool with its arguments.
-pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<String> {
+///
+/// A bad `budget` is an `invalid_argument`; any other failure is `failed`.
+pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<String, ToolError> {
+    let budget = match args.get("budget").and_then(Value::as_str) {
+        Some(raw) if !raw.is_empty() => Some(
+            raw.parse::<exfil_engine::Budget>()
+                .map_err(|e| ToolError::invalid("budget", e.to_string()))?,
+        ),
+        _ => None,
+    };
+    Ok(run(ctx, name, args, budget).await?)
+}
+
+/// The tool itself.
+async fn run(
+    ctx: &Ctx,
+    name: &str,
+    args: &Value,
+    budget: Option<exfil_engine::Budget>,
+) -> anyhow::Result<String> {
     let text = |k: &str| {
         args.get(k)
             .and_then(Value::as_str)
@@ -458,12 +478,6 @@ pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<Str
                         .is_some_and(|r| r == "false"),
                 top_ports: 100,
                 platform: (!platform.is_empty()).then_some(platform),
-            };
-            let raw = text("budget");
-            let budget = if raw.is_empty() {
-                None
-            } else {
-                Some(raw.parse().map_err(|e| anyhow::anyhow!("{e}"))?)
             };
             let ignore_unfixed = args
                 .get("ignore_unfixed")
