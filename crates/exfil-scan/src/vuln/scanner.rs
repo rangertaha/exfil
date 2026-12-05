@@ -300,24 +300,6 @@ fn cvss_score(vector: &str) -> Option<f64> {
     }
 }
 
-/// The command that upgrades `name` to `version` with the tool that owns the
-/// lockfile `file`.
-fn fix_command(file: &str, name: &str, version: &str) -> String {
-    match file {
-        "yarn.lock" => format!("yarn add {name}@{version}"),
-        "pnpm-lock.yaml" => format!("pnpm add {name}@{version}"),
-        "package-lock.json" | "npm-shrinkwrap.json" => format!("npm install {name}@{version}"),
-        "poetry.lock" => format!("poetry add {name}@{version}"),
-        "uv.lock" => format!("uv add {name}=={version}"),
-        "Pipfile.lock" => format!("pipenv install {name}=={version}"),
-        "Cargo.lock" => format!("cargo update -p {name} --precise {version}"),
-        "go.mod" => format!("go get {name}@{version}"),
-        "Gemfile.lock" => format!("bundle update {name}"),
-        "composer.lock" => format!("composer require {name}:{version}"),
-        _ => format!("pip install {name}=={version}"), // requirements*.txt
-    }
-}
-
 impl VulnScanner {
     /// The index for `eco`, loading it on first use.
     fn index(&self, eco: Ecosystem) -> &Loaded {
@@ -420,7 +402,10 @@ impl VulnScanner {
         let remedy = match &g.fix {
             Some(v) => format!(
                 "fix: upgrade to {v} ({})",
-                fix_command(lockfile::file_name(path), &pkg.name, v)
+                lockfile::kind_for(path).map_or_else(
+                    || format!("pip install {}=={v}", pkg.name),
+                    |k| (k.fix)(&pkg.name, v),
+                )
             ),
             None => "no fix available".to_string(),
         };

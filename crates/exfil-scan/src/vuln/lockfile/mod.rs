@@ -142,39 +142,112 @@ pub(crate) fn file_name(path: &Path) -> &str {
     s.rsplit(['/', '\\', '!']).next().unwrap_or(s)
 }
 
+/// One lockfile format: how it is named, the ecosystem it belongs to, how
+/// it is parsed, and the command that upgrades a package in it. Every format
+/// is one row of [`LOCKFILES`], so a new one cannot be detected without also
+/// being parsed and given its own fix command.
+pub(crate) struct Kind {
+    /// Whether a file name is this format.
+    pub matches: fn(&str) -> bool,
+    /// The ecosystem its packages come from.
+    pub eco: Ecosystem,
+    /// Parse its text.
+    pub parse: fn(&str) -> Result<Parsed>,
+    /// The command that upgrades `name` to `version`.
+    pub fix: fn(&str, &str) -> String,
+}
+
+fn is_requirements(n: &str) -> bool {
+    n.starts_with("requirements") && n.ends_with(".txt")
+}
+
+/// Every lockfile format the scanner reads.
+pub(crate) static LOCKFILES: &[Kind] = &[
+    Kind {
+        matches: |n| n == "package-lock.json" || n == "npm-shrinkwrap.json",
+        eco: Ecosystem::Npm,
+        parse: npm::package_lock,
+        fix: |n, v| format!("npm install {n}@{v}"),
+    },
+    Kind {
+        matches: |n| n == "yarn.lock",
+        eco: Ecosystem::Npm,
+        parse: |c| Ok(npm::yarn_lock(c)),
+        fix: |n, v| format!("yarn add {n}@{v}"),
+    },
+    Kind {
+        matches: |n| n == "pnpm-lock.yaml",
+        eco: Ecosystem::Npm,
+        parse: |c| Ok(npm::pnpm_lock(c)),
+        fix: |n, v| format!("pnpm add {n}@{v}"),
+    },
+    Kind {
+        matches: |n| n == "poetry.lock",
+        eco: Ecosystem::PyPI,
+        parse: pypi::toml_lock,
+        fix: |n, v| format!("poetry add {n}@{v}"),
+    },
+    Kind {
+        matches: |n| n == "uv.lock",
+        eco: Ecosystem::PyPI,
+        parse: pypi::toml_lock,
+        fix: |n, v| format!("uv add {n}=={v}"),
+    },
+    Kind {
+        matches: |n| n == "Pipfile.lock",
+        eco: Ecosystem::PyPI,
+        parse: pypi::pipfile_lock,
+        fix: |n, v| format!("pipenv install {n}=={v}"),
+    },
+    Kind {
+        matches: is_requirements,
+        eco: Ecosystem::PyPI,
+        parse: |c| Ok(pypi::requirements(c)),
+        fix: |n, v| format!("pip install {n}=={v}"),
+    },
+    Kind {
+        matches: |n| n == "Cargo.lock",
+        eco: Ecosystem::CratesIo,
+        parse: cargo::cargo_lock,
+        fix: |n, v| format!("cargo update -p {n} --precise {v}"),
+    },
+    Kind {
+        matches: |n| n == "go.mod",
+        eco: Ecosystem::Go,
+        parse: |c| Ok(golang::go_mod(c)),
+        fix: |n, v| format!("go get {n}@{v}"),
+    },
+    Kind {
+        matches: |n| n == "Gemfile.lock",
+        eco: Ecosystem::RubyGems,
+        parse: |c| Ok(ruby::gemfile_lock(c)),
+        fix: |n, _| format!("bundle update {n}"),
+    },
+    Kind {
+        matches: |n| n == "composer.lock",
+        eco: Ecosystem::Packagist,
+        parse: composer::composer_lock,
+        fix: |n, v| format!("composer require {n}:{v}"),
+    },
+];
+
+/// The lockfile format `path` is, by its file name.
+pub(crate) fn kind_for(path: &Path) -> Option<&'static Kind> {
+    let name = file_name(path);
+    LOCKFILES.iter().find(|k| (k.matches)(name))
+}
+
 /// Which ecosystem's lockfile `path` is, by its file name.
 pub fn detect(path: &Path) -> Option<Ecosystem> {
-    match file_name(path) {
-        "package-lock.json" | "npm-shrinkwrap.json" | "yarn.lock" | "pnpm-lock.yaml" => {
-            Some(Ecosystem::Npm)
-        }
-        "poetry.lock" | "Pipfile.lock" | "uv.lock" => Some(Ecosystem::PyPI),
-        n if n.starts_with("requirements") && n.ends_with(".txt") => Some(Ecosystem::PyPI),
-        "Cargo.lock" => Some(Ecosystem::CratesIo),
-        "go.mod" => Some(Ecosystem::Go),
-        "Gemfile.lock" => Some(Ecosystem::RubyGems),
-        "composer.lock" => Some(Ecosystem::Packagist),
-        _ => None,
-    }
+    kind_for(path).map(|k| k.eco)
 }
 
 /// Parse the lockfile at `path` (already detected as `eco`).
 pub fn parse(eco: Ecosystem, path: &Path, content: &str) -> Result<Parsed> {
     let _ = eco;
-    match file_name(path) {
-        "package-lock.json" | "npm-shrinkwrap.json" => npm::package_lock(content),
-        "yarn.lock" => Ok(npm::yarn_lock(content)),
-        "pnpm-lock.yaml" => Ok(npm::pnpm_lock(content)),
-        "poetry.lock" | "uv.lock" => pypi::toml_lock(content),
-        "Pipfile.lock" => pypi::pipfile_lock(content),
-        n if n.starts_with("requirements") && n.ends_with(".txt") => {
-            Ok(pypi::requirements(content))
-        }
-        "Cargo.lock" => cargo::cargo_lock(content),
-        "go.mod" => Ok(golang::go_mod(content)),
-        "Gemfile.lock" => Ok(ruby::gemfile_lock(content)),
-        "composer.lock" => composer::composer_lock(content),
-        other => anyhow::bail!("not a supported lockfile: {other}"),
+    match kind_for(path) {
+        Some(k) => (k.parse)(content),
+        None => anyhow::bail!("not a supported lockfile: {}", file_name(path)),
     }
 }
 
@@ -231,5 +304,27 @@ mod tests {
             Some(Ecosystem::Packagist)
         );
         assert_eq!(detect(Path::new("my-yarn.lock.bak")), None);
+    }
+
+    /// Each format's fix command uses its own tool.
+    #[test]
+    fn every_lockfile_has_its_own_fix_command() {
+        for (file, want) in [
+            ("package-lock.json", "npm install a@1"),
+            ("npm-shrinkwrap.json", "npm install a@1"),
+            ("yarn.lock", "yarn add a@1"),
+            ("pnpm-lock.yaml", "pnpm add a@1"),
+            ("poetry.lock", "poetry add a@1"),
+            ("uv.lock", "uv add a==1"),
+            ("Pipfile.lock", "pipenv install a==1"),
+            ("requirements-dev.txt", "pip install a==1"),
+            ("Cargo.lock", "cargo update -p a --precise 1"),
+            ("go.mod", "go get a@1"),
+            ("Gemfile.lock", "bundle update a"),
+            ("composer.lock", "composer require a:1"),
+        ] {
+            let k = kind_for(Path::new(file)).expect(file);
+            assert_eq!((k.fix)("a", "1"), want, "{file}");
+        }
     }
 }
