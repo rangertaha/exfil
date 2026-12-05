@@ -796,6 +796,7 @@ mod tests {
                 indicators: None,
                 contained_in: None,
                 redacted,
+                ruleset: "",
             })
             .await
             .unwrap();

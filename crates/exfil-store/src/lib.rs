@@ -115,6 +115,10 @@ pub struct FileWrite<'a> {
     /// so a surface that must never show a secret (MCP) can withhold the
     /// snippets of a `--show-secrets` scan.
     pub redacted: bool,
+    /// The ruleset fingerprint the file was checked with, recorded on its
+    /// record so a later scan with other rules knows to read it again. Empty
+    /// when the caller has none.
+    pub ruleset: &'a str,
 }
 
 /// One finding as stored: its record id, whether its snippet was redacted,
@@ -453,7 +457,7 @@ impl Store {
     pub async fn file_index(&self) -> Result<HashMap<String, FileStat>> {
         let mut res = self
             .db
-            .query("SELECT abs, size, mtime, hash FROM file")
+            .query("SELECT abs, size, mtime, hash, ruleset FROM file")
             .await
             .context("load file index")?;
         let rows: Vec<FileStat> = res.take(0)?;
@@ -591,7 +595,7 @@ impl Store {
     pub async fn write_file(&self, w: &FileWrite<'_>) -> Result<()> {
         let mut sql = String::from(
             "BEGIN TRANSACTION; \
-             UPSERT $file CONTENT $meta; \
+             UPSERT $file CONTENT $meta; UPDATE $file SET ruleset = $ruleset; \
              DELETE $file<-in_file<-finding; DELETE $file<-in_file; ",
         );
         if !w.matches.is_empty() {
@@ -632,6 +636,7 @@ impl Store {
             .bind(("file", RecordId::from(("file", w.meta.hash.as_str()))))
             .bind(("h", w.meta.hash.clone()))
             .bind(("meta", w.meta.clone()))
+            .bind(("ruleset", w.ruleset.to_string()))
             .bind((
                 "data",
                 serde_json::to_value(
@@ -1767,8 +1772,11 @@ pub struct FileStat {
     pub size: u64,
     /// Modification time at last scan, as [`exfil_core::mtime_stamp`] renders it.
     pub mtime: String,
-    /// blake3 content hash recorded at last scan.
+    /// The file's record id at last scan.
     pub hash: String,
+    /// The ruleset fingerprint it was checked with, when one was recorded.
+    #[serde(default)]
+    pub ruleset: Option<String>,
 }
 
 impl FileStat {
@@ -2022,6 +2030,7 @@ mod tests {
             indicators: Some(ind.clone()),
             contained_in: Some("outer"),
             redacted: true,
+            ruleset: "",
         };
         store.write_file(&w).await.unwrap();
         // Rewriting replaces rather than adds.
@@ -2055,6 +2064,7 @@ mod tests {
             indicators: None,
             contained_in: None,
             redacted,
+            ruleset: "",
         }
     }
 
@@ -2142,6 +2152,7 @@ mod tests {
                     indicators: Some(ind.clone()),
                     contained_in: None,
                     redacted: true,
+                    ruleset: "",
                 })
                 .await
                 .unwrap();
