@@ -895,6 +895,41 @@ pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, Tool
     }
 }
 
+/// The scan tool's target options: its arguments, and otherwise the same
+/// settings the CLI resolves (a stored override, the config file, the
+/// plugin's schema default).
+async fn scan_options(ctx: &Ctx, args: &Value) -> Options {
+    let text = |k: &str| {
+        args.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let number = |k: &str| args.get(k).and_then(Value::as_u64).map(|n| n as usize);
+    let ports = text("ports");
+    let driver = text("driver");
+    let platform = text("platform");
+    let cfg = ctx.config();
+    Options {
+        ports: (!ports.is_empty()).then_some(ports),
+        max_pages: Some(match number("max_pages") {
+            Some(n) => n,
+            None => exfil_remote::plugin_number(cfg, "web", "max-pages", 64).await,
+        }),
+        max_depth: Some(match number("max_depth") {
+            Some(n) => n,
+            None => exfil_remote::plugin_number(cfg, "web", "max-depth", 2).await,
+        }),
+        driver: (!driver.is_empty()).then_some(driver),
+        // The argument beats config: `render = false` only changes the
+        // default.
+        static_crawl: args.get("static").and_then(Value::as_bool).unwrap_or(false)
+            || !exfil_remote::render_by_default(cfg).await,
+        top_ports: exfil_remote::plugin_number(cfg, "scan", "top-ports", 100).await as u16,
+        platform: (!platform.is_empty()).then_some(platform),
+    }
+}
+
 /// `scan`, with its arguments turned into scan options. A bad `budget` is an
 /// `invalid_argument`.
 async fn scan_tool(ctx: &Ctx, args: &Value) -> Result<Value, ToolError> {
@@ -904,7 +939,6 @@ async fn scan_tool(ctx: &Ctx, args: &Value) -> Result<Value, ToolError> {
             .unwrap_or("")
             .to_string()
     };
-    let number = |k: &str| args.get(k).and_then(Value::as_u64).map(|n| n as usize);
     let budget = match args.get("budget").and_then(Value::as_str) {
         Some(raw) if !raw.is_empty() => Some(
             raw.parse::<exfil_engine::Budget>()
@@ -912,24 +946,7 @@ async fn scan_tool(ctx: &Ctx, args: &Value) -> Result<Value, ToolError> {
         ),
         _ => None,
     };
-    let ports = text("ports");
-    let driver = text("driver");
-    let platform = text("platform");
-    let opts = Options {
-        ports: (!ports.is_empty()).then_some(ports),
-        max_pages: number("max_pages"),
-        max_depth: number("max_depth"),
-        driver: (!driver.is_empty()).then_some(driver),
-        // The argument beats config: `render = false` only changes the
-        // default.
-        static_crawl: args.get("static").and_then(Value::as_bool).unwrap_or(false)
-            || exfil_config::load(ctx.config())
-                .ok()
-                .and_then(|c| c.plugin_field("web", "render"))
-                .is_some_and(|r| r == "false"),
-        top_ports: 100,
-        platform: (!platform.is_empty()).then_some(platform),
-    };
+    let opts = scan_options(ctx, args).await;
     let ignore_unfixed = args
         .get("ignore_unfixed")
         .and_then(Value::as_bool)
@@ -950,6 +967,33 @@ async fn scan_tool(ctx: &Ctx, args: &Value) -> Result<Value, ToolError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without arguments, the MCP scan uses the configured crawl and port
+    /// settings, as `exfil scan` does, not fixed numbers.
+    #[tokio::test]
+    async fn scan_options_come_from_config_when_not_given() {
+        let dir = std::env::temp_dir().join(format!("exfil-mcp-opts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.toml");
+        std::fs::write(
+            &config,
+            "[database]\nendpoint = \"mem://\"\n[plugins.scan]\ntop-ports = 7\n\
+             [plugins.web]\nmax-pages = 5\nmax-depth = 1\nrender = false\n",
+        )
+        .unwrap();
+        let ctx = Ctx {
+            store_dir: dir.join("store"),
+            config: Some(config),
+        };
+        let o = scan_options(&ctx, &json!({})).await;
+        assert_eq!(o.top_ports, 7);
+        assert_eq!(o.max_pages, Some(5));
+        assert_eq!(o.max_depth, Some(1));
+        assert!(o.static_crawl);
+        // An argument still wins.
+        let o = scan_options(&ctx, &json!({"max_pages": 9})).await;
+        assert_eq!(o.max_pages, Some(9));
+    }
 
     #[test]
     fn every_tool_is_dispatchable_and_tagged() {
