@@ -115,14 +115,18 @@ impl LayerIndex {
                 _ => {} // directories, devices, fifos
             }
         }
+        // The last entry at each path, so a link resolves in one lookup
+        // rather than a scan of the layer per link.
+        let mut last: std::collections::HashMap<String, usize> = out
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, (p, _))| (p.clone(), i))
+            .collect();
         for (path, target) in hardlinks {
-            if let Some(e) = out
-                .entries
-                .iter()
-                .rev()
-                .find(|(p, _)| *p == target)
-                .map(|(_, e)| e.clone())
-            {
+            if let Some(&i) = last.get(&target) {
+                let e = out.entries[i].1.clone();
+                last.insert(path.clone(), out.entries.len());
                 out.entries.push((path, e));
             }
         }
@@ -151,11 +155,11 @@ impl View {
                 } else {
                     format!("{dir}/")
                 };
-                view.remove_where(|p| p.starts_with(&prefix), by);
+                view.remove_prefixed(&prefix, by);
             }
             for gone in &layer.whiteouts {
-                let prefix = format!("{gone}/");
-                view.remove_where(|p| p == gone || p.starts_with(&prefix), by);
+                view.remove_path(gone, by);
+                view.remove_prefixed(&format!("{gone}/"), by);
             }
             // An entry replaces whatever lower layers had at its path: a file
             // over a directory takes the directory's contents with it, and a
@@ -208,19 +212,25 @@ impl View {
         }
     }
 
-    /// Move every final path matching `pred` to the earlier set.
-    fn remove_where(&mut self, pred: impl Fn(&str) -> bool, by: usize) {
+    /// Move every final path starting with `prefix` to the earlier set: a
+    /// range of the ordered map, not a scan of every path.
+    fn remove_prefixed(&mut self, prefix: &str, by: usize) {
         let gone: Vec<String> = self
             .final_view
-            .keys()
-            .filter(|p| pred(p))
-            .cloned()
+            .range(prefix.to_string()..)
+            .take_while(|(p, _)| p.starts_with(prefix))
+            .map(|(p, _)| p.clone())
             .collect();
         for p in gone {
-            if let Some(e) = self.final_view.remove(&p) {
-                if e.kind == EntryKind::File {
-                    self.earlier.push((p, e, by));
-                }
+            self.remove_path(&p, by);
+        }
+    }
+
+    /// Move the final path `p`, if present, to the earlier set.
+    fn remove_path(&mut self, p: &str, by: usize) {
+        if let Some(e) = self.final_view.remove(p) {
+            if e.kind == EntryKind::File {
+                self.earlier.push((p.to_string(), e, by));
             }
         }
     }
@@ -417,6 +427,36 @@ mod tests {
 
     fn finals(v: &View) -> Vec<&str> {
         v.final_files().map(|(p, _)| p).collect()
+    }
+
+    /// A layer of many hardlinks and whiteouts (cheap to make, well under the
+    /// size limit) is merged in time linear in its entries.
+    #[test]
+    fn many_hardlinks_and_whiteouts_merge_quickly() {
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let n = 30_000;
+        let mut base: Vec<Item> = (0..n)
+            .map(|i| File(leak(format!("d/f{i}")), b"x"))
+            .collect();
+        base.extend((0..n).map(|i| Hard(leak(format!("h/l{i}")), leak(format!("d/f{i}")))));
+        let wh: Vec<Item> = (0..n)
+            .map(|i| File(leak(format!("x/.wh.g{i}")), b""))
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let tars = [
+            tar_of(dir.path(), "0.tar", &base),
+            tar_of(dir.path(), "1.tar", &wh),
+        ];
+        let t = std::time::Instant::now();
+        let idx = tars
+            .iter()
+            .enumerate()
+            .map(|(i, t)| LayerIndex::build(i, t).unwrap())
+            .collect();
+        let v = View::build(idx);
+        let took = t.elapsed();
+        assert_eq!(v.final_files().count(), 2 * n);
+        assert!(took.as_secs() < 3, "took {took:?}");
     }
 
     #[test]
