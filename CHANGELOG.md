@@ -13,6 +13,10 @@ and this project adheres to
 - Photo metadata scanning: EXIF GPS location, camera owner or photographer,
   and camera or lens serial numbers in JPEG, TIFF, HEIC, PNG, WebP and DNG
   files (`exif-gps-location`, `exif-camera-owner`, `exif-device-serial`).
+- Misconfiguration scanning with Rego (regorus, in-process): Dockerfiles and
+  Kubernetes manifests, nine built-in checks (`misconfig:DS-0001`…`KSV-0023`),
+  and Trivy-compatible inputs so Trivy's own checks and custom Trivy policies
+  run from `[plugins.rego] policies` (files or directories of `.rego`).
 
 ## [0.0.1] - 2026-08-05
 

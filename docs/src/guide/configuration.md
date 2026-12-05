@@ -87,6 +87,23 @@ url = "https://mirror.internal/exfil-datasets/"   # or file:///srv/exfil-dataset
 `EXFIL_DATASETS_URL` beats this. The mirror must hold the manifest's `.sig`
 file too: exfil installs nothing it cannot verify.
 
+## Misconfiguration checks (`[plugins.rego]`)
+
+```toml
+[plugins.rego]
+policies = ["/opt/trivy-checks/checks", "/opt/trivy-checks/lib", "policies/"]
+```
+
+Each entry is a `.rego` file or a directory searched for them (`_test.rego`
+files are skipped; `~` is not expanded). Checks follow Trivy's conventions: a `# METADATA` block
+gives `custom.id`, `custom.severity` and `custom.input.selector` (`dockerfile`
+or `kubernetes`), and findings come from `deny` (or `warn`, `violation`)
+rules, usually through `result.new(msg, cause)`. Without metadata, the
+package name decides (`package mine.kubernetes.TEAM1` reads manifests and
+reports `misconfig:TEAM1`). A module that does not parse is skipped and
+reported; the built-in checks always run unless a configured check takes
+their ID.
+
 ## Container images (`[plugins.image]`)
 
 ```toml

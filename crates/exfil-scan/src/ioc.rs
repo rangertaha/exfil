@@ -183,7 +183,7 @@ mod tests {
         let hash = hex::encode(Sha256::digest(&bin));
         let rules = vec![hash_rule("evil-bin", &format!("sha256:{hash}"))];
         let (pipeline, _) =
-            crate::pipeline_with_rules(rules, "", "", exfil_core::SnippetPolicy::Redact, None)
+            crate::pipeline_with_rules(rules, "", "", &[], exfil_core::SnippetPolicy::Redact, None)
                 .unwrap();
         let out = pipeline
             .run_file_binary_only(std::path::Path::new("evil.bin"), bin)

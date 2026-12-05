@@ -66,6 +66,7 @@ pub mod log;
 pub mod nearmiss;
 pub mod netioc;
 pub mod pii;
+pub mod rego;
 pub mod sqlite;
 pub mod supply;
 pub mod taint;
@@ -170,6 +171,7 @@ pub fn default_pipeline() -> Result<Pipeline> {
         Box::new(ScanTask(SupplyChainScanner)),
         Box::new(ScanTask(PiiScanner::new())),
         Box::new(ScanTask(ExifScanner)),
+        Box::new(ScanTask(rego::RegoScanner::new(&[])?)),
         Box::new(ScanTask(LogScanner::new())),
         // Extract observables (emails, domains, IPs, URLs, hashes) for the graph
         // and for the checker plugins that consume them.
@@ -186,13 +188,16 @@ pub fn default_pipeline() -> Result<Pipeline> {
 /// Build the standard pipeline with an explicit regex ruleset (leniently
 /// compiled) and ClamAV signature text, for scanning with catalog-loaded
 /// datasets and malware signatures instead of only the built-in rules.
-/// `clamav_signatures` may be empty (that scanner then does nothing). `vuln`,
-/// when given, matches lockfiles against the local OSV index. Returns the
-/// pipeline and the names of any skipped regex patterns.
+/// `clamav_signatures` may be empty (that scanner then does nothing).
+/// `rego_policies` are checked alongside the built-in misconfiguration
+/// checks. `vuln`, when given, matches lockfiles against the local OSV
+/// index. Returns the pipeline and the names of anything skipped: regex
+/// patterns that would not compile, and Rego modules that would not parse.
 pub fn pipeline_with_rules(
     rules: Vec<Rule>,
     clamav_signatures: &str,
     yara_rules: &str,
+    rego_policies: &[rego::Policy],
     policy: exfil_core::SnippetPolicy,
     vuln: Option<VulnScanner>,
 ) -> Result<(Pipeline, Vec<String>)> {
@@ -201,7 +206,9 @@ pub fn pipeline_with_rules(
     let leak = LeakScanner::new(&rules);
     let (clamav, _clamav_skipped) = ClamavScanner::from_signatures(clamav_signatures);
     let yara = YaraScanner::from_sources(yara_rules)?;
-    let (mut regex, skipped) = RegexScanner::new_lenient(rules);
+    let (rego, rego_skipped) = rego::RegoScanner::new_lenient(rego_policies)?;
+    let (mut regex, mut skipped) = RegexScanner::new_lenient(rules);
+    skipped.extend(rego_skipped);
     if policy == exfil_core::SnippetPolicy::ShowSecrets {
         regex = regex.showing_secrets();
     }
@@ -216,6 +223,7 @@ pub fn pipeline_with_rules(
         Box::new(ScanTask(SupplyChainScanner)),
         Box::new(ScanTask(PiiScanner::new())),
         Box::new(ScanTask(ExifScanner)),
+        Box::new(ScanTask(rego)),
         Box::new(ScanTask(LogScanner::new())),
         Box::new(IndicatorExtractor),
         Box::new(DomainTyposquatScanner::default()),
@@ -425,7 +433,7 @@ mod tests {
     fn pipeline_records_its_snippet_policy() {
         use exfil_core::SnippetPolicy;
         for policy in [SnippetPolicy::ShowSecrets, SnippetPolicy::Redact] {
-            let (p, _) = pipeline_with_rules(vec![], "", "", policy, None).unwrap();
+            let (p, _) = pipeline_with_rules(vec![], "", "", &[], policy, None).unwrap();
             assert_eq!(p.policy(), policy);
         }
     }

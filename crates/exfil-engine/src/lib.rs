@@ -2144,6 +2144,7 @@ mod tests {
             exfil_scan::builtin_rules(),
             "",
             "",
+            &[],
             Default::default(),
             Some(exfil_scan::VulnScanner::new(empty_osv.path().to_path_buf())),
         )
@@ -2326,6 +2327,7 @@ rule Detect_Evil {
             exfil_scan::builtin_rules(),
             "",
             yara_rules,
+            &[],
             Default::default(),
             None,
         )
@@ -2894,6 +2896,7 @@ rule Detect_Evil {
             exfil_scan::builtin_rules(),
             "",
             "",
+            &[],
             Default::default(),
             Some(exfil_scan::VulnScanner::new(osv)),
         )

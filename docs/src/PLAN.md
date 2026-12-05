@@ -313,10 +313,13 @@ release.
 - **Major dependency upgrades** — `zip` 2 → 9 and `surrealdb` 2 → 3 (the bulk
   of the remaining Dependabot advisories); the compatible updates are on
   `chore/deps`, not yet pushed.
-- **IaC and config misconfiguration** — Dockerfile, Kubernetes, Terraform,
-  CloudFormation and Helm checks, the largest gap against Trivy and Snyk.
-  Trivy's checks are Rego policies; `regorus` (Microsoft, pure Rust) can
-  evaluate Rego in-process. Checkov and KICS publish comparable rule sets.
+- **IaC and config misconfiguration, the rest** — Dockerfile and Kubernetes
+  checks are done (Rego, Trivy-compatible inputs; all 203 of trivy-checks'
+  Docker and Kubernetes checks load and run). Still to do: Terraform and
+  CloudFormation (Trivy's checks for them read its Go cloud model, which
+  would have to be rebuilt), Helm (render templates first), per-field line
+  numbers in manifests, and fetching trivy-checks with `exfil update` rather
+  than a manual checkout.
 - **License detection** — identify each dependency's and file's license with
   `askalono` (pure Rust, SPDX license list), for license findings and an
   allow/deny policy.

@@ -66,6 +66,18 @@
   (`exif-gps-location`, shown only to about 11 km), the camera owner or
   photographer (`exif-camera-owner`), and camera or lens serial numbers
   (`exif-device-serial`), with names and serials masked.
+- **Misconfigurations (Rego)** — Dockerfiles (`Dockerfile`, `Containerfile`,
+  `*.dockerfile`) and Kubernetes manifests (each YAML document with an
+  `apiVersion` and `kind`) are checked by Rego policies, evaluated in-process
+  with regorus. Built in: unpinned base images (`misconfig:DS-0001`), images
+  that run as root (`DS-0002`), port 22 exposed (`DS-0004`), `ADD` for local
+  files (`DS-0005`), privilege escalation allowed (`KSV-0001`), the
+  `SYS_ADMIN` capability (`KSV-0005`), host networking (`KSV-0009`),
+  privileged containers (`KSV-0017`) and hostPath volumes (`KSV-0023`).
+  Inputs have the shapes Trivy gives its checks, so a checkout of
+  [trivy-checks](https://github.com/aquasecurity/trivy-checks) or your own
+  Trivy policies load from `[plugins.rego] policies`; a check with a built-in
+  check's ID (or alias) replaces it.
 - **Plugin DAG orchestration** — plugins are tasks declaring the artifact kinds
   they consume/produce (`Bytes → Ast → Matches`, `Bytes → Files`); a
   topological scheduler wires them by dependency, so new analyzers slot in
