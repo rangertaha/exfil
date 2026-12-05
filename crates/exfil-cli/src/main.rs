@@ -44,6 +44,9 @@ Examples:
 
 Docs: https://rangertaha.github.io/exfil/";
 
+/// Set while a scan's `--fail-on` gate is still to be evaluated.
+static GATE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Exit quietly when the reader of our stdout goes away.
 ///
 /// Rust ignores `SIGPIPE`, so `exfil search | head -5` does not stop at the
@@ -56,6 +59,10 @@ Docs: https://rangertaha.github.io/exfil/";
 /// recognise the one panic that means "nobody is listening any more" and exit
 /// 0, because that is a normal end to a pipeline rather than a failure. Every
 /// other panic keeps the default hook's message and backtrace.
+///
+/// The exception is a scan whose `--fail-on` gate has not run yet
+/// ([`GATE_PENDING`]): exiting 0 there would read as a passed gate in CI, so
+/// it exits 1, "could not finish", instead.
 fn quiet_on_broken_pipe() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -69,7 +76,8 @@ fn quiet_on_broken_pipe() {
         // pipe is being closed") or ERROR_BROKEN_PIPE (109).
         let closed = ["Broken pipe", "(os error 232)", "(os error 109)"];
         if closed.iter().any(|c| msg.contains(c)) {
-            std::process::exit(0);
+            let pending = GATE_PENDING.load(std::sync::atomic::Ordering::SeqCst);
+            std::process::exit(if pending { 1 } else { 0 });
         }
         default(info);
     }));
@@ -911,32 +919,6 @@ fn prompt_field(field: &'static exfil_config::FieldSchema, current: &str) -> Res
     }
 }
 
-/// The walk policy for this run: the `--respect-gitignore` flag, plus any
-/// `skip-dirs` the config file replaces the built-in list with.
-///
-/// Which directories are worth skipping is a property of a project, not of
-/// exfil — a monorepo's `vendor/` may be the most interesting tree in it — so
-/// the list is one editable value rather than a constant baked into the walk.
-/// An unreadable config falls back to the defaults instead of failing the scan.
-fn walk_policy(
-    config: Option<&std::path::Path>,
-    respect_gitignore: bool,
-) -> exfil_engine::WalkPolicy {
-    let configured = exfil_config::load(config)
-        .ok()
-        .map(|cfg| cfg.plugin_strings("scan", "skip-dirs"))
-        .filter(|dirs| !dirs.is_empty());
-    exfil_engine::WalkPolicy {
-        respect_gitignore,
-        skip_dirs: configured.unwrap_or_else(|| {
-            exfil_engine::DEFAULT_SKIP_DIRS
-                .iter()
-                .map(|s| s.to_string())
-                .collect()
-        }),
-    }
-}
-
 /// Dispatch a scan by the shape of `target` — resolved by
 /// [`exfil_remote::target`], which the MCP server uses too, so a spec means the
 /// same thing however it arrives. Progress renders live: a ratatui gauge on a
@@ -961,6 +943,7 @@ async fn cmd_scan(
     model_name: &str,
     name: Option<String>,
 ) -> Result<()> {
+    GATE_PENDING.store(fail_on.is_some(), std::sync::atomic::Ordering::SeqCst);
     // Bounds come from the plugins that own them, not from flags on `scan`.
     // `setting` resolves override → config → schema default, so the fallback
     // here only fires if a plugin stops publishing the field at all.
@@ -1143,7 +1126,7 @@ async fn cmd_scan(
         budget,
         ruleset: fingerprint,
         name: name.unwrap_or_default(),
-        walk: walk_policy(config, respect_gitignore),
+        walk: exfil_engine::setup::walk_policy(config, respect_gitignore),
     };
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1288,6 +1271,7 @@ async fn cmd_scan(
             // broke" and treat them differently.
             std::process::exit(2);
         }
+        GATE_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
     }
     Ok(())
 }
@@ -2146,6 +2130,22 @@ fn confirm(question: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{find_plugin_field, resolve_plugin_setting};
+    use exfil_engine::setup::walk_policy;
+
+    /// `skip-dirs` replaces the built-in list, so an empty list replaces it
+    /// with nothing, rather than reading as unset.
+    #[test]
+    fn an_empty_skip_dirs_list_skips_no_build_directories() {
+        let dir = std::env::temp_dir().join(format!("exfil-cli-skipdirs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[plugins.scan]\nskip-dirs = []\n").unwrap();
+        let policy = walk_policy(Some(&path), false);
+        assert!(!policy.skips("node_modules"));
+        std::fs::write(&path, "[plugins.scan]\n").unwrap();
+        assert!(walk_policy(Some(&path), false).skips("node_modules"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn resolve_plugin_setting_falls_back_when_config_value_is_out_of_range() {

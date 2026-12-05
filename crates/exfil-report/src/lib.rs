@@ -437,8 +437,8 @@ impl Reporter for MarkdownReporter {
             for h in &hotspots {
                 writeln!(
                     w,
-                    "| `{}` | {} | {:.0}% |",
-                    h.directory,
+                    "| {} | {} | {:.0}% |",
+                    md_code(&h.directory),
                     h.findings,
                     h.share * 100.0
                 )?;
@@ -455,12 +455,12 @@ impl Reporter for MarkdownReporter {
                     .unwrap_or_else(|| "-".into());
                 writeln!(
                     w,
-                    "| {} | {} | {}:{} | `{}` |",
+                    "| {} | {} | {}:{} | {} |",
                     md_cell(&m.rule),
                     sev,
                     md_cell(&m.path),
                     m.line,
-                    md_cell(&m.snippet)
+                    md_code(&m.snippet)
                 )?;
             }
         }
@@ -519,6 +519,52 @@ fn md_cell(s: &str) -> String {
         }
     }
     out
+}
+
+/// `path` as a URI reference for SARIF: every byte outside RFC 3986's
+/// unreserved set and the path separators is percent-encoded, so a space or
+/// `#` in a file name does not turn into a fragment or an invalid URI.
+fn uri_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            b'\\' => out.push('/'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// `s` as a Markdown table cell's code span. Backslash escapes are literal
+/// inside a code span, so a backtick in `s` is kept by fencing with one more
+/// backtick than its longest run (padded with spaces, which the fence strips),
+/// not by `\``. Pipes and line breaks are escaped as in [`md_cell`]; a GFM
+/// table honours `\|` even inside a code span.
+fn md_code(s: &str) -> String {
+    let mut body = String::with_capacity(s.len());
+    let (mut run, mut longest) = (0usize, 0usize);
+    for c in s.chars() {
+        if c == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+        match c {
+            '|' => body.push_str("\\|"),
+            '\n' | '\r' => body.push(' '),
+            c if (c as u32) < 0x20 => body.push(' '),
+            _ => body.push(c),
+        }
+    }
+    if longest == 0 {
+        return format!("`{body}`");
+    }
+    let fence = "`".repeat(longest + 1);
+    format!("{fence} {body} {fence}")
 }
 
 impl Reporter for JunitReporter {
@@ -617,7 +663,7 @@ impl Reporter for SarifReporter {
                 // SARIF regions are 1-based; a 0 line means "no specific line",
                 // so attach a region only when we have a real position.
                 let mut physical = serde_json::json!({
-                    "artifactLocation": { "uri": m.path },
+                    "artifactLocation": { "uri": uri_path(&m.path) },
                 });
                 if m.line >= 1 {
                     let mut region = serde_json::json!({ "startLine": m.line });
@@ -741,6 +787,20 @@ mod tests {
         assert!(out.contains("k = v \\| x"));
     }
 
+    /// A backslash is literal inside a code span, so a backtick in a snippet
+    /// needs a longer fence, not `\``; and a directory cell is as untrusted
+    /// as a path cell.
+    #[test]
+    fn markdown_code_spans_survive_backticks_and_pipes() {
+        let mut a = sample();
+        a.findings[0].path = "a|b/x.env".into();
+        a.findings[1].path = "c/y.env".into();
+        a.findings[0].snippet = Snippet::verbatim("run `id`");
+        let out = render(&MarkdownReporter, &a);
+        assert!(out.contains("| `` run `id` `` |"), "{out}");
+        assert!(out.contains("| `a\\|b` |"), "{out}");
+    }
+
     #[test]
     fn empty_analysis_still_renders() {
         let empty = Analysis::default();
@@ -815,6 +875,22 @@ mod tests {
             1
         );
         assert_eq!(v2["runs"][0]["results"][1]["ruleIndex"], 0);
+    }
+
+    /// A SARIF `uri` is a URI reference: a space, `#` or `%` in a path is
+    /// percent-encoded, or a consumer reads `#` as a fragment.
+    #[test]
+    fn sarif_uris_are_percent_encoded() {
+        let mut m = finding("aws-key", Severity::High);
+        m.path = "my dir/a#1%.env".into();
+        let a = Analysis {
+            findings: vec![m],
+            files: 1,
+            scans: 1,
+        };
+        let v: serde_json::Value = serde_json::from_str(&render(&SarifReporter, &a)).unwrap();
+        let loc = &v["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
+        assert_eq!(loc["artifactLocation"]["uri"], "my%20dir/a%231%25.env");
     }
 
     #[test]

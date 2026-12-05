@@ -387,6 +387,29 @@ pub fn scope_forms(path: &Path) -> Vec<String> {
     forms
 }
 
+/// The walk policy for a scan: `respect_gitignore`, plus the `skip-dirs` the
+/// config file replaces the built-in list with. Shared by the CLI and the MCP
+/// server, so a configured tree is walked the same whichever surface asks.
+///
+/// Which directories are worth skipping is a property of a project, not of
+/// exfil (a monorepo's `vendor/` may be the most interesting tree in it), so
+/// the list is one editable value. An explicitly empty list skips none of
+/// them; an unreadable config falls back to the defaults rather than failing.
+pub fn walk_policy(config: Option<&Path>, respect_gitignore: bool) -> crate::WalkPolicy {
+    let configured = exfil_config::load(config)
+        .ok()
+        .and_then(|cfg| cfg.plugin_strings_if_set("scan", "skip-dirs"));
+    crate::WalkPolicy {
+        respect_gitignore,
+        skip_dirs: configured.unwrap_or_else(|| {
+            crate::DEFAULT_SKIP_DIRS
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        }),
+    }
+}
+
 /// Whether finding path `path` lies inside any of `roots`.
 pub fn under_any(path: &str, roots: &[String]) -> bool {
     roots.iter().any(|root| under(path, root))
