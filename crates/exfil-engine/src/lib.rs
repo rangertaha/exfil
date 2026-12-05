@@ -1173,6 +1173,14 @@ fn process_file(
         &mut results,
         true,
     );
+    // An entry inside it that was not fully examined leaves the container
+    // without its mtime too: otherwise the next scan would take the archive
+    // as unchanged and never get back to that entry.
+    if results.iter().skip(1).any(|r| r.examined != Examined::Yes) {
+        if let Some(container) = results.first_mut() {
+            container.meta.mtime.clear();
+        }
+    }
 
     Ok(WalkOutcome::Scanned(results))
 }
@@ -1364,6 +1372,48 @@ mod tests {
             assert!(s.matches >= 1, "pass {pass}: the secret is still found");
         }
         assert!(!store.search_stored("").await.unwrap().is_empty());
+    }
+
+    /// An archive whose inner entry a task failed on is read again next
+    /// scan: unchanged on disk, but not yet fully examined.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_archive_with_a_failed_entry_is_retried() {
+        use std::io::Write;
+        let base =
+            std::env::temp_dir().join(format!("exfil-engine-zipfail-{}", std::process::id()));
+        let tree = base.join("tree");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&tree).unwrap();
+        let mut zip_bytes = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+            let opts: zip::write::FileOptions<()> = zip::write::FileOptions::default();
+            w.start_file("notes.txt", opts).unwrap();
+            w.write_all(b"plain text\n").unwrap();
+            w.finish().unwrap();
+        }
+        std::fs::write(tree.join("a.zip"), &zip_bytes).unwrap();
+        let pipeline = Pipeline::new(vec![
+            Box::new(exfil_scan::ArchiveExpander::default()),
+            Box::new(Failing),
+        ])
+        .unwrap();
+        let store = Store::open_findings(&base.join("store")).await.unwrap();
+        let plan = ScanPlan {
+            ruleset: "r".into(),
+            ..Default::default()
+        };
+        for pass in 0..2 {
+            let s = scan_with_plan(&tree, &pipeline, &store, None, None, &plan)
+                .await
+                .unwrap();
+            assert_eq!(s.unchanged, 0, "pass {pass}: the archive is re-read");
+            assert_eq!(
+                s.unexamined.failed, 1,
+                "pass {pass}: the inner entry failed"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test(flavor = "multi_thread")]
