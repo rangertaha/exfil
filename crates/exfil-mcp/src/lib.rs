@@ -2,7 +2,10 @@
 //! exfil to AI agents over stdio.
 //!
 //! It speaks JSON-RPC 2.0 with newline-delimited messages (MCP's stdio
-//! transport): `initialize`, `tools/list`, and `tools/call`. The tools are
+//! transport), in both protocol eras: the legacy `initialize` handshake
+//! (2024-11-05 to 2025-11-25) and the stateless 2026-07-28 protocol
+//! (`server/discover`, a version in each request's `_meta`). Methods:
+//! `initialize`, `ping`, `server/discover`, `tools/list` and `tools/call`. The tools are
 //! exfil's whole surface — scanning, catalog management, post-scan passes, and
 //! store maintenance as well as read-only queries over the findings graph — so
 //! an agent can do anything the CLI can, driving the same library calls. See
@@ -16,7 +19,8 @@
 //! Tool *failures* come back as `isError` content rather than JSON-RPC errors,
 //! per the MCP convention: the agent is meant to read the message and adapt, so
 //! it belongs in the result the model sees, not in the transport's error slot.
-//! Only malformed protocol (an unknown method) is a JSON-RPC error.
+//! Only malformed protocol (an unknown method or tool, bad params, an
+//! unsupported version) is a JSON-RPC error.
 
 pub mod error;
 pub mod ops;
@@ -28,52 +32,193 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-/// The MCP protocol version this server implements.
-const PROTOCOL_VERSION: &str = "2024-11-05";
+/// The `initialize`-era protocol versions this server negotiates.
+const LEGACY_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+
+/// The stateless protocol version, where each request names its version.
+const MODERN_VERSION: &str = "2026-07-28";
+
+/// Every version this server speaks, newest first, as `server/discover` lists
+/// them.
+const SUPPORTED_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+/// How long a client may cache the tool list. It never changes while a
+/// process runs, and is the same for every client.
+const LIST_TTL_MS: u64 = 3_600_000;
+
+const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+
+/// How exfil is meant to be used, sent to every client on connect.
+pub fn instructions() -> &'static str {
+    "exfil is an offline scanner for secrets, vulnerable dependencies, malware and \
+misconfiguration. Every scan's findings are kept in a local store that the other tools read.
+Usual flow: `scan` a target, then `search` its findings (worst first), then `get` or \
+`neighbors` on a finding's id, and `analyze` for a report in json, sarif, markdown or junit.
+Query syntax (search, graph, analyze): field=value with rule, cwe, severity, path or run \
+(e.g. severity=high, run=<name>); any other text matches rule names; empty means all.
+A budgeted or partial scan is not evidence that a target is clean: read what the scan \
+reports about its coverage and warnings.
+If vulnerability data is missing or stale, call `pull` with the reference the warning names.
+Tools that reach the network: `scan` of a remote target (host:port, CIDR, URL, image), \
+`pull`, `check_dns` and `check_whois`. Scan remote systems for authorized testing only.
+Snippets are always redacted: secret values never appear in results."
+}
+
+/// A JSON-RPC error reply.
+struct RpcError {
+    code: i64,
+    message: String,
+    data: Option<Value>,
+}
+
+impl RpcError {
+    fn new(code: i64, message: impl Into<String>) -> Self {
+        RpcError {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+}
+
+/// This server's name, title and version.
+fn server_info() -> Value {
+    json!({ "name": "exfil", "title": "exfil", "version": env!("CARGO_PKG_VERSION") })
+}
+
+/// What this server offers. Resources and prompts come in a later phase.
+fn capabilities() -> Value {
+    json!({ "tools": {} })
+}
 
 /// Handle one JSON-RPC request, returning the response value — or `None` for
 /// notifications (requests without an `id`), which get no reply.
+///
+/// Each request is answered on its own merits: a legacy client's `initialize`
+/// and a 2026-07-28 client's per-request `_meta` version are both honoured, and
+/// nothing is remembered between requests.
 pub async fn handle(ctx: &Ctx, req: &Value) -> Option<Value> {
-    let id = req.get("id").cloned();
+    let id = req.get("id")?.clone();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-    // Notifications (no id) are acknowledged silently.
-    id.as_ref()?;
-    let id = id.unwrap();
+    let params = req.get("params");
 
-    let result = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": { "tools": {} },
-            "serverInfo": { "name": "exfil", "version": env!("CARGO_PKG_VERSION") },
-        })),
-        "tools/list" => Ok(json!({ "tools": tools::definitions() })),
-        "tools/call" => call_tool(ctx, req.get("params")).await,
-        other => Err(format!("unknown method {other:?}")),
+    let result = match check_version(params) {
+        Err(e) => Err(e),
+        Ok(()) => match method {
+            "initialize" => Ok(initialize(params)),
+            "ping" => Ok(json!({})),
+            "server/discover" => Ok(json!({
+                "supportedVersions": SUPPORTED_VERSIONS,
+                "capabilities": capabilities(),
+                "instructions": instructions(),
+                "ttlMs": LIST_TTL_MS,
+                "cacheScope": "public",
+                "_meta": { META_SERVER_INFO: server_info() },
+            })),
+            "tools/list" => Ok(json!({
+                "tools": tools::definitions(),
+                "ttlMs": LIST_TTL_MS,
+                "cacheScope": "public",
+            })),
+            "tools/call" => call_tool(ctx, params).await,
+            other => Err(RpcError::new(
+                METHOD_NOT_FOUND,
+                format!("unknown method {other:?}"),
+            )),
+        },
     };
 
     Some(match result {
-        Ok(value) => json!({ "jsonrpc": "2.0", "id": id, "result": value }),
-        Err(msg) => json!({
-            "jsonrpc": "2.0", "id": id,
-            "error": { "code": -32603, "message": msg },
-        }),
+        Ok(mut value) => {
+            value["resultType"] = json!("complete");
+            json!({ "jsonrpc": "2.0", "id": id, "result": value })
+        }
+        Err(e) => {
+            let mut error = json!({ "code": e.code, "message": e.message });
+            if let Some(data) = e.data {
+                error["data"] = data;
+            }
+            json!({ "jsonrpc": "2.0", "id": id, "error": error })
+        }
+    })
+}
+
+/// A request naming a protocol version in `_meta` must name one this server
+/// speaks, and a 2026-07-28 request must declare its client capabilities.
+fn check_version(params: Option<&Value>) -> Result<(), RpcError> {
+    let Some(meta) = params.and_then(|p| p.get("_meta")) else {
+        return Ok(());
+    };
+    let Some(version) = meta.get(META_VERSION) else {
+        return Ok(());
+    };
+    let requested = match version.as_str() {
+        Some(v) if SUPPORTED_VERSIONS.contains(&v) => v,
+        _ => {
+            let requested = version
+                .as_str()
+                .map_or_else(|| version.to_string(), str::to_string);
+            return Err(RpcError {
+                code: UNSUPPORTED_PROTOCOL_VERSION,
+                message: "unsupported protocol version".into(),
+                data: Some(json!({ "supported": SUPPORTED_VERSIONS, "requested": requested })),
+            });
+        }
+    };
+    if requested == MODERN_VERSION && !meta.get(META_CAPABILITIES).is_some_and(Value::is_object) {
+        return Err(RpcError::new(
+            INVALID_PARAMS,
+            format!("a {MODERN_VERSION} request must carry _meta[{META_CAPABILITIES:?}]"),
+        ));
+    }
+    Ok(())
+}
+
+/// The legacy handshake: echo the client's version when it is one this server
+/// speaks, otherwise offer the newest legacy version.
+fn initialize(params: Option<&Value>) -> Value {
+    let requested = params
+        .and_then(|p| p.get("protocolVersion"))
+        .and_then(Value::as_str)
+        .filter(|v| LEGACY_VERSIONS.contains(v))
+        .unwrap_or("2025-11-25");
+    json!({
+        "protocolVersion": requested,
+        "capabilities": capabilities(),
+        "serverInfo": server_info(),
+        "instructions": instructions(),
     })
 }
 
 /// Dispatch a `tools/call` to the named tool, wrapping the output as MCP text
-/// content. Tool errors are returned as `isError` content, not JSON-RPC errors,
-/// so the agent sees the message.
-async fn call_tool(ctx: &Ctx, params: Option<&Value>) -> std::result::Result<Value, String> {
-    let params = params.ok_or("missing params")?;
+/// content. Tool errors, bad arguments included, are returned as typed
+/// `isError` results, not JSON-RPC errors, so the agent sees and can fix them.
+async fn call_tool(ctx: &Ctx, params: Option<&Value>) -> Result<Value, RpcError> {
+    let params = params.ok_or_else(|| RpcError::new(INVALID_PARAMS, "missing params"))?;
     let name = params
         .get("name")
         .and_then(Value::as_str)
-        .ok_or("missing tool name")?;
+        .ok_or_else(|| RpcError::new(INVALID_PARAMS, "missing tool name"))?;
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
 
     // An unknown tool is a protocol-level mistake, not a failed operation.
     if !tools::exists(name) {
-        return Err(format!("unknown tool {name:?}"));
+        return Err(RpcError::new(
+            INVALID_PARAMS,
+            format!("unknown tool {name:?}"),
+        ));
     }
 
     let args = match tools::validate(name, &args) {
@@ -203,7 +348,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "exfil");
-        assert_eq!(init["result"]["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
 
         let list = handle(&ctx, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
             .await
@@ -237,29 +382,195 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    #[tokio::test]
-    async fn unknown_method_and_tool_errors() {
-        let (ctx, base) = ctx_with_finding().await;
+    async fn rpc(ctx: &Ctx, method: &str, params: Value) -> Value {
+        handle(
+            ctx,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+        )
+        .await
+        .unwrap()
+    }
 
-        let bad = handle(&ctx, &json!({"jsonrpc":"2.0","id":5,"method":"nope"}))
-            .await
-            .unwrap();
-        assert!(bad["error"]["message"]
+    fn modern_meta() -> Value {
+        json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+               "io.modelcontextprotocol/clientCapabilities": {}})
+    }
+
+    const SUPPORTED: [&str; 5] = [
+        "2026-07-28",
+        "2025-11-25",
+        "2025-06-18",
+        "2025-03-26",
+        "2024-11-05",
+    ];
+
+    #[tokio::test]
+    async fn initialize_negotiates_legacy_versions() {
+        let (ctx, base) = ctx_with_finding().await;
+        for v in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
+            let r = rpc(&ctx, "initialize", json!({"protocolVersion": v})).await;
+            assert_eq!(r["result"]["protocolVersion"], v);
+        }
+        let r = rpc(&ctx, "initialize", json!({"protocolVersion": "1999-01-01"})).await;
+        assert_eq!(r["result"]["protocolVersion"], "2025-11-25");
+        let r = handle(
+            &ctx,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+        )
+        .await
+        .unwrap();
+        let r = &r["result"];
+        assert_eq!(r["protocolVersion"], "2025-11-25");
+        assert_eq!(r["instructions"], instructions());
+        assert_eq!(r["serverInfo"]["title"], "exfil");
+        assert_eq!(r["resultType"], "complete");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn discover_describes_the_server() {
+        let (ctx, base) = ctx_with_finding().await;
+        let r = rpc(&ctx, "server/discover", json!({})).await;
+        let r = &r["result"];
+        assert_eq!(r["supportedVersions"], json!(SUPPORTED));
+        assert_eq!(r["cacheScope"], "public");
+        assert_eq!(r["ttlMs"], json!(3_600_000));
+        assert_eq!(
+            r["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "exfil"
+        );
+        assert!(!r["instructions"].as_str().unwrap().is_empty());
+        assert_eq!(r["resultType"], "complete");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn modern_requests_need_a_known_version_and_capabilities() {
+        let (ctx, base) = ctx_with_finding().await;
+        let r = rpc(
+            &ctx,
+            "tools/list",
+            json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2030-01-01",
+                             "io.modelcontextprotocol/clientCapabilities": {}}}),
+        )
+        .await;
+        assert_eq!(r["error"]["code"], -32022, "{r}");
+        assert_eq!(r["error"]["data"]["requested"], "2030-01-01");
+        assert_eq!(r["error"]["data"]["supported"], json!(SUPPORTED));
+
+        let r = rpc(
+            &ctx,
+            "tools/list",
+            json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}),
+        )
+        .await;
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+
+        let r = rpc(
+            &ctx,
+            "tools/call",
+            json!({"name": "search", "arguments": {"query": ""}, "_meta": modern_meta()}),
+        )
+        .await;
+        assert_eq!(r["result"]["resultType"], "complete", "{r}");
+        assert!(r["result"].get("isError").is_none(), "{r}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn non_string_meta_version_is_unsupported() {
+        let (ctx, base) = ctx_with_finding().await;
+        let r = rpc(
+            &ctx,
+            "tools/list",
+            json!({"_meta": {"io.modelcontextprotocol/protocolVersion": 20260728}}),
+        )
+        .await;
+        assert_eq!(r["error"]["code"], -32022, "{r}");
+        assert_eq!(r["error"]["data"]["requested"], "20260728");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn unknown_method_is_method_not_found() {
+        let (ctx, base) = ctx_with_finding().await;
+        let r = rpc(&ctx, "nope", json!({})).await;
+        assert_eq!(r["error"]["code"], -32601, "{r}");
+        assert!(r["error"]["message"]
             .as_str()
             .unwrap()
             .contains("unknown method"));
 
-        let bad_tool = call(&ctx, "frobnicate", json!({})).await;
-        assert!(bad_tool["error"]["message"]
+        // A notification (no id) gets no response.
+        let none = handle(
+            &ctx,
+            &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .await;
+        assert!(none.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn malformed_tools_call_is_invalid_params() {
+        let (ctx, base) = ctx_with_finding().await;
+        let r = handle(
+            &ctx,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        let r = rpc(&ctx, "tools/call", json!({"name": 7})).await;
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        let r = rpc(&ctx, "tools/call", json!({"name": "frobnicate"})).await;
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        assert!(r["error"]["message"]
             .as_str()
             .unwrap()
             .contains("unknown tool"));
-
-        // A notification (no id) gets no response.
-        let none = handle(&ctx, &json!({"jsonrpc":"2.0","method":"initialized"})).await;
-        assert!(none.is_none());
-
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn ping_and_every_result_carry_result_type() {
+        let (ctx, base) = ctx_with_finding().await;
+        let r = rpc(&ctx, "ping", json!({})).await;
+        assert_eq!(r["result"], json!({"resultType": "complete"}));
+        let r = rpc(&ctx, "tools/list", json!({})).await;
+        assert_eq!(r["result"]["cacheScope"], "public");
+        assert_eq!(r["result"]["ttlMs"], json!(3_600_000));
+        assert_eq!(r["result"]["resultType"], "complete");
+        let r = call(&ctx, "search", json!({"query": "bogus=1"})).await;
+        assert_eq!(r["result"]["isError"], json!(true));
+        assert_eq!(r["result"]["resultType"], "complete");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn instructions_cover_the_usual_flow() {
+        let text = instructions();
+        for word in [
+            "offline",
+            "secrets",
+            "vulnerable dependencies",
+            "local store",
+            "not evidence",
+            "authorized",
+            "redacted",
+            "field=value",
+            "scan",
+            "search",
+            "get",
+            "neighbors",
+            "analyze",
+            "pull",
+            "check_dns",
+            "check_whois",
+        ] {
+            assert!(text.contains(word), "instructions lack {word:?}");
+        }
+        assert!(text.lines().count() <= 20, "{} lines", text.lines().count());
     }
 
     #[tokio::test]
