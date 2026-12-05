@@ -283,6 +283,36 @@ release.
   `--budget`/`--ranked` start in walk order on a fresh install. Ship a
   starter model (and training data) built from public repositories so
   "find the likely leaks first" works on day one.
+- **Overlap scanning with store writes, and batch them** — today the walk
+  finishes before persisting starts, every result is held in memory until
+  then, and each file is its own transaction. Drain a bounded channel while
+  the walk runs and write ~256 files per transaction. Biggest remaining
+  speed-up for very large trees; changes how the scan uses the async runtime.
+- **Reuse YARA scanners across files** — `yara_x::Scanner` is built per file;
+  keep a pool per thread (needs the compiled rules to live for the run).
+- **Parse a package's version once in vulnerability matching** — `affects`
+  re-parses it per listed version (~0.5 s worst case for 2000 packages × an
+  800-version advisory).
+- **Refactors**: a typed `Dataset` enum in place of reference strings; one
+  HTTP client builder and capped body reader shared across crates (and caps
+  on the unbounded downloads in `exfil-source`); reporter metadata
+  (`media()`, aliases) so `FORMATS`, `reporter_for` and MCP's format list come
+  from one table; move the pre- and post-scan checks the CLI and MCP repeat
+  into one place.
+- **MCP scan parity (decision needed)** — the MCP `scan` tool skips three CLI
+  checks: that a path exists, the active-scan permission gate, and model
+  staleness/calibration warnings. Decide whether MCP should apply them.
+- **Suspected, unverified** — confirm and fix:
+  - tar entries over 32 MiB are silently truncated, and a `.tar.gz` stops at
+    256 MiB, without marking the container as not fully examined;
+  - archives nested deeper than 8 levels are silently dropped;
+  - stale AST and indicator records survive a rescan that produced none;
+  - a private-registry crate (`registry+`/`sparse+`) with a public crate's
+    name may be matched against crates.io advisories;
+  - two concurrent pulls of one image write the same `.part` file.
+- **Major dependency upgrades** — `zip` 2 → 9 and `surrealdb` 2 → 3 (the bulk
+  of the remaining Dependabot advisories); the compatible updates are on
+  `chore/deps`, not yet pushed.
 
 ## Resolved
 
