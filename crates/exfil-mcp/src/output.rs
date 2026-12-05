@@ -221,6 +221,133 @@ pub fn decode_cursor(cursor: &str, query: &str) -> Result<usize, ToolError> {
     offset.parse().map_err(|_| bad())
 }
 
+/// Findings counted by severity.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BySeverity {
+    /// Critical findings.
+    pub critical: u64,
+    /// High findings.
+    pub high: u64,
+    /// Medium findings.
+    pub medium: u64,
+    /// Low findings.
+    pub low: u64,
+    /// Informational findings.
+    pub info: u64,
+    /// Findings with no severity.
+    pub unrated: u64,
+}
+
+impl BySeverity {
+    /// Count these severities.
+    pub fn count(severities: impl IntoIterator<Item = Option<exfil_core::Severity>>) -> Self {
+        use exfil_core::Severity::*;
+        let mut by = Self::default();
+        for s in severities {
+            match s {
+                Some(Critical) => by.critical += 1,
+                Some(High) => by.high += 1,
+                Some(Medium) => by.medium += 1,
+                Some(Low) => by.low += 1,
+                Some(Info) => by.info += 1,
+                None => by.unrated += 1,
+            }
+        }
+        by
+    }
+}
+
+/// `stats`: what the store holds.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StatsResult {
+    /// File records.
+    pub files: u64,
+    /// Scan runs.
+    pub scans: u64,
+    /// Findings.
+    pub findings: u64,
+    /// Findings by severity.
+    pub by_severity: BySeverity,
+    /// Normalized CIM events by category.
+    pub events: std::collections::BTreeMap<String, u64>,
+}
+
+/// `analyze`: a report over the stored findings.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnalyzeResult {
+    /// The report format.
+    pub format: String,
+    /// The report: a JSON object for `json` and `sarif`, text otherwise.
+    pub report: Value,
+}
+
+/// One rule a scan would apply.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RuleOut {
+    /// The rule's name, as findings name it.
+    pub name: String,
+    /// The dataset it comes from: `builtin`, or a catalog dataset.
+    pub dataset: String,
+    /// Its severity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    /// Its weakness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwe: Option<String>,
+    /// What it finds.
+    pub description: String,
+}
+
+/// `rules`: the rules a scan would apply, filtered.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RulesResult {
+    /// The rules shown, up to `limit`.
+    pub rules: Vec<RuleOut>,
+    /// Rules matching the filter.
+    pub total: u64,
+    /// Rules shown.
+    pub returned: u64,
+}
+
+/// `cwe`: one weakness from the MITRE catalog.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CweResult {
+    /// e.g. `CWE-798`.
+    pub id: String,
+    /// The weakness's name.
+    pub name: String,
+    /// `Pillar`, `Class`, `Base`, `Variant` or `Compound`.
+    pub abstraction: String,
+    /// `Stable`, `Draft`, `Incomplete` or `Deprecated`.
+    pub status: String,
+    /// What the weakness is.
+    pub description: String,
+}
+
+/// One catalog dataset.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DatasetOut {
+    /// The dataset's name.
+    pub name: String,
+    /// How many rules it holds.
+    pub rules: u64,
+}
+
+/// `datasets`: the catalog's datasets.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DatasetsResult {
+    /// Every dataset, by name.
+    pub datasets: Vec<DatasetOut>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

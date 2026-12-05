@@ -26,8 +26,11 @@ use exfil_store::Store;
 
 use crate::error::{ErrorKind, ToolError};
 use crate::output::{
-    decode_cursor, encode_cursor, withhold_value, Finding, GetResult, SearchResult,
+    decode_cursor, encode_cursor, severity_word, withheld_snippet, withhold_value, AnalyzeResult,
+    BySeverity, CweResult, DatasetOut, DatasetsResult, Finding, GetResult, RuleOut, RulesResult,
+    SearchResult, StatsResult,
 };
+use serde_json::Value;
 
 /// Where the server's stores live: everything an operation needs to find the
 /// findings store, the catalog, and the config that shapes both.
@@ -113,38 +116,64 @@ pub async fn get(ctx: &Ctx, id: &str) -> std::result::Result<GetResult, ToolErro
     })
 }
 
-/// Render a report over the findings graph in any supported format.
-pub async fn analyze(ctx: &Ctx, query: &str, format: &str) -> Result<String> {
+/// Render a report over the stored findings, with unredacted snippets
+/// withheld. `json` and `sarif` come back as objects, the rest as text.
+pub async fn analyze(
+    ctx: &Ctx,
+    query: &str,
+    format: &str,
+) -> std::result::Result<AnalyzeResult, ToolError> {
     let format = if format.is_empty() { "text" } else { format };
     let store = ctx.findings().await?;
-    let findings = store.search_findings(query).await?;
+    let findings = store
+        .search_stored(query)
+        .await?
+        .into_iter()
+        .map(|f| {
+            let snippet = withheld_snippet(&f);
+            let mut m = f.m;
+            m.snippet = exfil_core::Snippet::verbatim(snippet);
+            m
+        })
+        .collect();
     let (files, scans) = store.counts().await?;
     let analysis = Analysis {
         findings,
         files,
         scans,
     };
-    let reporter =
-        reporter_for(format).with_context(|| format!("unknown report format {format:?}"))?;
+    let reporter = reporter_for(format)
+        .ok_or_else(|| ToolError::invalid("format", format!("unknown report format {format:?}")))?;
     let mut buf = Vec::new();
     reporter.report(&mut buf, &analysis)?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    let report = match format {
+        "json" | "sarif" => serde_json::from_slice(&buf).context("parse the report")?,
+        _ => Value::String(String::from_utf8_lossy(&buf).into_owned()),
+    };
+    Ok(AnalyzeResult {
+        format: format.to_string(),
+        report,
+    })
 }
 
-/// Store counts plus the CIM event tally, as a compact status block.
-pub async fn stats(ctx: &Ctx) -> Result<String> {
+/// What the store holds: counts, findings by severity, and the CIM event
+/// tally.
+pub async fn stats(ctx: &Ctx) -> std::result::Result<StatsResult, ToolError> {
     let store = ctx.findings().await?;
     let (files, scans) = store.counts().await?;
-    let findings = store.search_findings("").await?.len();
-    let mut out = format!("files: {files}\nscans: {scans}\nfindings: {findings}\n");
-    let events = store.event_summary().await.unwrap_or_default();
-    if !events.is_empty() {
-        out.push_str("events by category:\n");
-        for (category, n) in events {
-            out.push_str(&format!("  {category:<16} {n}\n"));
-        }
-    }
-    Ok(out)
+    let findings = store.search_findings("").await?;
+    Ok(StatsResult {
+        files,
+        scans,
+        findings: findings.len() as u64,
+        by_severity: BySeverity::count(findings.iter().map(|m| m.severity)),
+        events: store
+            .event_summary()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+    })
 }
 
 /// The whole graph as a portable JSON snapshot.
@@ -155,79 +184,97 @@ pub async fn export(ctx: &Ctx) -> Result<String> {
 // ── Reading the catalog and config ───────────────────────────────────────────
 
 /// The rules a scan would apply — built-ins plus catalog datasets — optionally
-/// filtered by a substring of the name, description, CWE, or severity.
-pub async fn rules(ctx: &Ctx, filter: &str) -> Result<String> {
+/// filtered by a substring of the name, description, CWE, or severity, up to
+/// `limit`.
+pub async fn rules(
+    ctx: &Ctx,
+    filter: &str,
+    limit: usize,
+) -> std::result::Result<RulesResult, ToolError> {
     let needle = filter.to_lowercase();
-    let mut all = exfil_scan::builtin_rules();
+    let mut all: Vec<(String, exfil_core::Rule)> = exfil_scan::builtin_rules()
+        .into_iter()
+        .map(|r| ("builtin".to_string(), r))
+        .collect();
+    // `all_rules` drops which dataset a rule came from, so walk the datasets.
     if let Ok(catalog) = ctx.catalog().await {
-        all.extend(catalog.all_rules().await.unwrap_or_default());
-    }
-    let mut out = String::new();
-    let mut shown = 0;
-    for r in &all {
-        let sev = r
-            .severity
-            .map(|s| format!("{s:?}").to_lowercase())
-            .unwrap_or_else(|| "-".into());
-        let hit = needle.is_empty()
-            || r.name.to_lowercase().contains(&needle)
-            || r.description.to_lowercase().contains(&needle)
-            || r.cwe
-                .as_deref()
-                .is_some_and(|c| c.to_lowercase().contains(&needle))
-            || sev == needle;
-        if !hit {
-            continue;
+        for (name, _) in catalog.list_datasets().await.unwrap_or_default() {
+            if let Ok(Some(dataset)) = catalog.get_dataset(&name).await {
+                all.extend(dataset.rules.into_iter().map(|r| (name.clone(), r)));
+            }
         }
-        out.push_str(&format!(
-            "{:<22} {:<8} {:<8} {}\n",
-            r.name,
-            sev,
-            r.cwe.as_deref().unwrap_or("-"),
-            r.description
-        ));
-        shown += 1;
     }
-    out.push_str(&format!("{shown} rule(s)"));
-    Ok(out)
+    let matching: Vec<RuleOut> = all
+        .into_iter()
+        .filter(|(_, r)| {
+            let sev = r.severity.map(severity_word).unwrap_or_default();
+            needle.is_empty()
+                || r.name.to_lowercase().contains(&needle)
+                || r.description.to_lowercase().contains(&needle)
+                || r.cwe
+                    .as_deref()
+                    .is_some_and(|c| c.to_lowercase().contains(&needle))
+                || sev == needle
+        })
+        .map(|(dataset, r)| RuleOut {
+            name: r.name,
+            dataset,
+            severity: r.severity.map(severity_word),
+            cwe: r.cwe,
+            description: r.description,
+        })
+        .collect();
+    let total = matching.len() as u64;
+    let rules: Vec<RuleOut> = matching.into_iter().take(limit).collect();
+    Ok(RulesResult {
+        returned: rules.len() as u64,
+        total,
+        rules,
+    })
+}
+
+/// The error for a CWE the catalog lacks: `not_ready` when the catalog holds
+/// no CWE data at all, `not_found` otherwise. Either way, pulling the MITRE
+/// catalog is what fixes it.
+pub fn cwe_missing(id: &str, catalog_empty: bool) -> ToolError {
+    let kind = if catalog_empty {
+        ErrorKind::NotReady
+    } else {
+        ErrorKind::NotFound
+    };
+    ToolError::new(kind, format!("no {id} in the local CWE catalog"))
+        .with_hint("call pull with reference \"mitre://cwe\"")
 }
 
 /// Look up one weakness in the local MITRE CWE catalog.
-pub async fn cwe(ctx: &Ctx, id: &str) -> Result<String> {
-    let id = if id.starts_with("CWE-") || id.is_empty() {
+pub async fn cwe(ctx: &Ctx, id: &str) -> std::result::Result<CweResult, ToolError> {
+    let id = if id.starts_with("CWE-") {
         id.to_string()
     } else {
         format!("CWE-{id}")
     };
-    match ctx.catalog().await?.cwe_get(&id).await? {
-        Some(e) => {
-            let mut out = format!("{} — {}\n", e.id, e.name);
-            if !e.abstraction.is_empty() || !e.status.is_empty() {
-                out.push_str(&format!("{} · {}\n", e.abstraction, e.status));
-            }
-            if !e.description.is_empty() {
-                out.push_str(&format!("\n{}", e.description));
-            }
-            Ok(out)
-        }
-        None => Ok(format!(
-            "no {id} in the local CWE catalog (pull mitre://cwe first)"
-        )),
+    let catalog = ctx.catalog().await?;
+    match catalog.cwe_get(&id).await? {
+        Some(e) => Ok(CweResult {
+            id: e.id,
+            name: e.name,
+            abstraction: e.abstraction,
+            status: e.status,
+            description: e.description,
+        }),
+        None => Err(cwe_missing(&id, catalog.cwe_catalog().await?.is_empty())),
     }
 }
 
 /// Catalog datasets and their rule counts.
-pub async fn datasets(ctx: &Ctx) -> Result<String> {
+pub async fn datasets(ctx: &Ctx) -> std::result::Result<DatasetsResult, ToolError> {
     let datasets = ctx.catalog().await?.list_datasets().await?;
-    if datasets.is_empty() {
-        return Ok("no datasets — pull one first".into());
-    }
-    let mut out = String::new();
-    for (name, rules) in &datasets {
-        out.push_str(&format!("{name:<24} {rules} rules\n"));
-    }
-    out.push_str(&format!("{} dataset(s)", datasets.len()));
-    Ok(out)
+    Ok(DatasetsResult {
+        datasets: datasets
+            .into_iter()
+            .map(|(name, rules)| DatasetOut { name, rules })
+            .collect(),
+    })
 }
 
 /// Configured URL feeds.

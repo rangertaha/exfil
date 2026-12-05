@@ -796,6 +796,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stats_is_typed() {
+        let (ctx, base) = ctx_with_finding().await;
+        let r = call(&ctx, "stats", json!({})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["findings"], json!(1), "{r}");
+        assert_eq!(sc["files"], json!(1));
+        assert_eq!(sc["by_severity"]["high"], json!(1));
+        assert_eq!(sc["by_severity"]["unrated"], json!(0));
+        assert_conforms("stats", sc);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn analyze_report_is_an_object_for_json_and_sarif() {
+        let (ctx, base) = ctx_with_finding().await;
+        for format in ["json", "sarif"] {
+            let r = call(&ctx, "analyze", json!({"format": format})).await;
+            let sc = &r["result"]["structuredContent"];
+            assert_eq!(sc["format"], format, "{r}");
+            assert!(sc["report"].is_object(), "{format}: {r}");
+            assert_conforms("analyze", sc);
+        }
+        let r = call(&ctx, "analyze", json!({})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["format"], "text");
+        assert!(sc["report"].as_str().unwrap().contains("risk score"), "{r}");
+        assert_conforms("analyze", sc);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rules_are_typed_and_limited() {
+        let (ctx, base) = ctx_with_finding().await;
+        let r = call(&ctx, "rules", json!({"filter": "aws"})).await;
+        let sc = &r["result"]["structuredContent"];
+        let rule = sc["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "aws-access-key-id")
+            .unwrap_or_else(|| panic!("{r}"))
+            .clone();
+        assert_eq!(rule["dataset"], "builtin");
+        assert_conforms("rules", sc);
+        let r = call(&ctx, "rules", json!({"limit": 1})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["returned"], json!(1));
+        assert!(sc["total"].as_u64().unwrap() > 1);
+        assert_conforms("rules", sc);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn cwe_missing_names_the_pull_that_fixes_it() {
+        // These tests share the user's catalog, which may or may not hold CWE
+        // data; an id no catalog has is missing either way.
+        let (ctx, base) = ctx_with_finding().await;
+        let r = call(&ctx, "cwe", json!({"id": "99999999"})).await;
+        let e = &r["result"]["structuredContent"]["error"];
+        assert!(e["kind"] == "not_found" || e["kind"] == "not_ready", "{r}");
+        assert!(e["hint"].as_str().unwrap().contains("mitre://cwe"), "{r}");
+        assert_conforms("cwe", &r["result"]["structuredContent"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cwe_missing_is_not_ready_only_when_the_catalog_is_empty() {
+        assert_eq!(
+            ops::cwe_missing("CWE-1", true).kind,
+            error::ErrorKind::NotReady
+        );
+        assert_eq!(
+            ops::cwe_missing("CWE-1", false).kind,
+            error::ErrorKind::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn datasets_is_a_typed_list() {
+        let (ctx, base) = ctx_with_finding().await;
+        let r = call(&ctx, "datasets", json!({})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert!(sc["datasets"].is_array(), "{r}");
+        assert_conforms("datasets", sc);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn read_only_tools_over_the_wider_surface() {
         let (ctx, base) = ctx_with_finding().await;
 
@@ -804,8 +892,11 @@ mod tests {
         assert!(text.contains("aws-access-key-id"), "{text}");
 
         let stats = call(&ctx, "stats", json!({})).await;
-        let text = stats["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("findings: 1"), "{text}");
+        assert_eq!(
+            stats["result"]["structuredContent"]["findings"],
+            json!(1),
+            "{stats}"
+        );
 
         let sources = call(&ctx, "sources", json!({})).await;
         let text = sources["result"]["content"][0]["text"].as_str().unwrap();
