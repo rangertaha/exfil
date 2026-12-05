@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 
-use super::{line_after, Parsed};
+use super::{Lines, Parsed};
 use crate::vuln::Ecosystem;
 
 /// `Cargo.lock`: registry `[[package]]` entries. Workspace members (no
@@ -10,6 +10,7 @@ use crate::vuln::Ecosystem;
 pub(super) fn cargo_lock(content: &str) -> Result<Parsed> {
     let doc: toml::Value = toml::from_str(content).context("Cargo.lock is not valid TOML")?;
     let mut out = Parsed::default();
+    let lines = Lines::new(content);
     let mut cursor = 0;
     for pkg in doc
         .get("package")
@@ -19,7 +20,7 @@ pub(super) fn cargo_lock(content: &str) -> Result<Parsed> {
     {
         let name = pkg.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let version = pkg.get("version").and_then(|v| v.as_str()).unwrap_or("");
-        cursor = line_after(content, &format!("name = \"{name}\""), cursor);
+        cursor = lines.after(&format!("name = \"{name}\""), cursor);
         let source = pkg.get("source").and_then(|v| v.as_str()).unwrap_or("");
         if source.starts_with("registry+") || source.starts_with("sparse+") {
             out.push(Ecosystem::CratesIo, name, version, cursor);
