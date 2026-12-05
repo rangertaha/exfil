@@ -26,13 +26,13 @@ use exfil_store::Store;
 
 use crate::error::{ErrorKind, ToolError};
 use crate::output::{
-    decode_cursor, encode_cursor, mask_secrets, severity_word, withheld_snippet, withhold_value,
-    AnalyzeResult, BySeverity, ChangeResult, ComponentOut, ConfigResult, CountResult, Coverage,
-    CweResult, DatasetOut, DatasetsResult, EvalPointOut, EvalResult, ExportResult, FeedOut,
-    FeedsResult, Finding, FlaggedResult, GcResult, GetResult, GraphResult, ModelResult,
-    ModelsResult, NeighborOut, NeighborsResult, PluginSettingsResult, PullResult, PulledOut,
-    RemoveResult, RuleOut, RulesResult, RunOut, RunsResult, ScanResult, ScoreResult, SearchResult,
-    SettingOut, SourceOut, SourcesResult, StatsResult, TrainResult, Warning,
+    decode_cursor, encode_cursor, mask_secrets, mask_url, severity_word, withheld_snippet,
+    withhold_value, AnalyzeResult, BySeverity, ChangeResult, ComponentOut, ConfigResult,
+    CountResult, Coverage, CweResult, DatasetOut, DatasetsResult, EvalPointOut, EvalResult,
+    ExportResult, FeedOut, FeedsResult, Finding, FlaggedResult, GcResult, GetResult, GraphResult,
+    ModelResult, ModelsResult, NeighborOut, NeighborsResult, PluginSettingsResult, PullResult,
+    PulledOut, RemoveResult, RuleOut, RulesResult, RunOut, RunsResult, ScanResult, ScoreResult,
+    SearchResult, SettingOut, SourceOut, SourcesResult, StatsResult, TrainResult, Warning,
 };
 use serde_json::Value;
 
@@ -311,7 +311,10 @@ pub async fn feeds(ctx: &Ctx) -> std::result::Result<FeedsResult, ToolError> {
     Ok(FeedsResult {
         feeds: feeds
             .into_iter()
-            .map(|(name, url)| FeedOut { name, url })
+            .map(|(name, url)| FeedOut {
+                name,
+                url: mask_url(&url),
+            })
             .collect(),
     })
 }
@@ -852,9 +855,30 @@ pub async fn pull(
     let registry = exfil_source::Registry::new();
 
     let mut datasets = Vec::new();
+    // A reference may come from config and carry a token: report it, and
+    // every URL in what happened, masked.
     let mut push = |reference: &str, ok: bool, message: String| {
+        let masked = mask_url(reference);
+        let mut message = message.replace(reference, &masked);
+        // An error may name the reference without its scheme (a file path).
+        if let (Some((_, raw)), Some((_, safe))) =
+            (reference.split_once("://"), masked.split_once("://"))
+        {
+            message = message.replace(raw, safe);
+        }
+        let message = message
+            .split(' ')
+            .map(|w| {
+                if w.contains("://") {
+                    mask_url(w)
+                } else {
+                    w.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
         datasets.push(PulledOut {
-            reference: reference.to_string(),
+            reference: masked,
             ok,
             message,
         })

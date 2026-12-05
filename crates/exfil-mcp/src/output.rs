@@ -43,7 +43,7 @@ pub fn withhold_value(v: &mut Value) {
 
 /// `url` with its userinfo (`user:pass@`) and every query value masked, so a
 /// credential or token carried in a URL never reaches a result.
-fn mask_url(url: &str) -> String {
+pub(crate) fn mask_url(url: &str) -> String {
     const M: &str = "[masked]";
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
@@ -64,21 +64,24 @@ fn mask_url(url: &str) -> String {
         Some((_, host)) => format!("{M}@{host}"),
         None => authority.to_string(),
     };
-    let mut out = format!("{scheme}://{authority}{path}");
-    if let Some(q) = query {
-        let masked: Vec<String> = q
-            .split('&')
+    // `k=v` pairs, in a query or a fragment (an implicit-flow token).
+    let mask_pairs = |s: &str| -> String {
+        s.split('&')
             .map(|pair| match pair.split_once('=') {
                 Some((k, _)) => format!("{k}={M}"),
                 None => pair.to_string(),
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .join("&")
+    };
+    let mut out = format!("{scheme}://{authority}{path}");
+    if let Some(q) = query {
         out.push('?');
-        out.push_str(&masked.join("&"));
+        out.push_str(&mask_pairs(q));
     }
     if let Some(f) = fragment {
         out.push('#');
-        out.push_str(f);
+        out.push_str(&mask_pairs(f));
     }
     out
 }
@@ -564,28 +567,105 @@ pub struct PluginSettingsResult {
 /// What a masked config value reads as.
 const MASK: &str = "\"••••\"";
 
-/// `toml` with the value of every `password`, `token` or `secret` key (or one
-/// ending in `_password`, `_token` or `_secret`) replaced by [`MASK`]. Every
-/// other line is kept as written.
+/// Whether a TOML key names a secret: its last dotted segment, unquoted and
+/// lowercased, has a `_`/`-` part that is `password`, `passwd`, `token`,
+/// `secret` or `key` (`api-token`, `database.password`, `API_KEY`).
+fn secret_key(key: &str) -> bool {
+    let last = key.trim().rsplit('.').next().unwrap_or("");
+    let last = last
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_ascii_lowercase();
+    last.split(['_', '-'])
+        .any(|p| matches!(p, "password" | "passwd" | "token" | "secret" | "key"))
+}
+
+/// `text` with every double-quoted string holding a URL run through
+/// [`mask_url`].
+fn mask_quoted_urls(text: &str) -> String {
+    text.split('"')
+        .enumerate()
+        .map(|(i, part)| {
+            if i % 2 == 1 && part.contains("://") {
+                mask_url(part)
+            } else {
+                part.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\"")
+}
+
+/// One `key = value` pair, masked if the key names a secret and with any URL
+/// in its value masked otherwise.
+fn mask_pair(key: &str, value: &str) -> String {
+    if secret_key(key) {
+        format!("{} = {MASK}", key.trim())
+    } else {
+        format!("{} = {}", key.trim(), mask_quoted_urls(value.trim()))
+    }
+}
+
+/// `toml` with secrets masked, line by line:
+/// - the value of every key [`secret_key`] matches, including the continuation
+///   lines of a multi-line string and pairs inside an inline table;
+/// - credentials and query values in every URL a quoted value holds.
+///
+/// Every other line is kept as written.
 pub fn mask_secrets(toml: &str) -> String {
-    let secret = |key: &str| {
-        ["password", "token", "secret"]
-            .iter()
-            .any(|w| key == *w || key.ends_with(&format!("_{w}")))
-    };
     let mut out = String::with_capacity(toml.len());
+    // The closing delimiter of a masked multi-line string still open.
+    let mut skipping: Option<&str> = None;
     for line in toml.split_inclusive('\n') {
         let (body, end) = match line.strip_suffix('\n') {
             Some(b) => (b, "\n"),
             None => (line, ""),
         };
-        match body.split_once('=') {
-            Some((key, _)) if secret(key.trim().trim_matches('"')) => {
-                let indent = &body[..body.len() - body.trim_start().len()];
-                out.push_str(&format!("{indent}{} = {MASK}{end}", key.trim()));
+        if let Some(delim) = skipping {
+            if body.contains(delim) {
+                skipping = None;
             }
-            _ => out.push_str(line),
+            continue;
         }
+        let trimmed = body.trim_start();
+        let indent = &body[..body.len() - trimmed.len()];
+        let Some((key, value)) = trimmed.split_once('=') else {
+            out.push_str(line);
+            continue;
+        };
+        if trimmed.starts_with('#') || trimmed.starts_with('[') {
+            out.push_str(line);
+            continue;
+        }
+        let value = value.trim();
+        let masked = if secret_key(key) {
+            for delim in ["\"\"\"", "\'\'\'"] {
+                if value.starts_with(delim) && value.matches(delim).count() == 1 {
+                    skipping = Some(delim);
+                }
+            }
+            format!("{} = {MASK}", key.trim())
+        } else if let Some(inner) = value
+            .strip_prefix('{')
+            .and_then(|v| v.trim_end().strip_suffix('}'))
+        {
+            let pairs: Vec<String> = inner
+                .split(',')
+                .map(|pair| match pair.split_once('=') {
+                    Some((k, v)) => mask_pair(k, v),
+                    None => pair.trim().to_string(),
+                })
+                .collect();
+            format!("{} = {{ {} }}", key.trim(), pairs.join(", "))
+        } else {
+            let masked = mask_quoted_urls(value);
+            if masked == value {
+                out.push_str(line);
+                continue;
+            }
+            format!("{} = {masked}", key.trim())
+        };
+        out.push_str(&format!("{indent}{masked}{end}"));
     }
     out
 }
@@ -973,6 +1053,53 @@ mod tests {
                 directories: None,
             });
         }
+    }
+
+    #[test]
+    fn mask_secrets_covers_common_toml_forms() {
+        let toml = "api-token = \"v01\"\n\
+database.password = \"v02\"\n\
+database = { endpoint = \"ws://db:8000\", password = \"v03\" }\n\
+'password' = \"v04\"\n\
+password = \"\"\"\nv05\n\"\"\"\n\
+next = 1\n\
+API_TOKEN = \"v06\"\n\
+api_key = \"v07\"\n\
+secret_access_key = \"v08\"\n\
+endpoint = \"wss://root:v09@db:8000\"\n\
+url = \"https://h.example/x?token=v10\"\n\
+max-pages = 5\n";
+        let out = mask_secrets(toml);
+        for v in [
+            "v01", "v02", "v03", "v04", "v05", "v06", "v07", "v08", "v09", "v10",
+        ] {
+            assert!(!out.contains(v), "{v} leaked:\n{out}");
+        }
+        for kept in [
+            "next = 1",
+            "max-pages = 5",
+            "ws://db:8000",
+            "db:8000\"",
+            "h.example/x?token=",
+        ] {
+            assert!(out.contains(kept), "{kept} lost:\n{out}");
+        }
+        assert!(
+            !out.contains("\"\"\""),
+            "dangling multi-line delimiter:\n{out}"
+        );
+    }
+
+    #[test]
+    fn mask_url_masks_fragment_values() {
+        assert_eq!(
+            mask_url("https://h.example/cb#access_token=abc&x=1"),
+            "https://h.example/cb#access_token=[masked]&x=[masked]"
+        );
+        assert_eq!(
+            mask_url("https://h.example/doc#section-2"),
+            "https://h.example/doc#section-2"
+        );
     }
 
     #[test]

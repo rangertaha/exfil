@@ -231,8 +231,15 @@ Snippets are redacted. A finding stored unredacted, by a CLI
 `exfil scan --show-secrets` run, has its snippet replaced with
 `[withheld: stored unredacted by --show-secrets]` in every MCP result and
 resource: `search`, `get`, `neighbors`, `export`, `analyze` and
-`exfil://finding/{id}`. Credentials and query values in indicator URLs are masked.
-`config` masks every `password`, `token` and `secret` value.
+`exfil://finding/{id}`.
+
+URLs are masked wherever a stored one reaches a result (indicator URLs, `feeds`,
+`pull` references and messages, URL values in `config`): their user:password,
+query values and fragment values become `[masked]`. `config` also masks the value
+of every key with a `password`, `passwd`, `token`, `secret` or `key` part
+(`api-token`, `database.password`, `API_KEY`), including inside inline tables and
+multi-line strings. Other indicators (emails, domains, IPs, hashes) are shown as
+found.
 
 ### Instructions, resources and prompts
 
