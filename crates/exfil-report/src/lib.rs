@@ -147,6 +147,11 @@ fn write_hotspots(w: &mut dyn Write, a: &Analysis, fit: Option<usize>) -> Result
         return Ok(());
     }
     let (root, names) = strip_common_prefix(&rows);
+    let root = root.map(|r| fit::printable(&r).into_owned());
+    let names: Vec<String> = names
+        .iter()
+        .map(|n| fit::printable(n).into_owned())
+        .collect();
     writeln!(w)?;
     match &root {
         Some(root) => {
@@ -1058,6 +1063,22 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["hotspots"][0]["directory"], "src/auth");
         assert_eq!(v["hotspots"][0]["findings"], 3);
+    }
+
+    /// Directory names come from scanned paths: their escapes print as text.
+    #[test]
+    fn hotspot_names_carry_no_control_characters() {
+        let mut a = spread();
+        for m in a
+            .findings
+            .iter_mut()
+            .filter(|m| m.path.starts_with("src/auth"))
+        {
+            m.path = m.path.replace("src/auth", "src/\x1b[2Jauth");
+        }
+        let text = render(&TextReporter::default(), &a);
+        assert!(text.contains("auth"), "{text}");
+        assert!(!text.contains('\x1b'), "{text:?}");
     }
 
     #[test]
