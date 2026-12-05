@@ -262,10 +262,19 @@ const TOOLS: &[Tool] = &[
         name: "search",
         title: "Search findings",
         access: Access::Read,
-        description: "Search stored findings. Empty query returns all; 'field=value' filters on \
-                      rule/cwe/severity/path; other text matches rule names.",
+        description: "Search stored findings, worst first, a page at a time. Empty query returns \
+                      all; 'field=value' filters on rule/cwe/severity/path/run; other text \
+                      matches rule names. Each finding's id works with get and neighbors.",
         params: &[
-            Param::string("query", "filter expression or free text"),
+            Param::string("query", "filter expression or free text")
+                .examples(&["severity=high", "run=<name>", "aws"]),
+            Param::integer("limit", "findings per page")
+                .default(DefaultValue::Int(50))
+                .range(Some(1.0), Some(500.0)),
+            Param::string(
+                "cursor",
+                "next_cursor from the previous page of the same query",
+            ),
         ],
     },
     Tool {
@@ -778,6 +787,7 @@ fn data<T: serde::Serialize>(r: Result<T, ToolError>) -> Result<ToolOutput, Tool
 pub fn output_schema(tool: &str) -> Option<Value> {
     use crate::output::*;
     Some(match tool {
+        "search" => schema_for::<SearchResult>(),
         "get" => schema_for::<GetResult>(),
         _ => return None,
     })
@@ -790,6 +800,11 @@ pub fn output_schema(tool: &str) -> Option<Value> {
 pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<ToolOutput, ToolError> {
     let str_arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
     match name {
+        "search" => {
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+            let cursor = args.get("cursor").and_then(Value::as_str);
+            data(ops::search(ctx, str_arg("query"), limit, cursor).await)
+        }
         "get" => data(ops::get(ctx, str_arg("id")).await),
         _ => text_tool(ctx, name, args).await,
     }
@@ -824,7 +839,6 @@ async fn run(
 
     match name {
         // Reading the findings graph.
-        "search" => ops::search(ctx, &text("query")).await,
         "graph" => ops::graph(ctx, &text("query")).await,
         "neighbors" => ops::neighbors(ctx, &text("id")).await,
         "analyze" => ops::analyze(ctx, &text("query"), &text("format")).await,
