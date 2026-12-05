@@ -273,18 +273,24 @@ impl Config {
     /// "not configured" and "configured empty" alike. Non-string array entries
     /// are skipped.
     pub fn plugin_strings(&self, plugin: &str, key: &str) -> Vec<String> {
-        let Some(array) = self
+        self.plugin_strings_if_set(plugin, key).unwrap_or_default()
+    }
+
+    /// [`plugin_strings`](Self::plugin_strings), but `None` when the field is
+    /// absent, so an explicitly empty list (`skip-dirs = []`) can mean
+    /// "none" rather than "unset".
+    pub fn plugin_strings_if_set(&self, plugin: &str, key: &str) -> Option<Vec<String>> {
+        let array = self
             .plugins
             .get(plugin)
             .and_then(|table| table.get(key))
-            .and_then(|v| v.as_array())
-        else {
-            return Vec::new();
-        };
-        array
-            .iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect()
+            .and_then(|v| v.as_array())?;
+        Some(
+            array
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect(),
+        )
     }
 }
 

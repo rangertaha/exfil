@@ -1609,6 +1609,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// The MCP scan walks the tree the CLI would: the configured
+    /// `[plugins.scan] skip-dirs` applies to both.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scan_tool_honours_configured_skip_dirs() {
+        let (ctx, base) = ctx_with_finding().await;
+        std::fs::write(
+            ctx.config.as_ref().unwrap(),
+            "store = \".exfil\"\n[plugins.scan]\nskip-dirs = [\"private\"]\n",
+        )
+        .unwrap();
+        let tree = base.join("tree");
+        std::fs::create_dir_all(tree.join("private")).unwrap();
+        std::fs::write(tree.join("private/notes.txt"), "x\n").unwrap();
+        std::fs::write(tree.join("ok.txt"), "fine\n").unwrap();
+
+        let resp = call(&ctx, "scan", json!({"target": tree.to_str().unwrap()})).await;
+        assert_eq!(
+            resp["result"]["structuredContent"]["files"],
+            json!(1),
+            "{resp}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn normalize_then_gc_then_clean() {
         let (ctx, base) = ctx_with_finding().await;

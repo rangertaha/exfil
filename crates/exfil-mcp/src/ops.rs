@@ -406,9 +406,10 @@ pub async fn scan(
         budget,
         ruleset: exfil_engine::setup::ruleset_fingerprint_with(ctx.config(), ignore_unfixed).await,
         name: name.to_string(),
-        // The default policy: ignore files do not narrow a scan. An agent
-        // asking exfil to scan a tree gets the whole tree, same as the CLI.
-        walk: exfil_engine::WalkPolicy::default(),
+        // Ignore files do not narrow a scan, and the configured skip-dirs
+        // apply: an agent asking exfil to scan a tree gets the tree the CLI
+        // would walk.
+        walk: exfil_engine::setup::walk_policy(ctx.config(), false),
     };
 
     let ignored_budget = budget.is_some() && !target.honors_plan();

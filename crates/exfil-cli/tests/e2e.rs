@@ -644,6 +644,30 @@ fn a_closed_pipe_is_not_a_crash() {
     );
 }
 
+/// A gate that never ran must not read as a gate that passed: with stdout
+/// closed before `--fail-on` is evaluated, the scan does not exit 0.
+#[test]
+fn a_closed_pipe_does_not_pass_the_gate() {
+    use std::process::Stdio;
+
+    let j = Journey::new("pipe-gate");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_exfil"))
+        .arg("--store")
+        .arg(&j.store)
+        .args(["scan", "--fail-on", "info", j.tree.to_str().unwrap()])
+        .env("EXFIL_CATALOG_DIR", &j.catalog)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn exfil");
+    drop(child.stdout.take());
+
+    let done = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&done.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_ne!(done.status.code(), Some(0), "{stderr}");
+}
+
 /// The `--fail-on` gate must be bounded by the tree that was scanned, on a
 /// path boundary — not by a string prefix that a sibling directory shares.
 #[test]

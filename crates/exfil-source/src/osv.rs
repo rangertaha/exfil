@@ -219,7 +219,7 @@ pub fn parse_advisory(json: &[u8], eco: Ecosystem) -> Result<Vec<(String, Adviso
 /// Build the index for `eco` from OSV's `all.zip` for that ecosystem.
 /// Returns the index and how many advisories went into it. One malformed
 /// document is skipped rather than failing the whole export; a download that
-/// is not a zip at all is an error.
+/// is not a zip at all, or holds no advisory, is an error.
 pub fn index_from_zip<R: Read + Seek>(reader: R, eco: Ecosystem) -> Result<(Index, usize)> {
     let mut archive = zip::ZipArchive::new(reader).context("OSV download is not a zip archive")?;
     let mut by_package: HashMap<String, Vec<Advisory>> = HashMap::new();
@@ -241,6 +241,15 @@ pub fn index_from_zip<R: Read + Seek>(reader: R, eco: Ecosystem) -> Result<(Inde
         for (name, adv) in entries {
             by_package.entry(name).or_default().push(adv);
         }
+    }
+    // Every OSV ecosystem has advisories. An export without one is a broken
+    // download, and writing it would replace a working index with one that
+    // says nothing is vulnerable.
+    if advisories == 0 {
+        anyhow::bail!(
+            "OSV export for {} has no advisories; keeping the existing data",
+            eco.osv_name()
+        );
     }
     Ok((
         Index {
@@ -435,6 +444,23 @@ mod tests {
             index_from_zip(std::io::Cursor::new(&zip_bytes), Ecosystem::Npm).unwrap();
         assert_eq!(advisories, 1);
         assert!(index.by_package.contains_key("lodash"));
+    }
+
+    /// An export with nothing usable in it (a mirror's error archive, a
+    /// filtered proxy) is an error, so it cannot replace a working index with
+    /// an empty one that reads as "no known vulnerabilities".
+    #[test]
+    fn an_export_with_no_advisories_is_an_error() {
+        let mut zip_bytes = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+            let opts: zip::write::FileOptions<()> = zip::write::FileOptions::default();
+            w.start_file("bad.json", opts).unwrap();
+            w.write_all(b"{ not json").unwrap();
+            w.finish().unwrap();
+        }
+        let err = index_from_zip(std::io::Cursor::new(&zip_bytes), Ecosystem::Npm).unwrap_err();
+        assert!(format!("{err:#}").contains("no advisories"), "{err:#}");
     }
 
     #[test]
