@@ -59,6 +59,10 @@ pub const PLUGIN_SCHEMA: exfil_config::PluginSchema = exfil_config::PluginSchema
     ],
 };
 
+/// The largest page body a crawl keeps. A page over it is skipped, not read
+/// whole into memory.
+const MAX_PAGE_BYTES: u64 = 8 << 20;
+
 /// Default cap on pages fetched in one crawl.
 const DEFAULT_MAX_PAGES: usize = 64;
 
@@ -77,7 +81,7 @@ impl WebFs {
             .user_agent("exfil-crawler")
             .build()
             .context("build HTTP client")?;
-        let origin = host_of(seed).context("seed URL has no host")?;
+        let mut origin = host_of(seed).context("seed URL has no host")?;
         let cap = if max_pages == 0 {
             DEFAULT_MAX_PAGES
         } else {
@@ -94,10 +98,26 @@ impl WebFs {
             if pages.len() >= cap {
                 break;
             }
-            let Ok(body) = fetch(&client, &url).await else {
-                continue; // skip unreachable pages
+            let Ok(Some((url, body))) = fetch(&client, &url).await else {
+                continue; // skip unreachable and oversized pages
             };
-            // Enqueue same-origin links from this page (unless at max depth).
+            // A seed that redirects (http → https, apex → www) names the site
+            // by where it landed; any other page that lands off the site is
+            // not the site's.
+            let landed = host_of(&url);
+            if depth == 0 && pages.is_empty() {
+                if let Some(h) = landed.clone() {
+                    origin = h;
+                }
+            } else if landed.as_deref() != Some(origin.as_str()) {
+                continue;
+            }
+            if pages.contains_key(&url) {
+                continue;
+            }
+            seen.insert(url.clone());
+            // Enqueue same-origin links from this page (unless at max depth),
+            // resolved against where it landed, not where it was asked for.
             if depth < max_depth {
                 for link in extract_links(&url, &body) {
                     if host_of(&link).as_deref() == Some(origin.as_str())
@@ -135,10 +155,22 @@ impl RemoteFs for WebFs {
     }
 }
 
-/// Fetch a URL's body as text.
-async fn fetch(client: &reqwest::Client, url: &str) -> Result<String> {
-    let resp = client.get(url).send().await?.error_for_status()?;
-    Ok(resp.text().await?)
+/// Fetch a URL, following redirects: the URL it landed on and its body as
+/// text. `Ok(None)` when the body is over [`MAX_PAGE_BYTES`].
+async fn fetch(client: &reqwest::Client, url: &str) -> Result<Option<(String, String)>> {
+    let mut resp = client.get(url).send().await?.error_for_status()?;
+    if resp.content_length().is_some_and(|n| n > MAX_PAGE_BYTES) {
+        return Ok(None);
+    }
+    let landed = resp.url().to_string();
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        body.extend_from_slice(&chunk);
+        if body.len() as u64 > MAX_PAGE_BYTES {
+            return Ok(None);
+        }
+    }
+    Ok(Some((landed, String::from_utf8_lossy(&body).into_owned())))
 }
 
 /// The host portion of a URL (scheme://host/…), lowercased.
@@ -171,29 +203,47 @@ pub(crate) fn resolve(base: &str, link: &str) -> Option<String> {
     if link.is_empty() || link.starts_with('#') {
         return None;
     }
-    if link.starts_with("http://") || link.starts_with("https://") {
-        return Some(link.to_string());
+    // RFC 3986 resolution: a base with no path, a protocol-relative
+    // `//host/x`, `../` and a `/` inside the query are all the parser's to
+    // get right, not a string split's.
+    let mut url = reqwest::Url::parse(base).ok()?.join(link).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
     }
-    // Reject non-http schemes (mailto:, javascript:, data:, tel:…).
-    if let Some((scheme, _)) = link.split_once(':') {
-        if !scheme.contains('/') && !link.starts_with("//") {
-            return None;
-        }
-    }
-    let (scheme, rest) = base.split_once("://")?;
-    let host = rest.split(['/', '?', '#']).next()?;
-    if let Some(abs) = link.strip_prefix('/') {
-        Some(format!("{scheme}://{host}/{abs}"))
-    } else {
-        // Same-directory relative: drop the base's last path segment.
-        let dir = base.rsplit_once('/').map(|(d, _)| d).unwrap_or(base);
-        Some(format!("{dir}/{link}"))
-    }
+    url.set_fragment(None);
+    Some(url.into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_follows_url_rules() {
+        let r = |b, l| resolve(b, l);
+        assert_eq!(
+            r("https://a.test", "p.html").as_deref(),
+            Some("https://a.test/p.html")
+        );
+        assert_eq!(
+            r("https://a.test/d/x?q=1/2", "p.js").as_deref(),
+            Some("https://a.test/d/p.js")
+        );
+        assert_eq!(
+            r("https://a.test/d/x", "//cdn.test/l.js").as_deref(),
+            Some("https://cdn.test/l.js")
+        );
+        assert_eq!(
+            r("https://a.test/d/e/x", "../p").as_deref(),
+            Some("https://a.test/d/p")
+        );
+        assert_eq!(
+            r("https://a.test/d/x", "/p#frag").as_deref(),
+            Some("https://a.test/p")
+        );
+        assert_eq!(r("https://a.test/", "mailto:x@a.test"), None);
+        assert_eq!(r("https://a.test/", "#top"), None);
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -236,6 +286,76 @@ mod tests {
             links.iter().any(|l| l == "http://h.test/app.js"),
             "{links:?}"
         );
+    }
+
+    /// Serve `route(path) -> (status line, extra headers, body)` on 127.0.0.1.
+    async fn serve(route: fn(&str, u16) -> (&'static str, String, Vec<u8>)) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (status, headers, body) = route(&path, port);
+                let head = format!(
+                    "HTTP/1.0 {status}\r\nContent-Length: {}\r\n{headers}\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
+        port
+    }
+
+    /// Links resolve against where a redirect landed, the origin is the
+    /// seed's final host, an off-origin redirect is not kept, and a page
+    /// over the size cap is skipped rather than read whole.
+    #[tokio::test]
+    async fn crawl_follows_redirects_and_caps_bodies() {
+        let port = serve(|path, port| match path {
+            "/" => (
+                "301 Moved",
+                format!("Location: http://127.0.0.1:{port}/start/\r\n"),
+                vec![],
+            ),
+            "/start/" => (
+                "200 OK",
+                String::new(),
+                b"<a href=\"next.html\">n</a><a href=\"/big\">b</a><a href=\"/away\">a</a>"
+                    .to_vec(),
+            ),
+            "/start/next.html" => ("200 OK", String::new(), b"marker-next".to_vec()),
+            "/big" => (
+                "200 OK",
+                String::new(),
+                vec![b'x'; MAX_PAGE_BYTES as usize + 1],
+            ),
+            "/away" => (
+                "302 Found",
+                format!("Location: http://localhost:{port}/elsewhere\r\n"),
+                vec![],
+            ),
+            _ => ("200 OK", String::new(), b"off-origin".to_vec()),
+        })
+        .await;
+
+        let web = WebFs::crawl(&format!("http://localhost:{port}/"), 10, 3)
+            .await
+            .unwrap();
+        let mut pages = web.list("/").await.unwrap();
+        pages.sort();
+        assert!(
+            pages.contains(&format!("http://127.0.0.1:{port}/start/next.html")),
+            "{pages:?}"
+        );
+        for p in &pages {
+            let body = web.read(p).await.unwrap();
+            assert!(body.len() as u64 <= MAX_PAGE_BYTES, "{p} kept whole");
+            assert_ne!(body, b"off-origin", "{p} redirected off-origin");
+        }
     }
 
     /// A tiny hermetic HTTP/1.0 server serving two linked pages, so the crawl is

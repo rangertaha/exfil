@@ -157,6 +157,12 @@ impl View {
                 let prefix = format!("{gone}/");
                 view.remove_where(|p| p == gone || p.starts_with(&prefix), by);
             }
+            // An entry replaces whatever lower layers had at its path: a file
+            // over a directory takes the directory's contents with it, and a
+            // file under a path that was a file replaces that file.
+            for (path, _) in &layer.entries {
+                view.replace_kind_at(path, by);
+            }
             for (path, entry) in layer.entries {
                 if let Some(old) = view.final_view.insert(path.clone(), entry) {
                     if old.kind == EntryKind::File {
@@ -166,6 +172,40 @@ impl View {
             }
         }
         view
+    }
+
+    /// Move to the earlier set what an entry at `path` replaces: everything
+    /// under `path`, and any ancestor of it that is a regular file. An
+    /// ancestor symlink stays: extraction follows it (merged-usr `/lib`).
+    fn replace_kind_at(&mut self, path: &str, by: usize) {
+        let prefix = format!("{path}/");
+        let mut gone: Vec<String> = self
+            .final_view
+            .range(prefix.clone()..)
+            .take_while(|(p, _)| p.starts_with(&prefix))
+            .map(|(p, _)| p.clone())
+            .collect();
+        let mut at = path;
+        while let Some((parent, _)) = at.rsplit_once('/') {
+            if parent.is_empty() {
+                break;
+            }
+            if self
+                .final_view
+                .get(parent)
+                .is_some_and(|e| e.kind == EntryKind::File)
+            {
+                gone.push(parent.to_string());
+            }
+            at = parent;
+        }
+        for p in gone {
+            if let Some(e) = self.final_view.remove(&p) {
+                if e.kind == EntryKind::File {
+                    self.earlier.push((p, e, by));
+                }
+            }
+        }
     }
 
     /// Move every final path matching `pred` to the earlier set.
@@ -411,6 +451,29 @@ mod tests {
             &[File("app/new.txt", b"n")],
         ]);
         assert_eq!(finals(&v), ["/app/new.txt"]);
+    }
+
+    /// A file put where a lower layer had a directory replaces the whole
+    /// directory, and a directory put where a file was replaces the file.
+    #[test]
+    fn an_entry_of_another_kind_replaces_what_was_at_its_path() {
+        let (v, _t, _d) = view(&[
+            &[File("app/x", b"x"), File("cfg", b"c")],
+            &[File("app", b"f"), File("cfg/y", b"y")],
+        ]);
+        assert_eq!(finals(&v), ["/app", "/cfg/y"]);
+        let mut earlier: Vec<_> = v.earlier_files().map(|(p, _, by)| (p, by)).collect();
+        earlier.sort();
+        assert_eq!(earlier, [("/app/x", 2), ("/cfg", 2)]);
+    }
+
+    #[test]
+    fn a_file_under_a_symlinked_directory_keeps_the_symlink() {
+        let (v, _t, _d) = view(&[
+            &[Link("lib", "usr/lib"), File("usr/lib/a", b"a")],
+            &[File("lib/b", b"b")],
+        ]);
+        assert!(v.resolve("/lib/a").is_some(), "the merged-usr link stays");
     }
 
     #[test]
