@@ -25,7 +25,9 @@ use exfil_report::{reporter_for, Analysis};
 use exfil_store::Store;
 
 use crate::error::{ErrorKind, ToolError};
-use crate::output::{withhold_value, GetResult};
+use crate::output::{
+    decode_cursor, encode_cursor, withhold_value, Finding, GetResult, SearchResult,
+};
 
 /// Where the server's stores live: everything an operation needs to find the
 /// findings store, the catalog, and the config that shapes both.
@@ -56,18 +58,33 @@ impl Ctx {
 
 // ── Reading the findings graph ───────────────────────────────────────────────
 
-/// Search findings and format them as location lines plus a count.
-pub async fn search(ctx: &Ctx, query: &str) -> Result<String> {
-    let findings = ctx.findings().await?.search_findings(query).await?;
-    let mut out = String::new();
-    for m in &findings {
-        out.push_str(&format!(
-            "{}:{}:{} [{}] {}\n",
-            m.path, m.line, m.col, m.rule, m.snippet
-        ));
-    }
-    out.push_str(&format!("{} finding(s)", findings.len()));
-    Ok(out)
+/// One page of stored findings, worst first, with unredacted snippets
+/// withheld.
+pub async fn search(
+    ctx: &Ctx,
+    query: &str,
+    limit: usize,
+    cursor: Option<&str>,
+) -> std::result::Result<SearchResult, ToolError> {
+    let offset = match cursor {
+        Some(c) => decode_cursor(c, query)?,
+        None => 0,
+    };
+    let all = ctx.findings().await?.search_stored(query).await?;
+    let page: Vec<Finding> = all
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(Finding::from)
+        .collect();
+    let returned = page.len();
+    let next = offset + returned;
+    Ok(SearchResult {
+        findings: page,
+        total: all.len() as u64,
+        returned: returned as u64,
+        next_cursor: (returned > 0 && next < all.len()).then(|| encode_cursor(next, query)),
+    })
 }
 
 /// The findings graph (nodes and edges) for an optional filter.

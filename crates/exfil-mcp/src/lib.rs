@@ -382,8 +382,9 @@ mod tests {
         let (ctx, base) = ctx_with_finding().await;
 
         let search = call(&ctx, "search", json!({"query": ""})).await;
-        let text = search["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("aws-key") && text.contains("1 finding(s)"));
+        let sc = &search["result"]["structuredContent"];
+        assert_eq!(sc["total"], json!(1), "{search}");
+        assert_eq!(sc["findings"][0]["rule"], "aws-key");
 
         let graph = call(&ctx, "graph", json!({})).await;
         let gtext = graph["result"]["content"][0]["text"].as_str().unwrap();
@@ -687,6 +688,110 @@ mod tests {
             "{r}"
         );
         assert_conforms("get", &r["result"]["structuredContent"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Store one finding in its own file through the scan write path.
+    async fn seed(ctx: &Ctx, hash: &str, snippet: &str, redacted: bool) {
+        let store = Store::open_findings(&ctx.store_dir).await.unwrap();
+        let path = format!("{hash}.env");
+        let mut m = finding(&format!("rule-{hash}"), &path);
+        m.snippet = Snippet::verbatim(snippet);
+        store
+            .write_file(&exfil_store::FileWrite {
+                meta: &meta(hash, &path),
+                matches: &[m],
+                ast: None,
+                indicators: None,
+                contained_in: None,
+                redacted,
+            })
+            .await
+            .unwrap();
+        drop(store);
+    }
+
+    #[tokio::test]
+    async fn search_is_typed_paged_and_round_trips_to_get() {
+        let (ctx, base) = ctx_with_finding().await;
+        seed(&ctx, "bbb", "masked", true).await;
+        seed(&ctx, "ccc", "masked", true).await;
+
+        let p1 = call(&ctx, "search", json!({"query": "", "limit": 2})).await;
+        let sc = &p1["result"]["structuredContent"];
+        assert_eq!(
+            (sc["total"].clone(), sc["returned"].clone()),
+            (json!(3), json!(2)),
+            "{p1}"
+        );
+        assert_conforms("search", sc);
+        let cursor = sc["next_cursor"].as_str().unwrap();
+        let p2 = call(
+            &ctx,
+            "search",
+            json!({"query": "", "limit": 2, "cursor": cursor}),
+        )
+        .await;
+        let sc2 = &p2["result"]["structuredContent"];
+        assert_eq!(sc2["returned"], json!(1), "{p2}");
+        assert!(sc2.get("next_cursor").is_none());
+        assert_conforms("search", sc2);
+
+        let id = sc["findings"][0]["id"].as_str().unwrap();
+        let got = call(&ctx, "get", json!({"id": id})).await;
+        assert_eq!(got["result"]["structuredContent"]["id"], json!(id));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn paging_edges() {
+        let (ctx, base) = ctx_with_finding().await;
+        seed(&ctx, "bbb", "masked", true).await;
+        seed(&ctx, "ccc", "masked", true).await;
+        let all = call(&ctx, "search", json!({"limit": 3})).await;
+        assert!(all["result"]["structuredContent"]
+            .get("next_cursor")
+            .is_none());
+
+        let past = output::encode_cursor(10, "");
+        let r = call(&ctx, "search", json!({"cursor": past})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["findings"], json!([]), "{r}");
+        assert_eq!(
+            (sc["returned"].clone(), sc["total"].clone()),
+            (json!(0), json!(3))
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn bad_cursor_is_invalid_argument() {
+        let (ctx, base) = ctx_with_finding().await;
+        let other_query = output::encode_cursor(0, "rule=aws");
+        for c in ["zz", "abc", "ff", other_query.as_str()] {
+            let r = call(&ctx, "search", json!({"query": "", "cursor": c})).await;
+            let e = &r["result"]["structuredContent"]["error"];
+            assert_eq!(e["kind"], "invalid_argument", "{c}: {r}");
+            assert_eq!(e["field"], "cursor", "{c}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn search_withholds_unredacted_and_shows_redacted() {
+        let (ctx, base) = ctx_with_finding().await;
+        seed(&ctx, "bbb", "shown-masked", true).await;
+        seed(&ctx, "ccc", "stored-in-the-clear", false).await;
+        let r = call(&ctx, "search", json!({})).await;
+        let findings = r["result"]["structuredContent"]["findings"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let snippet =
+            |rule: &str| findings.iter().find(|f| f["rule"] == rule).unwrap()["snippet"].clone();
+        assert_eq!(snippet("rule-bbb"), "shown-masked");
+        assert_eq!(snippet("rule-ccc"), output::WITHHELD);
+        assert!(!r.to_string().contains("stored-in-the-clear"));
         let _ = std::fs::remove_dir_all(&base);
     }
 
