@@ -17,6 +17,16 @@ and this project adheres to
   Kubernetes manifests, nine built-in checks (`misconfig:DS-0001`…`KSV-0023`),
   and Trivy-compatible inputs so Trivy's own checks and custom Trivy policies
   run from `[plugins.rego] policies` (files or directories of `.rego`).
+- Rego misconfiguration scanning of CloudFormation templates (YAML or JSON,
+  `.yaml`/`.yml`/`.json`/`.template`, detected by content). Templates are read
+  as the template object (`input.Resources.<id>`), with intrinsic functions
+  (`!Ref`, `!GetAtt`, `!Sub`, long-form `Fn::…`) kept as unresolved text so a
+  literal check does not fire on an unknown. Six built-in AWS checks
+  (`misconfig:CF-0001`…`CF-0006`): public S3 ACL, S3 public-access block open,
+  SSH/RDP open to the internet, unencrypted EBS/EFS/RDS, public RDS, and
+  wildcard IAM; custom CloudFormation checks run from `[plugins.rego]
+  policies`. (Trivy's own CloudFormation checks read its Go cloud model and do
+  not run here.)
 - Rego misconfiguration scanning of Terraform (`.tf`) files and Helm charts.
   Terraform is read as conftest reads it (`input.resource.<type>.<name>`),
   with eight built-in checks (`misconfig:TF-0001`…`TF-0008`) for AWS, Google

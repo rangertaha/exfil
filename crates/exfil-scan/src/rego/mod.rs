@@ -10,10 +10,12 @@
 //! `result.new(msg, cause)`.
 //!
 //! Terraform files are read as conftest reads them
-//! (`input.resource.aws_s3_bucket.logs`; see [`terraform`]): Trivy's own
-//! Terraform checks read a cloud model built by its Go code instead, and do
-//! not run here. Helm charts are rendered with `helm template` and checked
-//! as the Kubernetes manifests they produce (see [`helm`]).
+//! (`input.resource.aws_s3_bucket.logs`; see [`terraform`]), and
+//! CloudFormation templates as the template object (`input.Resources.<id>`;
+//! see [`cloudformation`]): Trivy's own Terraform and CloudFormation checks
+//! read a cloud model built by its Go code instead, and do not run here.
+//! Helm charts are rendered with `helm template` and checked as the
+//! Kubernetes manifests they produce (see [`helm`]).
 //!
 //! A small set of checks is built in; more come from `.rego` files listed
 //! under `[plugins.rego] policies`.
@@ -21,6 +23,7 @@
 pub mod dockerfile;
 pub mod helm;
 pub mod kubernetes;
+pub mod cloudformation;
 pub mod terraform;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,7 +45,7 @@ pub struct Policy {
 }
 
 /// The checks exfil ships, and the library they share.
-const BUILTIN: [(&str, &str); 19] = [
+const BUILTIN: [(&str, &str); 26] = [
     (
         "builtin/lib_k8s.rego",
         include_str!("policies/lib_k8s.rego"),
@@ -65,6 +68,13 @@ const BUILTIN: [(&str, &str); 19] = [
     ("builtin/tf006.rego", include_str!("policies/tf006.rego")),
     ("builtin/tf007.rego", include_str!("policies/tf007.rego")),
     ("builtin/tf008.rego", include_str!("policies/tf008.rego")),
+    ("builtin/lib_cfn.rego", include_str!("policies/lib_cfn.rego")),
+    ("builtin/cf001.rego", include_str!("policies/cf001.rego")),
+    ("builtin/cf002.rego", include_str!("policies/cf002.rego")),
+    ("builtin/cf003.rego", include_str!("policies/cf003.rego")),
+    ("builtin/cf004.rego", include_str!("policies/cf004.rego")),
+    ("builtin/cf005.rego", include_str!("policies/cf005.rego")),
+    ("builtin/cf006.rego", include_str!("policies/cf006.rego")),
 ];
 
 /// The configuration a check reads.
@@ -73,14 +83,35 @@ enum Input {
     Dockerfile,
     Kubernetes,
     Terraform,
+    CloudFormation,
 }
 
-/// What a file is, for the checks: one of the inputs, or a Helm chart whose
-/// rendered manifests are Kubernetes input.
+/// What a file is, for the checks. A YAML file may be Kubernetes manifests
+/// or a CloudFormation template (decided by content), a JSON file may be a
+/// CloudFormation template, and a chart's rendered manifests are Kubernetes
+/// input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileKind {
-    Read(Input),
+    Dockerfile,
+    Terraform,
+    /// `.yaml`/`.yml`: Kubernetes documents and/or a CloudFormation template.
+    Yaml,
+    /// `.json`/`.template`: a CloudFormation template, if its content is one.
+    Json,
     Chart,
+}
+
+impl FileKind {
+    /// The input kinds a file of this kind can produce, for `applies`.
+    fn inputs(self) -> &'static [Input] {
+        match self {
+            FileKind::Dockerfile => &[Input::Dockerfile],
+            FileKind::Terraform => &[Input::Terraform],
+            FileKind::Yaml => &[Input::Kubernetes, Input::CloudFormation],
+            FileKind::Json => &[Input::CloudFormation],
+            FileKind::Chart => &[Input::Kubernetes],
+        }
+    }
 }
 
 /// A package that reports findings, and what it needs to run.
@@ -287,10 +318,13 @@ fn file_kind(path: &Path) -> Option<FileKind> {
         return Some(FileKind::Chart);
     }
     if matches!(ext, Some("yaml" | "yml")) {
-        return Some(FileKind::Read(Input::Kubernetes));
+        return Some(FileKind::Yaml);
+    }
+    if matches!(ext, Some("json" | "template")) {
+        return Some(FileKind::Json);
     }
     if ext == Some("tf") {
-        return Some(FileKind::Read(Input::Terraform));
+        return Some(FileKind::Terraform);
     }
     let docker = name == "dockerfile"
         || name == "containerfile"
@@ -300,7 +334,7 @@ fn file_kind(path: &Path) -> Option<FileKind> {
                 ext,
                 Some("md" | "txt" | "rst" | "dockerignore" | "orig" | "bak")
             ));
-    docker.then_some(FileKind::Read(Input::Dockerfile))
+    docker.then_some(FileKind::Dockerfile)
 }
 
 /// The check a package makes, if it reports findings and says (in its
@@ -365,6 +399,7 @@ fn input_named(s: &str) -> Option<Input> {
         "dockerfile" | "docker" => Some(Input::Dockerfile),
         "kubernetes" | "k8s" | "kube" => Some(Input::Kubernetes),
         "terraform" | "tf" => Some(Input::Terraform),
+        "cloudformation" | "cloud_formation" | "cfn" => Some(Input::CloudFormation),
         _ => None,
     }
 }
@@ -497,12 +532,12 @@ impl Scanner for RegoScanner {
     }
 
     fn applies(&self, path: &Path) -> bool {
-        let input = match file_kind(path) {
-            Some(FileKind::Read(input)) => input,
-            Some(FileKind::Chart) => Input::Kubernetes,
-            None => return false,
+        let Some(kind) = file_kind(path) else {
+            return false;
         };
-        self.checks.iter().any(|c| c.input == input)
+        self.checks
+            .iter()
+            .any(|c| kind.inputs().contains(&c.input))
     }
 
     fn scan(&self, path: &Path, content: &[u8]) -> Result<Vec<Match>> {
@@ -510,43 +545,56 @@ impl Scanner for RegoScanner {
             return Ok(Vec::new());
         };
         let shown = path.to_string_lossy().into_owned();
-        // Each input with the file it is reported against and the line its
-        // document starts on.
-        let mut inputs: Vec<(String, u32, Json)> = Vec::new();
-        let input = match kind {
+        // Each input, the kind of check that reads it, the file it is
+        // reported against, and the line its document starts on.
+        let mut inputs: Vec<(Input, String, u32, Json)> = Vec::new();
+        match kind {
             FileKind::Chart => {
-                inputs = self.chart(path, &shown)?;
-                Input::Kubernetes
+                inputs.extend(
+                    self.chart(path, &shown)?
+                        .into_iter()
+                        .map(|(f, l, v)| (Input::Kubernetes, f, l, v)),
+                );
             }
-            FileKind::Read(Input::Dockerfile) => {
+            FileKind::Dockerfile => {
                 let input = dockerfile::input(&shown, text);
                 if !input["Stages"].as_array().is_none_or(Vec::is_empty) {
-                    inputs.push((shown, 1, input));
+                    inputs.push((Input::Dockerfile, shown, 1, input));
                 }
-                Input::Dockerfile
             }
-            FileKind::Read(Input::Kubernetes) => {
+            FileKind::Terraform => {
+                inputs.extend(
+                    terraform::input(text).map(|v| (Input::Terraform, shown, 1, v)),
+                );
+            }
+            FileKind::Yaml => {
                 // A chart's template is checked through the rendered chart.
                 if self.helm.is_none() || !helm::is_template(path) {
                     inputs.extend(
                         kubernetes::manifests(text)
                             .into_iter()
-                            .map(|m| (shown.clone(), m.line, m.value)),
+                            .map(|m| (Input::Kubernetes, shown.clone(), m.line, m.value)),
                     );
                 }
-                Input::Kubernetes
+                // The same file may also be a CloudFormation template.
+                inputs.extend(
+                    cloudformation::input(text)
+                        .map(|v| (Input::CloudFormation, shown.clone(), 1, v)),
+                );
             }
-            FileKind::Read(Input::Terraform) => {
-                inputs.extend(terraform::input(text).map(|v| (shown, 1, v)));
-                Input::Terraform
+            FileKind::Json => {
+                inputs.extend(
+                    cloudformation::input(text)
+                        .map(|v| (Input::CloudFormation, shown, 1, v)),
+                );
             }
-        };
+        }
         let mut out = Vec::new();
         if inputs.is_empty() {
             return Ok(out);
         }
         let mut engine = self.engine.clone();
-        for (file, line, value) in inputs {
+        for (input, file, line, value) in inputs {
             self.evaluate(&mut engine, value, input, line, &file, &mut out);
         }
         Ok(out)
@@ -813,7 +861,7 @@ deny contains res if {
     }
 
     #[test]
-    fn applies_to_dockerfiles_yaml_terraform_and_charts() {
+    fn applies_to_dockerfiles_yaml_terraform_json_and_charts() {
         let s = builtin();
         for p in [
             "Dockerfile",
@@ -825,10 +873,13 @@ deny contains res if {
             "images.tar!app/Dockerfile",
             "infra/main.tf",
             "chart/Chart.yaml",
+            "infra/stack.json",
+            "cfn/vpc.template",
+            "values.json",
         ] {
             assert!(s.applies(Path::new(p)), "{p}");
         }
-        for p in ["main.rs", "Dockerfile.md", "README", "values.json", "main.tf.json", "x.tfvars"] {
+        for p in ["main.rs", "Dockerfile.md", "README", "x.tfvars"] {
             assert!(!s.applies(Path::new(p)), "{p}");
         }
     }
@@ -1144,6 +1195,153 @@ data "aws_iam_policy_document" "read" {
             )
             .unwrap();
         assert!(found.is_empty());
+    }
+
+    const RISKY_CFN: &str = r#"AWSTemplateFormatVersion: "2010-09-09"
+Resources:
+  Logs:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref NameParam
+      AccessControl: PublicRead
+  Bastion:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: bastion
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+  Data:
+    Type: AWS::EC2::Volume
+    Properties:
+      Size: 10
+  Db:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      Engine: postgres
+      StorageEncrypted: true
+      PubliclyAccessible: true
+  Admin:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Action: "*"
+            Resource: "*"
+"#;
+
+    #[test]
+    fn risky_cloudformation_is_reported_at_its_resources() {
+        let found = scan(&builtin(), "infra/stack.yaml", RISKY_CFN);
+        assert_eq!(
+            rules(&found),
+            [
+                "misconfig:CF-0001",
+                "misconfig:CF-0003",
+                "misconfig:CF-0004",
+                "misconfig:CF-0005",
+                "misconfig:CF-0006",
+            ],
+            "{found:#?}"
+        );
+        let at = |rule: &str| found.iter().find(|m| m.rule == rule).map(|m| m.line);
+        assert_eq!(at("misconfig:CF-0001"), Some(3), "the Logs resource line");
+        assert_eq!(at("misconfig:CF-0003"), Some(8), "the Bastion resource line");
+        assert_eq!(at("misconfig:CF-0004"), Some(17), "the Data volume line");
+        let cf3 = found.iter().find(|m| m.rule == "misconfig:CF-0003").unwrap();
+        assert_eq!(cf3.severity, Some(Severity::Critical));
+        assert!(cf3.snippet.contains("Bastion"), "{}", cf3.snippet);
+    }
+
+    #[test]
+    fn a_json_cloudformation_template_is_scanned() {
+        let text = r#"{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "Vol": {
+      "Type": "AWS::EC2::Volume",
+      "Properties": { "Size": 10, "Encrypted": false }
+    }
+  }
+}
+"#;
+        let found = scan(&builtin(), "stack.json", text);
+        assert_eq!(rules(&found), ["misconfig:CF-0004"], "{found:#?}");
+        assert_eq!(found[0].line, 4);
+    }
+
+    #[test]
+    fn careful_cloudformation_and_unknown_values_are_clean() {
+        let text = r#"AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  Cidr:
+    Type: String
+Resources:
+  Logs:
+    Type: AWS::S3::Bucket
+    Properties:
+      AccessControl: Private
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  Web:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: web
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref Cidr
+  Vol:
+    Type: AWS::EC2::Volume
+    Properties:
+      Encrypted: true
+  Aurora:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      Engine: aurora-postgresql
+"#;
+        let found = scan(&builtin(), "stack.yaml", text);
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    /// The public-access-block check fires when a setting is left out, not
+    /// only when it is false.
+    #[test]
+    fn a_missing_public_access_block_setting_is_reported() {
+        let text = "Resources:\n  B:\n    Type: AWS::S3::Bucket\n    Properties:\n      PublicAccessBlockConfiguration:\n        BlockPublicAcls: true\n";
+        let found = scan(&builtin(), "s.yaml", text);
+        let ids: Vec<&str> = rules(&found);
+        assert!(ids.contains(&"misconfig:CF-0002"), "{found:#?}");
+    }
+
+    /// A CloudFormation check people write themselves reads the same input.
+    #[test]
+    fn a_users_cloudformation_check_runs() {
+        let policy = Policy {
+            path: "mine/tags.rego".into(),
+            source: "package mine.cloudformation.CFN1\nimport rego.v1\ndeny contains res if {\n\tsome id, r in input.Resources\n\tr.Type == \"AWS::S3::Bucket\"\n\tres := result.new(sprintf(\"bucket %s\", [id]), r)\n}\n".into(),
+        };
+        let s = RegoScanner::new(&[policy]).unwrap();
+        let found = scan(&s, "stack.yaml", RISKY_CFN);
+        let mine: Vec<&Match> = found.iter().filter(|m| m.rule == "misconfig:CFN1").collect();
+        assert_eq!(mine.len(), 1, "{found:#?}");
+        assert_eq!(mine[0].line, 3);
+    }
+
+    /// A Kubernetes manifest in a .yaml file is still checked as Kubernetes,
+    /// not mistaken for CloudFormation.
+    #[test]
+    fn kubernetes_and_cloudformation_do_not_collide() {
+        assert_eq!(rules(&scan(&builtin(), "pod.yaml", PRIVILEGED)), ["misconfig:KSV-0017"]);
+        let found = scan(&builtin(), "stack.yaml", RISKY_CFN);
+        assert!(!rules(&found).iter().any(|r| r.starts_with("misconfig:KSV")), "{found:#?}");
     }
 
     #[test]

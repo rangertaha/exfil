@@ -92,6 +92,16 @@
   they produce are checked like any other Kubernetes manifest, each reported
   against the template that produced it; without `helm`, a chart is reported as
   unchecked rather than skipped silently.
+  CloudFormation templates (YAML or JSON, detected by content — a `Resources`
+  map with `AWSTemplateFormatVersion` or an `AWS::` resource type) are read as
+  the template object (`input.Resources.<id>`), with six built-in AWS checks
+  (`misconfig:CF-0001`…`CF-0006`): public S3 ACL, S3 public-access block open,
+  SSH or RDP open to the internet, unencrypted EBS/EFS/RDS, publicly reachable
+  RDS, and wildcard IAM. Intrinsic functions (`!Ref`, `!GetAtt`, `!Sub`, the
+  long-form `Fn::…`) are kept as unresolved text, so a check comparing against
+  a literal does not fire on a value CloudFormation resolves at deploy time.
+  (Trivy's own CloudFormation checks read a cloud model built by its Go code
+  and do not run here.)
 - **Plugin DAG orchestration** — plugins are tasks declaring the artifact kinds
   they consume/produce (`Bytes → Ast → Matches`, `Bytes → Files`); a
   topological scheduler wires them by dependency, so new analyzers slot in
