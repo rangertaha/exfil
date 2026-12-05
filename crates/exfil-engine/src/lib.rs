@@ -531,6 +531,10 @@ struct Candidate {
     /// The model's `P(finding)` for this path, kept separately from `value`
     /// because a confidence budget sums probabilities, not value-per-byte.
     score: f64,
+    /// The content hash the last scan recorded for this path, if any. A file
+    /// the budget never reaches keeps that record in this scan's `includes`,
+    /// so `gc` does not take a budget's limit for a deletion.
+    prior: Option<String>,
 }
 
 /// Ranked, budgeted scan: enumerate and score first, then scan in value order
@@ -556,9 +560,10 @@ async fn scan_ranked(
         .unwrap_or(0);
 
     // ── Phase 1: enumerate and score (stat only, no reads) ──────────────────
+    let mut walk_errors = 0u64;
     let mut candidates: Vec<Candidate> = walk_builder(root, skip_dir, &plan.walk)
         .build()
-        .filter_map(|e| e.ok())
+        .filter_map(|e| e.map_err(|_| walk_errors += 1).ok())
         .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
         .map(|e| {
             let path = e.path().to_path_buf();
@@ -572,6 +577,7 @@ async fn scan_ranked(
             // which is behaviour changing on an input that should not matter.
             let abs = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             let changed = is_changed(&abs, md.as_ref(), &index);
+            let prior = index.get(&abs).map(|prev| prev.hash.clone());
             let score = plan
                 .model
                 .as_ref()
@@ -583,6 +589,7 @@ async fn scan_ranked(
                 changed,
                 value: plan::value(score, size),
                 score,
+                prior,
             }
         })
         .collect();
@@ -628,6 +635,10 @@ async fn scan_ranked(
     let cursor = std::sync::atomic::AtomicUsize::new(0);
     let bytes_read = std::sync::atomic::AtomicU64::new(0);
     let stop = std::sync::atomic::AtomicBool::new(false);
+    let reached: Vec<std::sync::atomic::AtomicBool> = candidates
+        .iter()
+        .map(|_| std::sync::atomic::AtomicBool::new(false))
+        .collect();
     let started = std::time::Instant::now();
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -643,6 +654,7 @@ async fn scan_ranked(
             let cursor = &cursor;
             let bytes_read = &bytes_read;
             let stop = &stop;
+            let reached = &reached;
             let budget = plan.budget;
             scope.spawn(move || {
                 use std::sync::atomic::Ordering::Relaxed;
@@ -673,6 +685,7 @@ async fn scan_ranked(
                         _ => {}
                     }
 
+                    reached[i].store(true, Relaxed);
                     let outcome = match process_file(&cand.path, &host, pipeline, &index) {
                         Ok(outcome) => outcome,
                         Err(_) => WalkOutcome::Error,
@@ -699,6 +712,7 @@ async fn scan_ranked(
     let mut summary = Summary {
         candidates: total,
         ruleset_changed,
+        errors: walk_errors,
         ..Summary::default()
     };
     let mut hashes = Vec::new();
@@ -708,6 +722,16 @@ async fn scan_ranked(
         persist_outcome(store, redacted, res, &mut summary, &mut hashes).await?;
     }
     summary.skipped = total.saturating_sub(attempted);
+    // What the budget left unexamined still exists and still holds what the
+    // last scan found in it; only this run did not look again.
+    for (cand, reached) in candidates.iter().zip(&reached) {
+        if let (false, Some(prev)) = (
+            reached.load(std::sync::atomic::Ordering::Relaxed),
+            &cand.prior,
+        ) {
+            hashes.extend(index.closure(prev));
+        }
+    }
 
     let run = plan.run_name(started_at);
     summary.run = Some(run.clone());
@@ -1476,6 +1500,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(store_dir.parent().unwrap());
     }
 
+    /// A budget limits what one run examines, not what the store remembers:
+    /// files the budget never reached keep their last results through `gc`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gc_after_a_budgeted_scan_keeps_unreached_files() {
+        let (store_dir, tree) = ranked_tree("budget-gc", 10);
+        let pipeline = default_pipeline().unwrap();
+        let store = Store::open_findings(&store_dir).await.unwrap();
+
+        let full = ScanPlan::default();
+        scan_with_plan(&tree, &pipeline, &store, Some(&store_dir), None, &full)
+            .await
+            .unwrap();
+        let (files_before, _) = store.counts().await.unwrap();
+        let findings_before = store.search_findings("").await.unwrap().len();
+        assert!(findings_before > 0);
+
+        let half = ScanPlan {
+            model: None,
+            budget: Some(Budget::Fraction(0.5)),
+            ..Default::default()
+        };
+        let summary = scan_with_plan(&tree, &pipeline, &store, Some(&store_dir), None, &half)
+            .await
+            .unwrap();
+        assert_eq!(summary.skipped, 10);
+
+        store.gc().await.unwrap();
+        let (files_after, _) = store.counts().await.unwrap();
+        assert_eq!(files_after, files_before, "unreached files survive gc");
+        assert_eq!(
+            store.search_findings("").await.unwrap().len(),
+            findings_before
+        );
+
+        let _ = std::fs::remove_dir_all(store_dir.parent().unwrap());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_full_budget_is_not_a_partial_scan() {
         let (store_dir, tree) = ranked_tree("full", 5);
@@ -1719,6 +1780,43 @@ mod tests {
         }
 
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The budgeted walk counts a directory it cannot enter, as the streaming
+    /// walk does, so its scan does not report itself complete.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_budgeted_walk_counts_unreadable_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "exfil-engine-test-lockeddir-{}",
+            std::process::id()
+        ));
+        let tree = base.join("tree");
+        let _ = std::fs::remove_dir_all(&base);
+        let locked = tree.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(tree.join("ok.txt"), "fine\n").unwrap();
+        std::fs::write(locked.join("in.txt"), "hidden\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let pipeline = default_pipeline().unwrap();
+        let store = Store::open_findings(&base.join("store")).await.unwrap();
+        let plan = ScanPlan {
+            budget: Some(Budget::Fraction(1.0)),
+            ..Default::default()
+        };
+        let summary = scan_with_plan(&tree, &pipeline, &store, None, None, &plan)
+            .await
+            .unwrap();
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !nix_is_root() {
+            assert_eq!(summary.errors, 1);
+            assert!(!summary.is_complete());
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
