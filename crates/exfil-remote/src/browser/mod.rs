@@ -224,6 +224,11 @@ async fn crawl_with(
     let crawled =
         match fs::BrowserFs::crawl(&path, &version, url, max_pages, max_depth, limits).await {
             Ok(crawled) => crawled,
+            // Stopped by the user: that is the answer, not a failure to
+            // start, and no other browser is launched after it.
+            Err(first) if INTERRUPTED.load(Ordering::SeqCst) => {
+                return Err(first.context("interrupted"))
+            }
             Err(first) => {
                 let Some(other) = on_path().filter(|p| *p != path) else {
                     bail!("{}", cannot_start(&first));

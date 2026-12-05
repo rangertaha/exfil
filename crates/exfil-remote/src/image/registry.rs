@@ -132,7 +132,7 @@ pub async fn pull(
             (d, size)
         })
         .collect();
-    let total: u64 = layers.iter().map(|(_, s)| s).sum();
+    let total = compressed_total(&layers);
     if total > max_bytes {
         bail!(
             "image is {} compressed, over the {} limit ([plugins.image] max-size)",
@@ -443,6 +443,12 @@ fn challenge_params(challenge: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The sum of the layers' declared sizes, saturating: the sizes are the
+/// registry's word, and a sum that wrapped would pass any limit.
+fn compressed_total(layers: &[(String, u64)]) -> u64 {
+    layers.iter().fold(0u64, |t, (_, s)| t.saturating_add(*s))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +482,14 @@ mod tests {
 
     fn amd64() -> Platform {
         Platform::parse("linux/amd64").unwrap()
+    }
+
+    /// Declared sizes come from the registry: a sum that would wrap must
+    /// read as over any limit, not as small enough to pull.
+    #[test]
+    fn declared_sizes_that_overflow_are_over_any_limit() {
+        let layers = vec![("a".to_string(), u64::MAX), ("b".to_string(), 2)];
+        assert_eq!(compressed_total(&layers), u64::MAX);
     }
 
     #[tokio::test]
