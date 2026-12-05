@@ -101,7 +101,10 @@ fn taint_sink(callee: &str) -> Option<TaintSink> {
             "CWE-78",
             "shell command execution",
         )),
-        (_, "popen" | "Popen" | "check_output" | "check_call") => Some(sink(
+        // `run` and `call` are too common a name alone; under `subprocess.`
+        // they are the everyday way to start a process.
+        ("subprocess.run" | "subprocess.call", _)
+        | (_, "popen" | "Popen" | "check_output" | "check_call") => Some(sink(
             "taint-command-injection",
             "CWE-78",
             "subprocess execution",
@@ -272,6 +275,18 @@ mod tests {
         assert!(is_source("controller.params"));
         // And a clearly-inert callee is not a source.
         assert!(!is_source("math.sqrt"));
+    }
+
+    /// `subprocess.run` and `subprocess.call` are the everyday entry points.
+    #[test]
+    fn subprocess_run_and_call_are_sinks() {
+        for call in ["subprocess.run(x, shell=True)", "subprocess.call(x)"] {
+            let m = taint("s.py", &format!("import subprocess\nx = input()\n{call}\n"));
+            assert!(
+                m.iter().any(|m| m.rule == "taint-command-injection"),
+                "{call}: {m:?}"
+            );
+        }
     }
 
     #[test]
