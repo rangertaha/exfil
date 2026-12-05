@@ -337,9 +337,10 @@ release.
   `chore/deps`, not yet pushed.
 - **IaC and config misconfiguration, the rest** — Dockerfile and Kubernetes
   checks are done (Rego, Trivy-compatible inputs; all 203 of trivy-checks'
-  Docker and Kubernetes checks load and run), and Terraform (conftest-style
-  input, exfil's own checks) and Helm (rendered with `helm template`). Still
-  to do: CloudFormation; Trivy's Terraform/cloud checks (they read its Go
+  Docker and Kubernetes checks load and run), Terraform (conftest-style
+  input, exfil's own checks), Helm (rendered with `helm template`) and
+  CloudFormation (YAML/JSON, detected by content, exfil's own AWS checks).
+  Still to do: Trivy's Terraform/CloudFormation/cloud checks (they read its Go
   cloud model, which would have to be rebuilt); Terraform variables across
   files and modules; per-field line numbers in manifests; and fetching
   trivy-checks with `exfil update` rather than a manual checkout.
