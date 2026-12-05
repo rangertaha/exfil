@@ -74,24 +74,65 @@ pub(crate) fn is_non_registry(spec: &str) -> bool {
     PREFIXES.iter().any(|p| spec.starts_with(p)) || spec.starts_with('.') || spec.starts_with('/')
 }
 
-/// For each JSON object key that opens a block (`"key": {`), the 1-based line
-/// of its first occurrence. One pass over the file, so looking up every
-/// entry of a large lockfile stays linear.
-fn object_key_lines(content: &str) -> std::collections::HashMap<&str, u32> {
+/// For each JSON object key whose value is an object (`"key": {`), the
+/// 1-based line of the key, keyed by the path of keys leading to it joined
+/// with `\n` (`dependencies\na\ndependencies\nlodash`), so the same name
+/// nested in two places, or listed in two sections, keeps two lines.
+///
+/// One linear pass that follows strings, escapes and nesting, so it holds for
+/// a minified file as well as a pretty-printed one. The content must already
+/// have parsed as JSON; this only locates what the parser found.
+fn object_key_lines(content: &str) -> std::collections::HashMap<String, u32> {
+    let bytes = content.as_bytes();
     let mut map = std::collections::HashMap::new();
-    for (i, line) in content.lines().enumerate() {
-        let t = line.trim_start();
-        let Some(rest) = t.strip_prefix('"') else {
-            continue;
-        };
-        let Some(end) = rest.find('"') else { continue };
-        if rest[end + 1..].trim_start().starts_with(':')
-            && rest[end + 1..].trim_end().ends_with('{')
-        {
-            map.entry(&rest[..end]).or_insert(i as u32 + 1);
+    // One frame per open object or array: the key it is the value of, if any.
+    let mut open: Vec<Option<&str>> = Vec::new();
+    // The key just read, waiting for its value, and the line it was on.
+    let mut pending: Option<(&str, u32)> = None;
+    let mut line = 1u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => line += 1,
+            b'"' => {
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() && bytes[j] != b'"' {
+                    j += if bytes[j] == b'\\' { 2 } else { 1 };
+                }
+                let text = &content[start..j.min(bytes.len())];
+                let mut k = j + 1;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if bytes.get(k) == Some(&b':') {
+                    pending = Some((text, line));
+                }
+                i = j;
+            }
+            b'{' => {
+                let key = pending.take();
+                open.push(key.map(|(k, _)| k));
+                if let Some((_, at)) = key {
+                    let named: Vec<&str> = open.iter().flatten().copied().collect();
+                    map.entry(key_path(&named)).or_insert(at);
+                }
+            }
+            b'[' => open.push(pending.take().map(|(k, _)| k)),
+            b'}' | b']' => {
+                open.pop();
+            }
+            b',' => pending = None,
+            _ => {}
         }
+        i += 1;
     }
     map
+}
+
+/// The [`object_key_lines`] key for a path of object keys.
+fn key_path(keys: &[&str]) -> String {
+    keys.join("\n")
 }
 
 /// The file name a (possibly virtual) path ends in: `a.tar.gz!pkg/yarn.lock`
@@ -146,7 +187,9 @@ fn line_after(content: &str, needle: &str, after: u32) -> u32 {
         .lines()
         .enumerate()
         .skip(after as usize)
-        .find(|(_, l)| l.contains(needle))
+        // At the start of the line: an entry's own `name = "x"` key, not a
+        // mention inside another entry's inline dependency table.
+        .find(|(_, l)| l.trim_start().starts_with(needle))
         .map_or_else(|| line_of(content, needle), |(i, _)| i as u32 + 1)
 }
 

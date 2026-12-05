@@ -499,6 +499,17 @@ async fn fingerprint_entries(config: Option<&Path>, ignore_unfixed: bool) -> Vec
     if let Ok(dir) = osv_dir() {
         entries.extend(osv_fingerprint(&dir));
     }
+    // Local YARA rules and ClamAV signatures are rules too: editing one changes
+    // what a scan finds, so its contents count, not just its name.
+    for (plugin, field) in [("yara", "rules"), ("clamav", "signatures")] {
+        let text = load_plugin_files(config, plugin, field);
+        if !text.is_empty() {
+            entries.push(format!(
+                "{plugin}:{}",
+                blake3::hash(text.as_bytes()).to_hex()
+            ));
+        }
+    }
     // Turning matching on (or off) changes what a lockfile's findings should
     // be, so unchanged lockfiles must be re-read either way.
     entries.push(format!("vuln:enabled={}", vuln_enabled(config)));
@@ -602,6 +613,34 @@ mod tests {
             hash_entries(before),
             ruleset_fingerprint_with(Some(&cfg), false).await
         );
+    }
+
+    /// Editing a local YARA or ClamAV file changes what a scan finds, so it
+    /// must move the fingerprint, or unchanged files are never re-read with
+    /// the new rules.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn editing_local_yara_or_clamav_files_moves_the_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let yar = dir.path().join("r.yar");
+        let ndb = dir.path().join("s.ndb");
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[plugins.yara]\nrules = [{:?}]\n[plugins.clamav]\nsignatures = [{:?}]\n",
+                yar.display().to_string(),
+                ndb.display().to_string()
+            ),
+        )
+        .unwrap();
+        std::fs::write(&yar, "rule a { strings: $a = \"x\" condition: $a }").unwrap();
+        std::fs::write(&ndb, "Sig.A:0:*:41414141").unwrap();
+        let before = ruleset_fingerprint(Some(&cfg)).await;
+        std::fs::write(&yar, "rule a { strings: $a = \"y\" condition: $a }").unwrap();
+        let after_yara = ruleset_fingerprint(Some(&cfg)).await;
+        assert_ne!(before, after_yara);
+        std::fs::write(&ndb, "Sig.A:0:*:42424242").unwrap();
+        assert_ne!(after_yara, ruleset_fingerprint(Some(&cfg)).await);
     }
 
     #[tokio::test(flavor = "multi_thread")]

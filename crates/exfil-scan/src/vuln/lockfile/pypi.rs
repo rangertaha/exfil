@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 
-use super::{line_after, object_key_lines, Parsed};
+use super::{key_path, line_after, object_key_lines, Parsed};
 use crate::vuln::Ecosystem;
 
 const ECO: Ecosystem = Ecosystem::PyPI;
@@ -58,7 +58,7 @@ pub(super) fn pipfile_lock(content: &str) -> Result<Parsed> {
         };
         for (name, entry) in map {
             let version = entry.get("version").and_then(|v| v.as_str()).unwrap_or("");
-            let line = lines.get(name.as_str()).copied().unwrap_or(1);
+            let line = lines.get(&key_path(&[section, name])).copied().unwrap_or(1);
             out.push(ECO, name, version.strip_prefix("==").unwrap_or(""), line);
         }
     }
@@ -134,12 +134,29 @@ mod tests {
         assert_eq!(entries(&p), vec!["Django@4.2:7", "requests@2.31.0:2"]);
     }
 
+    /// A uv.lock dependency is an inline table, `{ name = "urllib3" }`: the
+    /// package's line is its own `name = ` line, not a mention in another's
+    /// dependency list.
+    #[test]
+    fn uv_lock_lines_skip_inline_dependency_tables() {
+        let lock = "version = 1\n\n[[package]]\nname = \"requests\"\nversion = \"2.0\"\nsource = { registry = \"https://pypi.org/simple\" }\ndependencies = [\n    { name = \"urllib3\" },\n]\n\n[[package]]\nname = \"urllib3\"\nversion = \"1.26.5\"\nsource = { registry = \"https://pypi.org/simple\" }\n";
+        let p = toml_lock(lock).unwrap();
+        assert_eq!(entries(&p), vec!["requests@2.0:4", "urllib3@1.26.5:12"]);
+    }
+
     #[test]
     fn uv_lock_skips_the_project_itself() {
         let lock = "version = 1\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\nsource = { editable = \".\" }\n\n[[package]]\nname = \"tool\"\nversion = \"1.0\"\nsource = { virtual = \"tools\" }\n\n[[package]]\nname = \"urllib3\"\nversion = \"1.26.5\"\nsource = { registry = \"https://pypi.org/simple\" }\n";
         let p = toml_lock(lock).unwrap();
         assert_eq!(entries(&p), vec!["urllib3@1.26.5:14"]);
         assert_eq!(p.skipped, 2);
+    }
+
+    #[test]
+    fn pipfile_lock_lines_are_per_section() {
+        let lock = "{\n  \"default\": {\n    \"six\": {\n      \"version\": \"==1.0\"\n    }\n  },\n  \"develop\": {\n    \"six\": {\n      \"version\": \"==2.0\"\n    }\n  }\n}";
+        let p = pipfile_lock(lock).unwrap();
+        assert_eq!(entries(&p), vec!["six@1.0:3", "six@2.0:8"]);
     }
 
     #[test]

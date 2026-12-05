@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result};
 
-use super::{is_non_registry, object_key_lines, Parsed};
+use super::{is_non_registry, key_path, object_key_lines, Parsed};
 use crate::vuln::Ecosystem;
 
 const ECO: Ecosystem = Ecosystem::Npm;
@@ -28,7 +28,10 @@ pub(super) fn package_lock(content: &str) -> Result<Parsed> {
                 .get("name")
                 .and_then(|n| n.as_str())
                 .unwrap_or(&key[idx + "node_modules/".len()..]);
-            let line = lines.get(key.as_str()).copied().unwrap_or(1);
+            let line = lines
+                .get(&key_path(&["packages", key]))
+                .copied()
+                .unwrap_or(1);
             // A link, or anything not resolved from a registry URL (a local
             // directory, a git checkout), is not the published package.
             let resolved = entry.get("resolved").and_then(|r| r.as_str()).unwrap_or("");
@@ -45,24 +48,31 @@ pub(super) fn package_lock(content: &str) -> Result<Parsed> {
         }
     } else if let Some(deps) = json.get("dependencies") {
         // v1: a nested tree of `dependencies`.
-        walk_v1(&lines, deps, &mut out);
+        walk_v1(&lines, deps, &mut vec!["dependencies"], &mut out);
     }
     Ok(out)
 }
 
-fn walk_v1(
-    lines: &std::collections::HashMap<&str, u32>,
-    deps: &serde_json::Value,
+/// One level of a v1 `dependencies` tree, at `path` (the keys leading to it,
+/// for each entry's own line).
+fn walk_v1<'a>(
+    lines: &std::collections::HashMap<String, u32>,
+    deps: &'a serde_json::Value,
+    path: &mut Vec<&'a str>,
     out: &mut Parsed,
 ) {
     let Some(map) = deps.as_object() else { return };
     for (name, entry) in map {
         let version = entry.get("version").and_then(|v| v.as_str()).unwrap_or("");
-        let line = lines.get(name.as_str()).copied().unwrap_or(1);
+        path.push(name);
+        let line = lines.get(&key_path(path)).copied().unwrap_or(1);
         out.push(ECO, name, version, line);
         if let Some(nested) = entry.get("dependencies") {
-            walk_v1(lines, nested, out);
+            path.push("dependencies");
+            walk_v1(lines, nested, path, out);
+            path.pop();
         }
+        path.pop();
     }
 }
 
@@ -340,6 +350,13 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["a@1.0.0", "lodash@3.10.1", "lodash@4.17.15"]);
         assert_eq!(p.skipped, 1);
+        // A nested copy is reported at its own line, not the top-level one.
+        let lines: Vec<_> = pairs(&p)
+            .into_iter()
+            .map(|(n, v, l)| format!("{n}@{v}:{l}"))
+            .collect();
+        assert!(lines.contains(&"lodash@3.10.1:11".to_string()), "{lines:?}");
+        assert!(lines.contains(&"lodash@4.17.15:5".to_string()), "{lines:?}");
     }
 
     #[test]
