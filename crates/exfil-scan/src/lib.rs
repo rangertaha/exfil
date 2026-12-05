@@ -505,13 +505,31 @@ mod tests {
         assert_eq!(out.matches[0].rule, "aws-key");
     }
 
+    /// One task failing must not throw away what the others found.
+    #[test]
+    fn a_failing_task_keeps_the_other_tasks_matches() {
+        let pipeline = Pipeline::new(vec![
+            Box::new(ScanTask(FailingScanner)),
+            Box::new(ScanTask(
+                RegexScanner::new(vec![rule("aws-key", r"AKIA[0-9A-Z]{16}")]).unwrap(),
+            )),
+        ])
+        .unwrap();
+        let out = pipeline
+            .run_file(Path::new("f"), b"key = AKIA0123456789ABCDEF\n".to_vec())
+            .unwrap();
+        assert_eq!(out.matches.len(), 1, "{:?}", out.matches);
+        assert_eq!(out.errors.len(), 1);
+    }
+
     #[test]
     fn pipeline_error_names_the_scanner_and_file() {
         let pipeline = Pipeline::new(vec![Box::new(ScanTask(FailingScanner))]).unwrap();
-        let err = pipeline
+        let out = pipeline
             .run_file(Path::new("victim.txt"), b"x".to_vec())
-            .unwrap_err();
-        let msg = format!("{err:#}");
+            .unwrap();
+        assert_eq!(out.errors.len(), 1);
+        let msg = format!("{:#}", out.errors[0]);
         assert!(msg.contains("failing") && msg.contains("boom"), "{msg}");
         assert!(msg.contains("victim.txt"), "{msg}");
     }

@@ -815,9 +815,22 @@ async fn persist_file_result_inner(
         .as_ref()
         .filter(|i| !i.is_empty())
         .map(|i| serde_json::to_value(i).unwrap_or_default());
+    // A file not fully examined is stored without its mtime, so the stat
+    // fast-path never takes it as "unchanged since it was checked": the next
+    // scan examines it again instead of counting it as clean.
+    let retry;
+    let meta = if matches!(fr.examined, Examined::Yes) {
+        &fr.meta
+    } else {
+        retry = FileMeta {
+            mtime: String::new(),
+            ..fr.meta.clone()
+        };
+        &retry
+    };
     store
         .write_file(&exfil_store::FileWrite {
-            meta: &fr.meta,
+            meta,
             matches: &fr.matches,
             ast,
             indicators,
@@ -1178,8 +1191,9 @@ fn run_pipeline(path: &Path, content: Vec<u8>, pipeline: &Pipeline) -> Processed
         pipeline.run_file(path, content)
     };
     match result {
+        // A task that failed is reported, but what the others found is kept.
         Ok(out) => Processed {
-            failed: false,
+            failed: !out.errors.is_empty(),
             matches: out.matches,
             expanded: out.expanded,
             ast: out.ast,
@@ -1277,6 +1291,53 @@ mod tests {
     /// rescan, and every unchanged file keeps its stat fast-path — so the new
     /// rules never see them. The fingerprint is what makes the next scan
     /// distrust "unchanged".
+    /// A task that always fails, for exercising the failure paths.
+    struct Failing;
+    impl exfil_task::FileTask for Failing {
+        fn name(&self) -> &str {
+            "failing"
+        }
+        fn needs(&self) -> exfil_task::ArtifactKind {
+            exfil_task::ArtifactKind::Bytes
+        }
+        fn provides(&self) -> exfil_task::ArtifactKind {
+            exfil_task::ArtifactKind::Matches
+        }
+        fn run(&self, _p: &Path, _i: &exfil_task::Artifact) -> Result<exfil_task::Artifact> {
+            anyhow::bail!("boom")
+        }
+    }
+
+    /// A file a task failed on keeps the other tasks' findings, is reported as
+    /// unexamined, and is examined again by the next scan rather than skipped
+    /// as unchanged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_file_keeps_its_findings_and_is_retried() {
+        let (store_dir, tree) = ranked_tree("failed", 1);
+        let pipeline = Pipeline::new(vec![
+            Box::new(exfil_scan::ScanTask(
+                exfil_scan::RegexScanner::new(exfil_scan::builtin_rules()).unwrap(),
+            )),
+            Box::new(Failing),
+        ])
+        .unwrap();
+        let store = Store::open_findings(&store_dir).await.unwrap();
+        let plan = ScanPlan {
+            ruleset: "r".into(),
+            ..Default::default()
+        };
+        for pass in 0..2 {
+            let s = scan_with_plan(&tree, &pipeline, &store, Some(&store_dir), None, &plan)
+                .await
+                .unwrap();
+            assert_eq!(s.unchanged, 0, "pass {pass}: failed files are re-examined");
+            assert_eq!(s.unexamined.failed, 2, "pass {pass}");
+            assert!(!s.is_complete(), "pass {pass}");
+            assert!(s.matches >= 1, "pass {pass}: the secret is still found");
+        }
+        assert!(!store.search_stored("").await.unwrap().is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn summary_names_its_run() {
         let (store_dir, tree) = ranked_tree("run-name", 1);
