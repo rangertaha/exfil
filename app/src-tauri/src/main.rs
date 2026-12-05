@@ -29,12 +29,13 @@ struct ServerHandle(Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
 /// The address the API binds and the web UI connects to.
 const SERVER_ADDR: &str = "127.0.0.1:8080";
 
-/// The findings store to serve: `EXFIL_STORE` if set, else the same default
-/// directory the CLI writes to, so the dashboard shows what `exfil scan` found.
+/// The findings store to serve: `EXFIL_STORE` if set, else the directory the
+/// CLI writes to (the config's `store`, or the default), so the dashboard
+/// shows what `exfil scan` found.
 fn store_dir() -> PathBuf {
     match std::env::var_os("EXFIL_STORE") {
         Some(dir) => PathBuf::from(dir),
-        None => exfil_config::default_store_dir(),
+        None => exfil_config::store_dir(None, None),
     }
 }
 

@@ -552,10 +552,7 @@ async fn main() -> Result<()> {
         ColorWhen::Always => progress::ColorChoice::Always,
         ColorWhen::Never => progress::ColorChoice::Never,
     });
-    let store_dir = match &cli.store {
-        Some(s) => PathBuf::from(s),
-        None => exfil_config::default_store_dir(),
-    };
+    let store_dir = exfil_config::store_dir(cli.store.as_deref(), cli.config.as_deref());
     let cfg = cli.config.as_deref();
     match cli.command {
         Command::Config => cmd_config(cli.config.as_deref())?,
