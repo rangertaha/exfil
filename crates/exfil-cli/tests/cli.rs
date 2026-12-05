@@ -112,8 +112,15 @@ fn scan_search_get_clean_roundtrip() {
     let out = exfil(&sb.store, &["report", "-f", "xml"]);
     assert!(!out.status.success(), "unknown format must error");
 
-    // get: the file record is addressable by its content hash.
-    let hash = blake3::hash(SECRET_LINE.as_bytes()).to_hex().to_string();
+    // get: the file record is addressable by its id, the blake3 of its
+    // absolute path and content hash.
+    let content = blake3::hash(SECRET_LINE.as_bytes()).to_hex().to_string();
+    let abs = std::fs::canonicalize(sb.tree.join("leak.env")).unwrap();
+    let mut h = blake3::Hasher::new();
+    h.update(abs.display().to_string().as_bytes());
+    h.update(b"\0");
+    h.update(content.as_bytes());
+    let hash = h.finalize().to_hex().to_string();
     let out = exfil(&sb.store, &["get", &format!("file:{hash}")]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).contains("leak.env"), "{}", stdout(&out));
