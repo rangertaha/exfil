@@ -41,7 +41,7 @@ impl WebDriverFs {
         max_pages: usize,
         max_depth: usize,
     ) -> Result<Self> {
-        let origin = host_of(seed).context("seed URL has no host")?;
+        host_of(seed).context("seed URL has no host")?;
         let cap = if max_pages == 0 {
             DEFAULT_MAX_PAGES
         } else {
@@ -57,23 +57,21 @@ impl WebDriverFs {
             .with_context(|| format!("connect to WebDriver at {driver}"))?;
 
         // Render pages; close the browser session cleanly whatever happens.
-        let rendered = Self::render_all(&client, seed, &origin, cap, max_depth).await;
+        let rendered = Self::render_all(&client, seed, cap, max_depth).await;
         let _ = client.close().await;
-
-        Ok(Self {
-            host: origin,
-            pages: rendered?,
-        })
+        let (pages, host) = rendered?;
+        Ok(Self { host, pages })
     }
 
     /// Breadth-first render loop, factored out so the session is always closed.
+    /// Returns the pages and the site's host.
     async fn render_all(
-        client: &Client,
+        client: &impl Browser,
         seed: &str,
-        origin: &str,
         cap: usize,
         max_depth: usize,
-    ) -> Result<HashMap<String, Vec<u8>>> {
+    ) -> Result<(HashMap<String, Vec<u8>>, String)> {
+        let mut origin: Option<String> = None;
         let mut pages = HashMap::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut queue: VecDeque<(String, usize)> = VecDeque::new();
@@ -87,20 +85,65 @@ impl WebDriverFs {
             if client.goto(&url).await.is_err() {
                 continue; // skip pages the browser can't load
             }
+            // Where the browser landed after redirects: relative links resolve
+            // against it, and it names the page. The seed's landing host is
+            // the site's origin; a later page that left it is not crawled.
+            let landed = client.current_url().await.unwrap_or_else(|_| url.clone());
+            let Some(host) = host_of(&landed) else {
+                continue;
+            };
+            match &origin {
+                None => origin = Some(host),
+                Some(o) if *o != host => continue,
+                Some(_) => {}
+            }
+            if pages.contains_key(&landed) {
+                continue; // two links that redirect to one page
+            }
+            seen.insert(landed.clone());
             let Ok(html) = client.source().await else {
                 continue;
             };
             // Enqueue same-origin links from the rendered DOM.
             if depth < max_depth {
-                for link in extract_links(&url, &html) {
-                    if host_of(&link).as_deref() == Some(origin) && seen.insert(link.clone()) {
+                for link in extract_links(&landed, &html) {
+                    if host_of(&link) == origin && seen.insert(link.clone()) {
                         queue.push_back((link, depth + 1));
                     }
                 }
             }
-            pages.insert(url, html.into_bytes());
+            pages.insert(landed, html.into_bytes());
         }
-        Ok(pages)
+        let origin = match origin {
+            Some(o) => o,
+            None => host_of(seed).context("seed URL has no host")?,
+        };
+        Ok((pages, origin))
+    }
+}
+
+/// What the crawl needs from a browser session; a trait so the crawl loop
+/// can be tested without a WebDriver server.
+#[async_trait]
+trait Browser: Sync {
+    /// Navigate to `url`, following any redirects.
+    async fn goto(&self, url: &str) -> Result<()>;
+    /// The rendered page's HTML.
+    async fn source(&self) -> Result<String>;
+    /// Where the last navigation landed.
+    async fn current_url(&self) -> Result<String>;
+}
+
+#[async_trait]
+impl Browser for Client {
+    async fn goto(&self, url: &str) -> Result<()> {
+        Ok(Client::goto(self, url).await?)
+    }
+    async fn source(&self) -> Result<String> {
+        Ok(Client::source(self).await?)
+    }
+    async fn current_url(&self) -> Result<String> {
+        Ok(Client::current_url(self).await?.to_string())
     }
 }
 
@@ -150,6 +193,61 @@ impl RemoteFs for WebDriverFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A browser that serves fixed pages, following `redirects` on goto.
+    struct Fake {
+        redirects: HashMap<&'static str, &'static str>,
+        pages: HashMap<&'static str, &'static str>,
+        at: std::sync::Mutex<String>,
+    }
+
+    #[async_trait]
+    impl Browser for Fake {
+        async fn goto(&self, url: &str) -> Result<()> {
+            let landed = self.redirects.get(url).copied().unwrap_or(url);
+            *self.at.lock().unwrap() = landed.to_string();
+            Ok(())
+        }
+        async fn source(&self) -> Result<String> {
+            let at = self.at.lock().unwrap().clone();
+            Ok(self
+                .pages
+                .get(at.as_str())
+                .copied()
+                .unwrap_or("")
+                .to_string())
+        }
+        async fn current_url(&self) -> Result<String> {
+            Ok(self.at.lock().unwrap().clone())
+        }
+    }
+
+    /// Pages are filed, and their links resolved, under where the browser
+    /// landed; a seed that redirects names the site by its landing host.
+    #[tokio::test]
+    async fn pages_are_keyed_by_where_the_browser_landed() {
+        let b = Fake {
+            redirects: HashMap::from([("http://a.test/", "https://www.a.test/home/")]),
+            pages: HashMap::from([
+                ("https://www.a.test/home/", r#"<a href="next.html">n</a>"#),
+                ("https://www.a.test/home/next.html", "leaf"),
+            ]),
+            at: std::sync::Mutex::new(String::new()),
+        };
+        let (pages, origin) = WebDriverFs::render_all(&b, "http://a.test/", 10, 2)
+            .await
+            .unwrap();
+        assert_eq!(origin, "www.a.test");
+        let mut keys: Vec<_> = pages.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "https://www.a.test/home/",
+                "https://www.a.test/home/next.html"
+            ]
+        );
+    }
 
     #[test]
     fn headless_caps_offer_firefox_and_chrome() {
