@@ -936,6 +936,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn graph_neighbors_and_export_are_typed() {
+        let (ctx, base) = ctx_with_finding().await;
+        let id = first_id(&ctx).await;
+
+        let r = call(&ctx, "graph", json!({})).await;
+        let sc = &r["result"]["structuredContent"];
+        let nodes = sc["nodes"].as_array().expect("nodes");
+        assert!(nodes.iter().any(|n| n["kind"] == "finding"), "{r}");
+        assert!(
+            sc["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["rel"] == "in_file"),
+            "{r}"
+        );
+        assert_conforms("graph", sc);
+
+        let r = call(&ctx, "neighbors", json!({"id": id})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["id"], json!(id), "{r}");
+        assert_eq!(sc["neighbors"][0]["kind"], "file", "{r}");
+        assert_conforms("neighbors", sc);
+
+        let r = call(&ctx, "export", json!({})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert!(sc["snapshot"]["tables"].is_object(), "{r}");
+        assert_conforms("export", sc);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn catalog_reads_are_typed() {
+        let (ctx, base) = ctx_with_finding().await;
+
+        let r = call(&ctx, "feeds", json!({})).await;
+        assert!(r["result"]["structuredContent"]["feeds"].is_array(), "{r}");
+        assert_conforms("feeds", &r["result"]["structuredContent"]);
+
+        let r = call(&ctx, "sources", json!({})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert!(
+            sc["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == "builtin"),
+            "{r}"
+        );
+        assert_conforms("sources", sc);
+
+        let r = call(&ctx, "plugin_settings", json!({"plugin": "web"})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["plugin"], "web", "{r}");
+        assert!(sc["settings"].is_array(), "{r}");
+        assert_conforms("plugin_settings", sc);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn config_masks_secrets() {
+        let (ctx, base) = ctx_with_finding().await;
+        std::fs::write(
+            ctx.config.as_ref().unwrap(),
+            "store = \".exfil\"\n[database]\nendpoint = \"ws://x\"\npassword = \"hunter2-db\"\n[plugins.web]\napi_token = \"tok-abc\"\n",
+        )
+        .unwrap();
+        let r = call(&ctx, "config", json!({})).await;
+        let all = r.to_string();
+        assert!(!all.contains("hunter2-db"), "{r}");
+        assert!(!all.contains("tok-abc"), "{r}");
+        let sc = &r["result"]["structuredContent"];
+        let contents = sc["contents"].as_str().expect("contents");
+        assert!(contents.contains("password = \"••••\""), "{contents}");
+        assert!(contents.contains("endpoint = \"ws://x\""), "{contents}");
+        assert!(
+            sc["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("config.toml")),
+            "{r}"
+        );
+        assert_conforms("config", sc);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn read_only_tools_over_the_wider_surface() {
         let (ctx, base) = ctx_with_finding().await;
 
@@ -955,8 +1041,8 @@ mod tests {
         assert!(text.contains("builtin://"), "{text}");
 
         let config = call(&ctx, "config", json!({})).await;
-        let text = config["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("# config:"), "{text}");
+        let path = config["result"]["structuredContent"]["path"].as_str();
+        assert!(path.is_some(), "{config}");
 
         let export = call(&ctx, "export", json!({})).await;
         let text = export["result"]["content"][0]["text"].as_str().unwrap();

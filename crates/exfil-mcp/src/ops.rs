@@ -26,9 +26,11 @@ use exfil_store::Store;
 
 use crate::error::{ErrorKind, ToolError};
 use crate::output::{
-    decode_cursor, encode_cursor, severity_word, withheld_snippet, withhold_value, AnalyzeResult,
-    BySeverity, Coverage, CweResult, DatasetOut, DatasetsResult, Finding, GetResult, RuleOut,
-    RulesResult, ScanResult, SearchResult, StatsResult, Warning,
+    decode_cursor, encode_cursor, mask_secrets, severity_word, withheld_snippet, withhold_value,
+    AnalyzeResult, BySeverity, ConfigResult, Coverage, CweResult, DatasetOut, DatasetsResult,
+    ExportResult, FeedOut, FeedsResult, Finding, GetResult, GraphResult, NeighborOut,
+    NeighborsResult, PluginSettingsResult, RuleOut, RulesResult, ScanResult, SearchResult,
+    SettingOut, SourceOut, SourcesResult, StatsResult, Warning,
 };
 use serde_json::Value;
 
@@ -91,13 +93,35 @@ pub async fn search(
 }
 
 /// The findings graph (nodes and edges) for an optional filter.
-pub async fn graph(ctx: &Ctx, query: &str) -> Result<String> {
-    json(ctx.findings().await?.graph(query).await?)
+pub async fn graph(ctx: &Ctx, query: &str) -> std::result::Result<GraphResult, ToolError> {
+    Ok(ctx.findings().await?.graph(query).await?.into())
 }
 
 /// Everything connected to a node by any edge.
-pub async fn neighbors(ctx: &Ctx, id: &str) -> Result<String> {
-    withheld_json(ctx.findings().await?.neighbors(id).await?)
+pub async fn neighbors(ctx: &Ctx, id: &str) -> std::result::Result<NeighborsResult, ToolError> {
+    let neighbors = ctx
+        .findings()
+        .await?
+        .neighbors(id)
+        .await?
+        .into_iter()
+        .map(|n| {
+            let mut data = n.data;
+            withhold_value(&mut data);
+            NeighborOut {
+                rel: n.rel,
+                outgoing: n.outgoing,
+                id: n.id,
+                kind: n.kind,
+                label: n.label,
+                data,
+            }
+        })
+        .collect();
+    Ok(NeighborsResult {
+        id: id.to_string(),
+        neighbors,
+    })
 }
 
 /// One record by `table:key`, with an unredacted snippet withheld.
@@ -177,8 +201,10 @@ pub async fn stats(ctx: &Ctx) -> std::result::Result<StatsResult, ToolError> {
 }
 
 /// The whole graph as a portable JSON snapshot.
-pub async fn export(ctx: &Ctx) -> Result<String> {
-    withheld_json(ctx.findings().await?.export_snapshot().await?)
+pub async fn export(ctx: &Ctx) -> std::result::Result<ExportResult, ToolError> {
+    let mut snapshot = ctx.findings().await?.export_snapshot().await?;
+    withhold_value(&mut snapshot);
+    Ok(ExportResult { snapshot })
 }
 
 // ── Reading the catalog and config ───────────────────────────────────────────
@@ -278,52 +304,60 @@ pub async fn datasets(ctx: &Ctx) -> std::result::Result<DatasetsResult, ToolErro
 }
 
 /// Configured URL feeds.
-pub async fn feeds(ctx: &Ctx) -> Result<String> {
+pub async fn feeds(ctx: &Ctx) -> std::result::Result<FeedsResult, ToolError> {
     let feeds = ctx.catalog().await?.list_feeds().await?;
-    if feeds.is_empty() {
-        return Ok("no feeds configured".into());
-    }
-    let mut out = String::new();
-    for (name, url) in &feeds {
-        out.push_str(&format!("{name:<20} {url}\n"));
-    }
-    out.push_str(&format!("{} feed(s)", feeds.len()));
-    Ok(out)
+    Ok(FeedsResult {
+        feeds: feeds
+            .into_iter()
+            .map(|(name, url)| FeedOut { name, url })
+            .collect(),
+    })
 }
 
 /// The dataset source plugins and the references they handle.
-pub fn sources() -> String {
-    let mut out = String::from("available sources:\n");
-    for name in exfil_source::Registry::new().names() {
-        let schemes = match name {
-            "builtin" => "builtin://",
-            "file" => "file:// or a path",
-            "http" => "http:// https://",
-            _ => "",
-        };
-        out.push_str(&format!("  {name:<8} {schemes}\n"));
-    }
-    out
+pub fn sources() -> SourcesResult {
+    let sources = exfil_source::Registry::new()
+        .names()
+        .into_iter()
+        .map(|name| {
+            let schemes = match name {
+                "builtin" => "builtin://",
+                "file" => "file:// or a path",
+                "http" => "http:// https://",
+                _ => "",
+            };
+            SourceOut {
+                name: name.to_string(),
+                schemes: schemes.to_string(),
+            }
+        })
+        .collect();
+    SourcesResult { sources }
 }
 
 /// The resolved config path and contents.
-pub fn config(ctx: &Ctx) -> Result<String> {
+pub fn config(ctx: &Ctx) -> std::result::Result<ConfigResult, ToolError> {
     let cfg = exfil_config::load(ctx.config())?;
     let contents = std::fs::read_to_string(&cfg.path).unwrap_or_default();
-    Ok(format!("# config: {}\n{contents}", cfg.path.display()))
+    Ok(ConfigResult {
+        path: cfg.path.display().to_string(),
+        contents: mask_secrets(&contents),
+    })
 }
 
 /// A plugin's stored setting overrides.
-pub async fn plugin_settings(ctx: &Ctx, plugin: &str) -> Result<String> {
+pub async fn plugin_settings(
+    ctx: &Ctx,
+    plugin: &str,
+) -> std::result::Result<PluginSettingsResult, ToolError> {
     let settings = ctx.catalog().await?.list_plugin_settings(plugin).await?;
-    if settings.is_empty() {
-        return Ok(format!("no stored overrides for plugin {plugin:?}"));
-    }
-    let mut out = String::new();
-    for (key, value) in &settings {
-        out.push_str(&format!("{plugin}.{key} = {value}\n"));
-    }
-    Ok(out)
+    Ok(PluginSettingsResult {
+        plugin: plugin.to_string(),
+        settings: settings
+            .into_iter()
+            .map(|(key, value)| SettingOut { key, value })
+            .collect(),
+    })
 }
 
 // ── Scanning ─────────────────────────────────────────────────────────────────
@@ -990,16 +1024,4 @@ pub fn clean(ctx: &Ctx) -> Result<String> {
     std::fs::remove_dir_all(&ctx.store_dir)
         .with_context(|| format!("remove store {}", ctx.store_dir.display()))?;
     Ok(format!("removed store {}", ctx.store_dir.display()))
-}
-
-/// Pretty-print any serializable result as JSON text.
-fn json<T: serde::Serialize>(value: T) -> Result<String> {
-    Ok(serde_json::to_string_pretty(&value)?)
-}
-
-/// [`json`], with every unredacted finding snippet withheld.
-fn withheld_json<T: serde::Serialize>(value: T) -> Result<String> {
-    let mut value = serde_json::to_value(value)?;
-    withhold_value(&mut value);
-    json(value)
 }
