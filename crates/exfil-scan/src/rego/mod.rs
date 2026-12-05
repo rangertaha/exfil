@@ -1301,6 +1301,47 @@ Resources:
         assert!(cf3.snippet.contains("Bastion"), "{}", cf3.snippet);
     }
 
+    /// A parameter default is resolved within the template, so a dangerous
+    /// default is caught; and a FindInMap lookup through the Mappings section
+    /// is too.
+    #[test]
+    fn cloudformation_parameter_and_mapping_defaults_are_checked() {
+        let text = r#"Parameters:
+  AclParam:
+    Type: String
+    Default: PublicRead
+Mappings:
+  Net:
+    prod:
+      Cidr: 0.0.0.0/0
+Resources:
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      AccessControl: !Ref AclParam
+  Sg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !FindInMap [Net, prod, Cidr]
+"#;
+        let found = scan(&builtin(), "stack.yaml", text);
+        let r = rules(&found);
+        assert!(r.contains(&"misconfig:CF-0001"), "ACL from a parameter default: {found:#?}");
+        assert!(r.contains(&"misconfig:CF-0003"), "CIDR from a mapping: {found:#?}");
+    }
+
+    /// A parameter with no default stays unresolved, so a value that only
+    /// becomes dangerous at deploy time is not reported.
+    #[test]
+    fn an_unresolved_parameter_is_not_reported() {
+        let text = "Parameters:\n  AclParam:\n    Type: String\nResources:\n  Bucket:\n    Type: AWS::S3::Bucket\n    Properties:\n      AccessControl: !Ref AclParam\n";
+        assert!(scan(&builtin(), "stack.yaml", text).is_empty());
+    }
+
     #[test]
     fn a_json_cloudformation_template_is_scanned() {
         let text = r#"{

@@ -340,10 +340,13 @@ release.
   Docker and Kubernetes checks load and run), Terraform (conftest-style
   input, exfil's own checks), Helm (rendered with `helm template`) and
   CloudFormation (YAML/JSON, detected by content, exfil's own AWS checks).
-  Still to do: Trivy's Terraform/CloudFormation/cloud checks (they read its Go
-  cloud model, which would have to be rebuilt); Terraform variables across
-  files and modules; per-field line numbers in manifests; and fetching
-  trivy-checks with `exfil update` rather than a manual checkout.
+  CloudFormation resolves Parameters (defaults), Mappings and the parameter
+  parts of `!Sub` within a template. Still to do: Trivy's Terraform/
+  CloudFormation/cloud checks (they read its Go cloud model, which would have
+  to be rebuilt); Terraform variables across files and modules; CloudFormation
+  nested stacks and cross-stack `Fn::ImportValue`; per-field line numbers in
+  manifests; and fetching trivy-checks with `exfil update` rather than a
+  manual checkout.
 - **License detection** — identify each dependency's and file's license with
   `askalono` (pure Rust, SPDX license list), for license findings and an
   allow/deny policy.

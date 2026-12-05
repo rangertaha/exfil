@@ -97,11 +97,15 @@
   the template object (`input.Resources.<id>`), with six built-in AWS checks
   (`misconfig:CF-0001`…`CF-0006`): public S3 ACL, S3 public-access block open,
   SSH or RDP open to the internet, unencrypted EBS/EFS/RDS, publicly reachable
-  RDS, and wildcard IAM. Intrinsic functions (`!Ref`, `!GetAtt`, `!Sub`, the
-  long-form `Fn::…`) are kept as unresolved text, so a check comparing against
-  a literal does not fire on a value CloudFormation resolves at deploy time.
-  (Trivy's own CloudFormation checks read a cloud model built by its Go code
-  and do not run here.)
+  RDS, and wildcard IAM. Intrinsic functions are resolved within the template
+  where their value is known there — `!Ref` to a parameter's `Default`,
+  `!FindInMap` through the `Mappings` section, and the parameter parts of
+  `!Sub` — so a parameter whose default is, say, a public ACL is caught.
+  Anything the template does not determine (a parameter with no default, a
+  resource reference, a cross-stack `Fn::ImportValue`) is kept as unresolved
+  text, so a check comparing against a literal does not fire on a value only
+  known at deploy time. (Trivy's own CloudFormation checks read a cloud model
+  built by its Go code and do not run here.)
 - **Plugin DAG orchestration** — plugins are tasks declaring the artifact kinds
   they consume/produce (`Bytes → Ast → Matches`, `Bytes → Files`); a
   topological scheduler wires them by dependency, so new analyzers slot in

@@ -20,8 +20,12 @@ and this project adheres to
 - Rego misconfiguration scanning of CloudFormation templates (YAML or JSON,
   `.yaml`/`.yml`/`.json`/`.template`, detected by content). Templates are read
   as the template object (`input.Resources.<id>`), with intrinsic functions
-  (`!Ref`, `!GetAtt`, `!Sub`, long-form `Fn::…`) kept as unresolved text so a
-  literal check does not fire on an unknown. Six built-in AWS checks
+  resolved within the template where the template knows them — `!Ref` to a
+  parameter's `Default`, `!FindInMap` through the `Mappings` section, and the
+  parameter parts of `!Sub` — so a dangerous default is caught; anything the
+  template does not determine (a parameter with no default, a resource
+  reference, a cross-stack import) stays unresolved text, so a literal check
+  does not fire on an unknown. Six built-in AWS checks
   (`misconfig:CF-0001`…`CF-0006`): public S3 ACL, S3 public-access block open,
   SSH/RDP open to the internet, unencrypted EBS/EFS/RDS, public RDS, and
   wildcard IAM; custom CloudFormation checks run from `[plugins.rego]
