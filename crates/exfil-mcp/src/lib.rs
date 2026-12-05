@@ -78,7 +78,8 @@ Findings carry `known_exploited` (CISA KEV) and `epss` when their CVE has them: 
 Tools that reach the network: `scan` of a remote target (host:port, CIDR, URL, image), \
 `pull`, `check_dns` and `check_whois`. Scan remote systems for authorized testing only.
 Snippets are redacted. A snippet stored unredacted by a CLI `exfil scan --show-secrets` run is \
-withheld from every result, so secret values never appear in what this server returns."
+withheld from every result, and credentials and query values in indicator URLs are masked. \
+Other indicators (emails, domains, IPs, hashes) are shown as found."
 }
 
 /// A JSON-RPC error reply.
@@ -572,6 +573,15 @@ mod tests {
         let (ctx, base) = ctx_with_finding().await;
         seed(&ctx, "zzz", "token=SEEDED-VALUE-123", false).await;
         let store = Store::open_findings(&ctx.store_dir).await.unwrap();
+        // An indicator URL carrying credentials and a token in its query.
+        store
+            .upsert_indicators(
+                "zzz",
+                &json!({"emails": [], "domains": [], "ips": [], "hashes": [],
+                        "urls": ["https://u:SEEDED-VALUE-123@h.example/p?token=SEEDED-VALUE-123"]}),
+            )
+            .await
+            .unwrap();
         let id = store
             .search_stored("")
             .await
@@ -595,6 +605,10 @@ mod tests {
                 call(&ctx, "neighbors", json!({"id": "file:zzz"})).await,
             ),
             ("export", call(&ctx, "export", json!({})).await),
+            (
+                "get indicators",
+                call(&ctx, "get", json!({"id": "indicators:zzz"})).await,
+            ),
         ];
         for format in ["text", "json", "markdown", "junit", "sarif"] {
             replies.push((

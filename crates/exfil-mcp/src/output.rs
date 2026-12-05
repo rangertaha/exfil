@@ -23,6 +23,15 @@ pub fn withhold_value(v: &mut Value) {
             if finding && map.get("redacted").and_then(Value::as_bool) != Some(true) {
                 map.insert("snippet".into(), json!(WITHHELD));
             }
+            // An indicator record: its URLs are kept as found, so credentials
+            // and query values in them are masked.
+            if let Some(Value::Array(urls)) = map.get_mut("urls") {
+                for url in urls.iter_mut() {
+                    if let Value::String(u) = url {
+                        *u = mask_url(u);
+                    }
+                }
+            }
             for child in map.values_mut() {
                 withhold_value(child);
             }
@@ -30,6 +39,48 @@ pub fn withhold_value(v: &mut Value) {
         Value::Array(items) => items.iter_mut().for_each(withhold_value),
         _ => {}
     }
+}
+
+/// `url` with its userinfo (`user:pass@`) and every query value masked, so a
+/// credential or token carried in a URL never reaches a result.
+fn mask_url(url: &str) -> String {
+    const M: &str = "[masked]";
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let (rest, fragment) = match rest.split_once('#') {
+        Some((r, f)) => (r, Some(f)),
+        None => (rest, None),
+    };
+    let (before_query, query) = match rest.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (rest, None),
+    };
+    let (authority, path) = match before_query.find('/') {
+        Some(i) => before_query.split_at(i),
+        None => (before_query, ""),
+    };
+    let authority = match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{M}@{host}"),
+        None => authority.to_string(),
+    };
+    let mut out = format!("{scheme}://{authority}{path}");
+    if let Some(q) = query {
+        let masked: Vec<String> = q
+            .split('&')
+            .map(|pair| match pair.split_once('=') {
+                Some((k, _)) => format!("{k}={M}"),
+                None => pair.to_string(),
+            })
+            .collect();
+        out.push('?');
+        out.push_str(&masked.join("&"));
+    }
+    if let Some(f) = fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
 }
 
 /// The `structuredContent` of an `isError` result, as every `outputSchema`
@@ -615,6 +666,24 @@ mod tests {
         assert_eq!(
             out,
             "endpoint = \"x\"\n  password = \"••••\"\nsecret = \"••••\"\ndb_token = \"••••\"\ntokens = 3\n"
+        );
+    }
+
+    #[test]
+    fn withhold_value_masks_indicator_url_credentials() {
+        let mut v = json!({"emails": [], "hashes": [], "urls": [
+            "https://u:pw@h.example/p?token=abc&x=1",
+            "http://h.example/plain",
+            "ftp://anon@h.example/f",
+        ]});
+        withhold_value(&mut v);
+        assert_eq!(
+            v["urls"],
+            json!([
+                "https://[masked]@h.example/p?token=[masked]&x=[masked]",
+                "http://h.example/plain",
+                "ftp://[masked]@h.example/f",
+            ])
         );
     }
 

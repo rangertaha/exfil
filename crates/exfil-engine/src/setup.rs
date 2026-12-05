@@ -454,6 +454,16 @@ pub async fn ruleset_fingerprint(config: Option<&Path>) -> String {
 /// whether unfixed vulnerabilities are reported changes what a lockfile's
 /// findings should be, so flipping it must re-read unchanged lockfiles.
 pub async fn ruleset_fingerprint_with(config: Option<&Path>, ignore_unfixed: bool) -> String {
+    hash_entries(fingerprint_entries(config, ignore_unfixed).await)
+}
+
+/// The shape of a stored finding. Bumped when findings gain fields an
+/// unchanged file's old rows lack (v2: `redacted`, `known_exploited`, `epss`),
+/// so the next scan re-examines every file once and rewrites them.
+const FINDING_SCHEMA: &str = "finding-schema=2";
+
+/// Everything [`ruleset_fingerprint_with`] hashes.
+async fn fingerprint_entries(config: Option<&Path>, ignore_unfixed: bool) -> Vec<String> {
     let mut entries: Vec<String> = exfil_scan::builtin_rules()
         .iter()
         .map(|r| format!("{}={}", r.name, r.pattern))
@@ -473,6 +483,12 @@ pub async fn ruleset_fingerprint_with(config: Option<&Path>, ignore_unfixed: boo
         "vuln:ignore-unfixed={}",
         ignore_unfixed || vuln_ignore_unfixed(config)
     ));
+    entries.push(FINDING_SCHEMA.to_string());
+    entries
+}
+
+/// The order-independent hash of fingerprint entries.
+fn hash_entries(mut entries: Vec<String>) -> String {
     entries.sort();
     entries.dedup();
     blake3::hash(entries.join("\n").as_bytes()).to_hex()[..16].to_string()
@@ -543,6 +559,26 @@ mod tests {
         assert!(vuln_opted_in_at(&[builtin.clone(), osv], dir.path()));
         osv_meta(dir.path(), exfil_scan::vuln::Ecosystem::Go, 1);
         assert!(vuln_opted_in_at(&[builtin], dir.path()));
+    }
+
+    /// A store scanned before findings recorded `redacted` (and KEV/EPSS)
+    /// must re-examine every file once: its fingerprint, which lacked the
+    /// schema entry, cannot match the current one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_finding_schema_moves_the_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("c.toml");
+        std::fs::write(&cfg, "").unwrap();
+        let entries = fingerprint_entries(Some(&cfg), false).await;
+        assert!(entries.iter().any(|e| e == FINDING_SCHEMA), "{entries:?}");
+        let before: Vec<String> = entries
+            .into_iter()
+            .filter(|e| !e.starts_with("finding-schema="))
+            .collect();
+        assert_ne!(
+            hash_entries(before),
+            ruleset_fingerprint_with(Some(&cfg), false).await
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
