@@ -323,17 +323,20 @@ impl std::fmt::Display for Snippet {
 /// Mask a value, keeping a recognisable head and tail.
 ///
 /// Enough survives to tell two findings apart and to match the value against a
-/// credential you are rotating; not enough to use it. Short values become all
+/// credential you are rotating; not enough to use it. A value of 16 or more
+/// keeps four characters at each end; a shorter one keeps one, since four and
+/// four of a 9-character password is nearly all of it; 8 or fewer become all
 /// bullets, since keeping two of six characters is not masking.
 fn redact(value: &str) -> String {
     let chars: Vec<char> = value.chars().collect();
     if chars.len() <= 8 {
         return "•".repeat(chars.len().max(1));
     }
-    let head: String = chars[..4].iter().collect();
-    let tail: String = chars[chars.len() - 4..].iter().collect();
+    let keep = if chars.len() < 16 { 1 } else { 4 };
+    let head: String = chars[..keep].iter().collect();
+    let tail: String = chars[chars.len() - keep..].iter().collect();
     // Capped so a long value cannot inflate the snippet with bullets alone.
-    let hidden = (chars.len() - 8).min(12);
+    let hidden = (chars.len() - 2 * keep).min(12);
     format!("{head}{}{tail}", "•".repeat(hidden))
 }
 
@@ -476,7 +479,7 @@ mod snippet_tests {
             "secretvalue1",
             SnippetPolicy::Redact,
         );
-        assert_eq!(s.as_str(), "key = secr••••lue1");
+        assert_eq!(s.as_str(), "key = s••••••••••1");
         assert!(!s.contains('…'), "{s}");
     }
 
@@ -520,6 +523,24 @@ mod snippet_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A value under 16 characters keeps at most a quarter of them: 4 + 4 of a
+    /// 9-character password, or 7 of an SSN's 9 digits, is not masking.
+    #[test]
+    fn short_values_keep_at_most_a_quarter() {
+        for v in [
+            "hunter2!x",
+            "123-45-6789",
+            "415-555-0132",
+            "abcdefghijklmno",
+        ] {
+            let r = redact(v);
+            let kept = r.chars().filter(|c| *c != '•').count();
+            assert!(kept * 4 <= v.chars().count(), "{v} -> {r}");
+        }
+        // A long key still shows its head and tail.
+        assert_eq!(redact("AKIAIOSFODNN7EXAMPLE"), "AKIA••••••••••••MPLE");
+    }
 
     #[test]
     fn old_match_json_without_the_fields_still_reads() {

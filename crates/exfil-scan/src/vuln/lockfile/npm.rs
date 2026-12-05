@@ -134,8 +134,10 @@ pub(super) fn yarn_lock(content: &str) -> Parsed {
 /// The package name in a `name@range` specifier (`@scope/name@^1` →
 /// `@scope/name`).
 fn package_name(spec: &str) -> &str {
-    match spec[1.min(spec.len())..].find('@') {
-        Some(i) => &spec[..i + 1],
+    // The first character is skipped, by character, so a scope's leading `@`
+    // is not taken for the separator.
+    match spec.char_indices().skip(1).find(|&(_, c)| c == '@') {
+        Some((i, _)) => &spec[..i],
         None => spec,
     }
 }
@@ -405,6 +407,18 @@ __metadata:
             ]
         );
         assert_eq!(p.skipped, 1);
+    }
+
+    /// A name starting with a multi-byte character must parse, not panic: the
+    /// scope check looked past a fixed first byte.
+    #[test]
+    fn a_non_ascii_first_character_does_not_panic() {
+        assert_eq!(package_name("é@1.0.0"), "é");
+        assert_eq!(package_name("@é/x@1"), "@é/x");
+        let p = pnpm_lock(
+            "lockfileVersion: '6.0'\n\npackages:\n\n  /é@1.0.0:\n    resolution: {integrity: x}\n",
+        );
+        assert_eq!(pairs(&p), vec![("é".into(), "1.0.0".into(), 5)]);
     }
 
     #[test]
