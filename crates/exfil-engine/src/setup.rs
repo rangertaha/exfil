@@ -174,9 +174,36 @@ fn threat_dir_beside(osv_dir: &Path) -> PathBuf {
     exfil_scan::vuln::threat::threat_dir(osv_dir.parent().unwrap_or(osv_dir))
 }
 
-/// One warning line for KEV and one for EPSS when their data in `threat` is
-/// older than `max_days`.
-pub fn stale_threat_warnings(threat: &Path, max_days: u64, now_unix: u64) -> Vec<String> {
+/// Downloaded vulnerability data older than the configured maximum age: which
+/// dataset, the reference that refreshes it, and how old it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleData {
+    /// An OSV ecosystem's name, `KEV` or `EPSS`.
+    pub dataset: String,
+    /// The dataset reference that refreshes it: `osv://all`, `cisa://kev` or
+    /// `first://epss`.
+    pub reference: String,
+    /// Days since it was downloaded.
+    pub days: u64,
+}
+
+impl StaleData {
+    /// The warning line the CLI prints for it.
+    pub fn line(&self) -> String {
+        let what = if self.reference.starts_with("osv://") {
+            format!("{} vulnerability data", self.dataset)
+        } else {
+            format!("{} data", self.dataset)
+        };
+        format!(
+            "warning: {what} is {} days old \u{2014} run: exfil dataset update {}",
+            self.days, self.reference
+        )
+    }
+}
+
+/// KEV and EPSS data under `threat` older than `max_days`.
+pub fn stale_threat_data(threat: &Path, max_days: u64, now_unix: u64) -> Vec<StaleData> {
     use exfil_scan::vuln::threat::{read_epss_meta, read_kev_meta};
     [
         ("KEV", "cisa://kev", read_kev_meta(threat)),
@@ -185,11 +212,21 @@ pub fn stale_threat_warnings(threat: &Path, max_days: u64, now_unix: u64) -> Vec
     .into_iter()
     .filter_map(|(name, reference, meta)| {
         let days = now_unix.saturating_sub(meta?.downloaded_unix) / 86_400;
-        (days > max_days).then(|| {
-            format!("warning: {name} data is {days} days old \u{2014} run: exfil dataset update {reference}")
+        (days > max_days).then(|| StaleData {
+            dataset: name.to_string(),
+            reference: reference.to_string(),
+            days,
         })
     })
     .collect()
+}
+
+/// One warning line per stale KEV or EPSS dataset under `threat`.
+pub fn stale_threat_warnings(threat: &Path, max_days: u64, now_unix: u64) -> Vec<String> {
+    stale_threat_data(threat, max_days, now_unix)
+        .iter()
+        .map(StaleData::line)
+        .collect()
 }
 
 /// Whether the user has opted in to vulnerability matching: an `[[update]]`
@@ -369,6 +406,15 @@ fn under(path: &str, root: &str) -> bool {
 /// older than `[plugins.vuln] max-age`. Stale data is not a failure: it still
 /// finds every vulnerability it knows about.
 pub fn stale_vuln_warnings(config: Option<&Path>) -> Vec<String> {
+    stale_vuln_data(config)
+        .iter()
+        .map(StaleData::line)
+        .collect()
+}
+
+/// Every downloaded vulnerability dataset (OSV per ecosystem, KEV, EPSS) older
+/// than `[plugins.vuln] max-age`.
+pub fn stale_vuln_data(config: Option<&Path>) -> Vec<StaleData> {
     if !vuln_enabled(config) {
         return Vec::new();
     }
@@ -380,17 +426,16 @@ pub fn stale_vuln_warnings(config: Option<&Path>) -> Vec<String> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let max = vuln_max_age_days(config);
-    let mut lines: Vec<String> = stale_osv(&dir, max, now)
+    let mut stale: Vec<StaleData> = stale_osv(&dir, max, now)
         .into_iter()
-        .map(|(eco, days)| {
-            format!(
-                "warning: {} vulnerability data is {days} days old \u{2014} run: exfil dataset update osv://all",
-                eco.osv_name()
-            )
+        .map(|(eco, days)| StaleData {
+            dataset: eco.osv_name().to_string(),
+            reference: "osv://all".to_string(),
+            days,
         })
         .collect();
-    lines.extend(stale_threat_warnings(&threat_dir_beside(&dir), max, now));
-    lines
+    stale.extend(stale_threat_data(&threat_dir_beside(&dir), max, now));
+    stale
 }
 
 /// A stable fingerprint of the ruleset a scan would apply: the built-in rules
@@ -671,6 +716,31 @@ mod tests {
             vec!["warning: KEV data is 40 days old \u{2014} run: exfil dataset update cisa://kev"]
         );
         assert!(stale_threat_warnings(&catalog.path().join("threat"), 50, 40 * day).is_empty());
+    }
+
+    #[test]
+    fn stale_data_renders_the_same_warning_text() {
+        let npm = StaleData {
+            dataset: "npm".into(),
+            reference: "osv://all".into(),
+            days: 9,
+        };
+        assert_eq!(
+            npm.line(),
+            "warning: npm vulnerability data is 9 days old \u{2014} run: exfil dataset update osv://all"
+        );
+        let catalog = tempfile::tempdir().unwrap();
+        kev_meta(&catalog.path().join("threat"), 0);
+        let stale = stale_threat_data(&catalog.path().join("threat"), 30, 40 * 86_400);
+        assert_eq!(stale.len(), 1);
+        assert_eq!(
+            (
+                stale[0].dataset.as_str(),
+                stale[0].reference.as_str(),
+                stale[0].days
+            ),
+            ("KEV", "cisa://kev", 40)
+        );
     }
 
     /// A config with no `[database]` block keeps the embedded stores.

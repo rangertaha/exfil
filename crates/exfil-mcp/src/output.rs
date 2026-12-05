@@ -348,6 +348,69 @@ pub struct DatasetsResult {
     pub datasets: Vec<DatasetOut>,
 }
 
+/// How much of the target a scan examined.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Coverage {
+    /// Whether the scan searched everything it set out to. `false` means the
+    /// absence of findings is not evidence the target is clean.
+    pub complete: bool,
+    /// Files examined.
+    pub examined: u64,
+    /// Files the walk found.
+    pub candidates: u64,
+    /// `examined` as a percentage of `candidates`.
+    pub percent: f64,
+    /// How files were ordered: `probability` (a trained path model ranked
+    /// them) or `walk-order`.
+    pub ranking: String,
+}
+
+/// Something about a scan's result the agent must not miss.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Warning {
+    /// `partial_coverage`, `vulnerability_data_missing`, `stale_data`,
+    /// `budget_ignored`, `skipped_rules` or `note`.
+    pub kind: String,
+    /// What happened.
+    pub message: String,
+    /// The call that fixes it, when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remedy: Option<String>,
+}
+
+/// `scan`: what one scan did.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScanResult {
+    /// The run's name: `search` with query `run=<run>` lists its findings.
+    pub run: Option<String>,
+    /// The target as given.
+    pub target: String,
+    /// What `files` counts: files, ports, pages….
+    pub unit: String,
+    /// `active` or `passive`.
+    pub mode: String,
+    /// Units recorded.
+    pub files: u64,
+    /// Units unchanged since the last scan, whose stored findings were kept.
+    pub unchanged: u64,
+    /// Matches found in what was (re)examined.
+    pub matches: u64,
+    /// Units that could not be read.
+    pub unreadable: u64,
+    /// This run's findings by severity.
+    pub by_severity: BySeverity,
+    /// How much was examined.
+    pub coverage: Coverage,
+    /// What the agent must not miss.
+    pub warnings: Vec<Warning>,
+    /// The call that lists this run's findings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

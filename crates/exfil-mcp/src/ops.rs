@@ -27,8 +27,8 @@ use exfil_store::Store;
 use crate::error::{ErrorKind, ToolError};
 use crate::output::{
     decode_cursor, encode_cursor, severity_word, withheld_snippet, withhold_value, AnalyzeResult,
-    BySeverity, CweResult, DatasetOut, DatasetsResult, Finding, GetResult, RuleOut, RulesResult,
-    SearchResult, StatsResult,
+    BySeverity, Coverage, CweResult, DatasetOut, DatasetsResult, Finding, GetResult, RuleOut,
+    RulesResult, ScanResult, SearchResult, StatsResult, Warning,
 };
 use serde_json::Value;
 
@@ -341,7 +341,7 @@ pub async fn scan(
     budget: Option<exfil_engine::Budget>,
     name: &str,
     ignore_unfixed: bool,
-) -> Result<String> {
+) -> std::result::Result<ScanResult, ToolError> {
     let target = target::parse(Some(spec), opts)?;
     // Always redacting: an agent surface hands findings to a model and into a
     // transcript, which is the last place a live credential should travel.
@@ -397,66 +397,113 @@ pub async fn scan(
         scope = Some(vec![root.clone()]);
     }
     let s = &outcome.summary;
-    let mut out = format!(
-        "scanned {} {} ({} unchanged): {} matches, {} unreadable ({})",
-        s.files,
-        outcome.target.unit(),
-        s.unchanged,
-        s.matches,
-        s.errors,
-        outcome.mode
-    );
+    let pull = |reference: &str| format!("call pull with reference \"{reference}\"");
+    let mut warnings = Vec::new();
     if s.is_partial() {
-        out.push_str(&format!(
-            "\nCOVERAGE: {} of {} files ({:.0}%, {}) — {} NOT examined. \
-             This scan did not look at the whole target; absence of findings \
-             does not mean the target is clean.",
-            s.candidates - s.skipped,
-            s.candidates,
-            s.coverage() * 100.0,
-            if plan.model.is_some() {
-                "probability-ranked"
-            } else {
-                "walk order"
-            },
-            s.skipped,
-        ));
+        warnings.push(Warning {
+            kind: "partial_coverage".into(),
+            message: format!(
+                "{} of {} files examined ({:.0}%) \u{2014} {} NOT examined. This scan did not \
+                 look at the whole target; absence of findings does not mean the target is clean.",
+                s.candidates - s.skipped,
+                s.candidates,
+                s.coverage() * 100.0,
+                s.skipped,
+            ),
+            remedy: None,
+        });
     }
     for note in &outcome.notes {
-        out.push('\n');
-        out.push_str(note);
+        warnings.push(Warning {
+            kind: "note".into(),
+            message: note.clone(),
+            remedy: None,
+        });
     }
     if ignored_budget {
-        out.push_str(
-            "\nNOTE: budget ignored — it applies only to a local path scan. \
-             This target was scanned in full.",
-        );
+        warnings.push(Warning {
+            kind: "budget_ignored".into(),
+            message: "budget ignored \u{2014} it applies only to a local path scan. This target \
+                      was scanned in full."
+                .into(),
+            remedy: None,
+        });
     }
     // Dependencies that could not be checked are not dependencies found clean.
     let unchecked =
         exfil_engine::setup::unchecked_lockfiles(&store, ctx.config(), scope.as_deref()).await?;
     if !unchecked.lockfiles.is_empty() {
-        out.push_str(&format!(
-            "\nVULNERABILITY DATA MISSING: {} lockfile(s) or package list(s) not checked \
-             for known vulnerabilities ({}) \u{2014} {}.",
-            unchecked.lockfiles.len(),
-            unchecked.ecosystems.join(", "),
-            unchecked
-                .remedy()
-                .replace("run: exfil dataset update", "run the pull tool with")
-        ));
+        warnings.push(Warning {
+            kind: "vulnerability_data_missing".into(),
+            message: format!(
+                "{} lockfile(s) or package list(s) not checked for known vulnerabilities ({})",
+                unchecked.lockfiles.len(),
+                unchecked.ecosystems.join(", "),
+            ),
+            remedy: Some(match unchecked.updates.first() {
+                Some(reference) => pull(reference),
+                None => unchecked.remedy(),
+            }),
+        });
     }
-    for line in exfil_engine::setup::stale_vuln_warnings(ctx.config()) {
-        out.push('\n');
-        out.push_str(&line);
+    for stale in exfil_engine::setup::stale_vuln_data(ctx.config()) {
+        warnings.push(Warning {
+            kind: "stale_data".into(),
+            message: format!(
+                "{} vulnerability data is {} days old",
+                stale.dataset, stale.days
+            ),
+            remedy: Some(pull(&stale.reference)),
+        });
     }
     if !built.skipped.is_empty() {
-        out.push_str(&format!(
-            "\nskipped {} rule(s) with unsupported patterns",
-            built.skipped.len()
-        ));
+        warnings.push(Warning {
+            kind: "skipped_rules".into(),
+            message: format!(
+                "skipped {} rule(s) with unsupported patterns",
+                built.skipped.len()
+            ),
+            remedy: None,
+        });
     }
-    Ok(out)
+    let by_severity = match &s.run {
+        Some(run) => BySeverity::count(
+            store
+                .search_stored(&format!("run={run}"))
+                .await?
+                .iter()
+                .map(|f| f.m.severity),
+        ),
+        None => BySeverity::default(),
+    };
+    Ok(ScanResult {
+        run: s.run.clone(),
+        target: spec.to_string(),
+        unit: outcome.target.unit().to_string(),
+        mode: outcome.mode.to_string(),
+        files: s.files,
+        unchanged: s.unchanged,
+        matches: s.matches,
+        unreadable: s.errors,
+        by_severity,
+        coverage: Coverage {
+            complete: s.is_complete(),
+            examined: s.candidates - s.skipped,
+            candidates: s.candidates,
+            percent: s.coverage() * 100.0,
+            ranking: if plan.model.is_some() {
+                "probability"
+            } else {
+                "walk-order"
+            }
+            .into(),
+        },
+        warnings,
+        next: s
+            .run
+            .as_ref()
+            .map(|run| format!("search with query \"run={run}\"")),
+    })
 }
 
 /// The trained path model from the catalog, if any. A missing or undecodable

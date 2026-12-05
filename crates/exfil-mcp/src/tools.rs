@@ -797,6 +797,7 @@ pub fn output_schema(tool: &str) -> Option<Value> {
         "rules" => schema_for::<RulesResult>(),
         "cwe" => schema_for::<CweResult>(),
         "datasets" => schema_for::<DatasetsResult>(),
+        "scan" => schema_for::<ScanResult>(),
         _ => return None,
     })
 }
@@ -822,12 +823,26 @@ pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<ToolOutput,
         }
         "cwe" => data(ops::cwe(ctx, str_arg("id")).await),
         "datasets" => data(ops::datasets(ctx).await),
+        "scan" => scan_tool(ctx, args).await,
         _ => text_tool(ctx, name, args).await,
     }
 }
 
-/// A tool that still returns text.
+/// A tool that still returns text; any failure is `failed`.
 async fn text_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<ToolOutput, ToolError> {
+    Ok(ToolOutput::Text(run(ctx, name, args).await?))
+}
+
+/// `scan`, with its arguments turned into scan options. A bad `budget` is an
+/// `invalid_argument`.
+async fn scan_tool(ctx: &Ctx, args: &Value) -> Result<ToolOutput, ToolError> {
+    let text = |k: &str| {
+        args.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let number = |k: &str| args.get(k).and_then(Value::as_u64).map(|n| n as usize);
     let budget = match args.get("budget").and_then(Value::as_str) {
         Some(raw) if !raw.is_empty() => Some(
             raw.parse::<exfil_engine::Budget>()
@@ -835,16 +850,43 @@ async fn text_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<ToolOutput, To
         ),
         _ => None,
     };
-    Ok(ToolOutput::Text(run(ctx, name, args, budget).await?))
+    let ports = text("ports");
+    let driver = text("driver");
+    let platform = text("platform");
+    let opts = Options {
+        ports: (!ports.is_empty()).then_some(ports),
+        max_pages: number("max_pages"),
+        max_depth: number("max_depth"),
+        driver: (!driver.is_empty()).then_some(driver),
+        // The argument beats config: `render = false` only changes the
+        // default.
+        static_crawl: args.get("static").and_then(Value::as_bool).unwrap_or(false)
+            || exfil_config::load(ctx.config())
+                .ok()
+                .and_then(|c| c.plugin_field("web", "render"))
+                .is_some_and(|r| r == "false"),
+        top_ports: 100,
+        platform: (!platform.is_empty()).then_some(platform),
+    };
+    let ignore_unfixed = args
+        .get("ignore_unfixed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    data(
+        ops::scan(
+            ctx,
+            &text("target"),
+            &opts,
+            budget,
+            &text("name"),
+            ignore_unfixed,
+        )
+        .await,
+    )
 }
 
 /// The tool itself.
-async fn run(
-    ctx: &Ctx,
-    name: &str,
-    args: &Value,
-    budget: Option<exfil_engine::Budget>,
-) -> anyhow::Result<String> {
+async fn run(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<String> {
     let text = |k: &str| {
         args.get(k)
             .and_then(Value::as_str)
@@ -866,40 +908,6 @@ async fn run(
         "plugin_settings" => ops::plugin_settings(ctx, &text("plugin")).await,
 
         // Scanning.
-        "scan" => {
-            let ports = text("ports");
-            let driver = text("driver");
-            let platform = text("platform");
-            let opts = Options {
-                ports: (!ports.is_empty()).then_some(ports),
-                max_pages: number("max_pages"),
-                max_depth: number("max_depth"),
-                driver: (!driver.is_empty()).then_some(driver),
-                // The argument beats config: `render = false` only changes
-                // the default.
-                static_crawl: args.get("static").and_then(Value::as_bool).unwrap_or(false)
-                    || exfil_config::load(ctx.config())
-                        .ok()
-                        .and_then(|c| c.plugin_field("web", "render"))
-                        .is_some_and(|r| r == "false"),
-                top_ports: 100,
-                platform: (!platform.is_empty()).then_some(platform),
-            };
-            let ignore_unfixed = args
-                .get("ignore_unfixed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            ops::scan(
-                ctx,
-                &text("target"),
-                &opts,
-                budget,
-                &text("name"),
-                ignore_unfixed,
-            )
-            .await
-        }
-
         // Catalog maintenance.
         "pull" => {
             let from_source = args
