@@ -376,13 +376,32 @@ pub async fn unchecked_lockfiles(
 /// which on macOS is every temp dir (`/var` → `/private/var`), and on Windows
 /// any path with a short name (`RUNNER~1`) or without the `\\?\` prefix.
 pub fn scope_forms(path: &Path) -> Vec<String> {
-    let mut forms = vec![path.display().to_string()];
-    if let Ok(abs) = std::path::absolute(path) {
-        forms.push(abs.display().to_string());
+    path_forms(&path.display().to_string())
+}
+
+/// `path` as given, made absolute with `.` and `..` folded away, and
+/// canonical. A virtual path (`dist.zip!app/.env`) keeps its `!` tail on each
+/// form of the file it was expanded from.
+fn path_forms(path: &str) -> Vec<String> {
+    let (real, tail) = path.find('!').map_or((path, ""), |i| path.split_at(i));
+    let mut forms = vec![path.to_string()];
+    if let Ok(abs) = std::path::absolute(real) {
+        let mut folded = std::path::PathBuf::new();
+        for c in abs.components() {
+            match c {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    folded.pop();
+                }
+                other => folded.push(other),
+            }
+        }
+        forms.push(format!("{}{tail}", folded.display()));
     }
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        forms.push(canonical.display().to_string());
+    if let Ok(canonical) = std::fs::canonicalize(real) {
+        forms.push(format!("{}{tail}", canonical.display()));
     }
+    forms.sort_unstable();
     forms.dedup();
     forms
 }
@@ -411,8 +430,18 @@ pub fn walk_policy(config: Option<&Path>, respect_gitignore: bool) -> crate::Wal
 }
 
 /// Whether finding path `path` lies inside any of `roots`.
+///
+/// The finding's path is compared in each of its forms too: it keeps the
+/// spelling of the scan that recorded it (`tree/a.env`), which a later scan
+/// of `./tree` or of the absolute path must still recognise.
 pub fn under_any(path: &str, roots: &[String]) -> bool {
-    roots.iter().any(|root| under(path, root))
+    if roots.iter().any(|root| under(path, root)) {
+        return true;
+    }
+    let forms = path_forms(path);
+    roots
+        .iter()
+        .any(|root| forms.iter().any(|form| under(form, root)))
 }
 
 /// Whether finding path `path` lies inside directory `root` (whole path
@@ -554,6 +583,26 @@ pub fn load_plugin_files(config: Option<&Path>, plugin: &str, field: &str) -> St
 
 #[cfg(test)]
 mod tests {
+    /// A tree scanned as `tree` and gated as `./tree` (or by its absolute
+    /// path, or the other way round) is one tree: its findings are in scope.
+    #[test]
+    fn a_scope_matches_findings_however_the_tree_was_spelled() {
+        // Relative to the crate directory, where tests run.
+        let abs = std::fs::canonicalize("src").unwrap().display().to_string();
+        for (finding, scope) in [
+            ("src/setup.rs", "./src"),
+            ("./src/setup.rs", "src"),
+            ("src/setup.rs", abs.as_str()),
+            ("src/x.zip!inner/a.env", "./src"),
+        ] {
+            assert!(
+                under_any(finding, &scope_forms(Path::new(scope))),
+                "{finding} under {scope}"
+            );
+        }
+        assert!(!under_any("srcx/a.env", &scope_forms(Path::new("./src"))));
+    }
+
     use super::*;
 
     fn osv_meta(dir: &Path, eco: exfil_scan::vuln::Ecosystem, when: u64) {
