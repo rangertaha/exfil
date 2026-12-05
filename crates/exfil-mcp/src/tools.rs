@@ -42,13 +42,217 @@ impl Access {
     }
 }
 
-/// One advertised tool: its name, access class, description, and parameters.
-struct Tool {
-    name: &'static str,
+/// The JSON type of one argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A JSON string.
+    String,
+    /// A whole number.
+    Integer,
+    /// Any JSON number.
+    Number,
+    /// `true` or `false`.
+    Boolean,
+}
+
+impl Kind {
+    /// The JSON Schema `type` word.
+    pub fn word(self) -> &'static str {
+        match self {
+            Kind::String => "string",
+            Kind::Integer => "integer",
+            Kind::Number => "number",
+            Kind::Boolean => "boolean",
+        }
+    }
+}
+
+/// An argument's default, advertised as the schema's `default`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DefaultValue {
+    /// A string default.
+    Str(&'static str),
+    /// An integer default.
+    Int(i64),
+    /// A number default.
+    Num(f64),
+    /// A boolean default.
+    Bool(bool),
+}
+
+impl DefaultValue {
+    fn json(self) -> Value {
+        match self {
+            DefaultValue::Str(s) => json!(s),
+            DefaultValue::Int(n) => json!(n),
+            DefaultValue::Num(n) => json!(n),
+            DefaultValue::Bool(b) => json!(b),
+        }
+    }
+}
+
+/// One argument a tool accepts: everything its input schema advertises and
+/// the validator checks.
+#[derive(Debug, Clone, Copy)]
+pub struct Param {
+    /// The argument's name.
+    pub name: &'static str,
+    /// Its JSON type.
+    pub kind: Kind,
+    /// What it means, for the model.
+    pub description: &'static str,
+    /// Whether a call must give it.
+    pub required: bool,
+    /// The only values allowed, when non-empty.
+    pub choices: &'static [&'static str],
+    /// The value used when it is left out.
+    pub default: Option<DefaultValue>,
+    /// The smallest number allowed.
+    pub min: Option<f64>,
+    /// The largest number allowed.
+    pub max: Option<f64>,
+    /// Example values.
+    pub examples: &'static [&'static str],
+}
+
+impl Param {
+    const fn of(name: &'static str, kind: Kind, description: &'static str) -> Self {
+        Param {
+            name,
+            kind,
+            description,
+            required: false,
+            choices: &[],
+            default: None,
+            min: None,
+            max: None,
+            examples: &[],
+        }
+    }
+    /// A string argument.
+    pub const fn string(name: &'static str, description: &'static str) -> Self {
+        Self::of(name, Kind::String, description)
+    }
+    /// An integer argument.
+    pub const fn integer(name: &'static str, description: &'static str) -> Self {
+        Self::of(name, Kind::Integer, description)
+    }
+    /// A number argument.
+    pub const fn number(name: &'static str, description: &'static str) -> Self {
+        Self::of(name, Kind::Number, description)
+    }
+    /// A boolean argument.
+    pub const fn boolean(name: &'static str, description: &'static str) -> Self {
+        Self::of(name, Kind::Boolean, description)
+    }
+    /// Mark it required.
+    pub const fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+    /// Allow only these values.
+    pub const fn choices(mut self, choices: &'static [&'static str]) -> Self {
+        self.choices = choices;
+        self
+    }
+    /// Advertise a default.
+    pub const fn default(mut self, default: DefaultValue) -> Self {
+        self.default = Some(default);
+        self
+    }
+    /// Bound a number.
+    pub const fn range(mut self, min: Option<f64>, max: Option<f64>) -> Self {
+        self.min = min;
+        self.max = max;
+        self
+    }
+    /// Example values.
+    pub const fn examples(mut self, examples: &'static [&'static str]) -> Self {
+        self.examples = examples;
+        self
+    }
+
+    /// This argument's JSON Schema.
+    fn schema(&self) -> Value {
+        let mut p = json!({ "type": self.kind.word(), "description": self.description });
+        if !self.choices.is_empty() {
+            p["enum"] = json!(self.choices);
+        }
+        if let Some(d) = self.default {
+            p["default"] = d.json();
+        }
+        if let Some(min) = self.min {
+            p["minimum"] = json!(min);
+        }
+        if let Some(max) = self.max {
+            p["maximum"] = json!(max);
+        }
+        if !self.examples.is_empty() {
+            p["examples"] = json!(self.examples);
+        }
+        p
+    }
+}
+
+/// One advertised tool.
+pub(crate) struct Tool {
+    pub(crate) name: &'static str,
+    title: &'static str,
     access: Access,
     description: &'static str,
-    /// `(name, type, description)` for each accepted argument.
-    params: &'static [(&'static str, &'static str, &'static str)],
+    pub(crate) params: &'static [Param],
+}
+
+/// Tools that remove something. They are class Write, but a client should ask
+/// before running any of them.
+const REMOVES: &[&str] = &[
+    "feed_rm",
+    "dataset_rm",
+    "plugin_remove",
+    "run_remove",
+    "model_remove",
+    "gc",
+];
+
+/// Write tools where a repeat call changes nothing more.
+const IDEMPOTENT_WRITES: &[&str] = &[
+    "feed_add",
+    "plugin_set",
+    "plugin_remove",
+    "normalize",
+    "annotate_cwe",
+    "feed_rm",
+    "dataset_rm",
+    "run_remove",
+    "model_remove",
+    "gc",
+];
+
+/// The MCP `annotations` a client uses to decide what needs approval.
+fn annotations(t: &Tool) -> Value {
+    let (read_only, destructive, idempotent, open_world) = match t.access {
+        Access::Read => (true, false, true, false),
+        Access::Write => (
+            false,
+            REMOVES.contains(&t.name),
+            IDEMPOTENT_WRITES.contains(&t.name),
+            false,
+        ),
+        Access::Network => (false, false, false, true),
+        Access::Destructive => (false, true, false, false),
+    };
+    json!({
+        "title": t.title,
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    })
+}
+
+/// The tool named `name`, if it is advertised.
+pub(crate) fn find(name: &str) -> Option<&'static Tool> {
+    TOOLS.iter().find(|t| t.name == name)
 }
 
 /// Every tool the server advertises.
@@ -56,48 +260,63 @@ const TOOLS: &[Tool] = &[
     // ── Reading the findings graph ──
     Tool {
         name: "search",
+        title: "Search findings",
         access: Access::Read,
         description: "Search stored findings. Empty query returns all; 'field=value' filters on \
                       rule/cwe/severity/path; other text matches rule names.",
-        params: &[("query", "string", "filter expression or free text")],
+        params: &[
+            Param::string("query", "filter expression or free text"),
+        ],
     },
     Tool {
         name: "graph",
+        title: "Findings graph",
         access: Access::Read,
         description: "The findings graph (finding→file/rule nodes and edges) for findings \
                       matching an optional filter.",
-        params: &[("query", "string", "optional finding filter")],
+        params: &[
+            Param::string("query", "optional finding filter"),
+        ],
     },
     Tool {
         name: "neighbors",
+        title: "Show a node's neighbors",
         access: Access::Read,
         description: "Nodes connected to a graph node (table:key) by any edge.",
-        params: &[("id", "string", "node id, e.g. file:<hash>")],
+        params: &[
+            Param::string("id", "node id, e.g. file:<hash>").required(),
+        ],
     },
     Tool {
         name: "get",
+        title: "Get a record",
         access: Access::Read,
         description: "Fetch one record (table:key) as JSON.",
-        params: &[("id", "string", "record id, e.g. finding:… or file:<hash>")],
+        params: &[
+            Param::string("id", "record id, e.g. finding:… or file:<hash>").required(),
+        ],
     },
     Tool {
         name: "analyze",
+        title: "Analyze findings",
         access: Access::Read,
         description: "A report over the findings graph (counts, risk score). Formats: text, \
                       json, markdown, junit, sarif.",
         params: &[
-            ("query", "string", "optional finding filter"),
-            ("format", "string", "report format (default: text)"),
+            Param::string("query", "optional finding filter"),
+            Param::string("format", "report format (default: text)").choices(&["text", "json", "markdown", "junit", "sarif"]).default(DefaultValue::Str("text")),
         ],
     },
     Tool {
         name: "stats",
+        title: "Store statistics",
         access: Access::Read,
         description: "Store counts (files, scans, findings) and the CIM event tally.",
         params: &[],
     },
     Tool {
         name: "export",
+        title: "Export the findings graph",
         access: Access::Read,
         description: "The whole findings graph as a portable JSON snapshot.",
         params: &[],
@@ -105,173 +324,168 @@ const TOOLS: &[Tool] = &[
     // ── Reading the catalog and config ──
     Tool {
         name: "rules",
+        title: "List rules",
         access: Access::Read,
         description: "The rules a scan would apply — built-ins plus catalog datasets — \
                       optionally filtered by name, description, CWE, or severity.",
-        params: &[("filter", "string", "optional substring filter")],
+        params: &[
+            Param::string("filter", "optional substring filter"),
+        ],
     },
     Tool {
         name: "cwe",
+        title: "Look up a CWE",
         access: Access::Read,
         description: "Look up a weakness in the local MITRE CWE catalog.",
-        params: &[("id", "string", "CWE id, e.g. CWE-798 or 798")],
+        params: &[
+            Param::string("id", "CWE id, e.g. CWE-798 or 798").required(),
+        ],
     },
     Tool {
         name: "datasets",
+        title: "List datasets",
         access: Access::Read,
         description: "Catalog datasets and their rule counts.",
         params: &[],
     },
     Tool {
         name: "feeds",
+        title: "List feeds",
         access: Access::Read,
         description: "Configured URL feeds.",
         params: &[],
     },
     Tool {
         name: "sources",
+        title: "List dataset sources",
         access: Access::Read,
         description: "The dataset source plugins and the reference schemes they handle.",
         params: &[],
     },
     Tool {
         name: "config",
+        title: "Show the config",
         access: Access::Read,
         description: "The resolved config path and its contents.",
         params: &[],
     },
     Tool {
         name: "plugin_settings",
+        title: "Show a plugin's settings",
         access: Access::Read,
         description: "A plugin's stored setting overrides.",
-        params: &[("plugin", "string", "plugin name, e.g. scan")],
+        params: &[
+            Param::string("plugin", "plugin name, e.g. scan").required(),
+        ],
     },
     // ── Scanning ──
     Tool {
         name: "scan",
+        title: "Scan a target",
         access: Access::Network,
         description: "Scan a target and store the findings. A local path or 'processes' stays \
                       on this machine; 'host:port' (comma-separated), a host/CIDR with ports, \
                       or an http(s):// URL reaches remote systems — authorized testing only.",
         params: &[
-            (
-                "target",
-                "string",
-                "path, 'processes', host:port, host/CIDR, or http(s):// URL",
-            ),
-            (
-                "ports",
-                "string",
-                "port list/ranges (22,80,8000-8010) or 'common'; makes target a sweep",
-            ),
-            ("max_pages", "integer", "max pages to fetch when crawling"),
-            ("max_depth", "integer", "max link depth when crawling"),
-            ("driver", "string", "WebDriver URL to render JS-heavy pages"),
-            (
-                "static",
-                "boolean",
-                "crawl a URL with plain HTTP, without running its JavaScript. By default \
-                 pages are rendered in headless Chrome, downloaded on first use (~100 MB)",
-            ),
-            (
-                "platform",
-                "string",
-                "os/arch[/variant] to pull from a multi-platform image:// target",
-            ),
-            (
-                "ignore_unfixed",
-                "boolean",
-                "leave out vulnerabilities with no fixed version yet",
-            ),
-            (
-                "budget",
-                "string",
-                "cap the work, most-promising files first: '30s', '20%', '500mb', \
+            Param::string("target", "path, 'processes', host:port, host/CIDR, or http(s):// URL").required(),
+            Param::string("ports", "port list/ranges (22,80,8000-8010) or 'common'; makes target a sweep"),
+            Param::integer("max_pages", "max pages to fetch when crawling").range(Some(1.0), None),
+            Param::integer("max_depth", "max link depth when crawling").range(Some(1.0), None),
+            Param::string("driver", "WebDriver URL to render JS-heavy pages"),
+            Param::boolean("static", "crawl a URL with plain HTTP, without running its JavaScript. By default \
+                 pages are rendered in headless Chrome, downloaded on first use (~100 MB)").default(DefaultValue::Bool(false)),
+            Param::string("platform", "os/arch[/variant] to pull from a multi-platform image:// target"),
+            Param::boolean("ignore_unfixed", "leave out vulnerabilities with no fixed version yet").default(DefaultValue::Bool(false)),
+            Param::string("budget", "cap the work, most-promising files first: '30s', '20%', '500mb', \
                  or a file count. A budgeted result states its coverage and is NOT \
-                 evidence the target is clean.",
-            ),
-            (
-                "name",
-                "string",
-                "name this run, so later calls can ask for its findings with \
-                 'run=<name>'. Defaults to the start time.",
-            ),
+                 evidence the target is clean."),
+            Param::string("name", "name this run, so later calls can ask for its findings with \
+                 'run=<name>'. Defaults to the start time."),
         ],
     },
     // ── Catalog maintenance ──
     Tool {
         name: "pull",
+        title: "Pull a dataset",
         access: Access::Network,
         description: "Download a dataset into the catalog by reference (builtin://, a path, an \
                       https:// URL, osv://all or osv://<ecosystem>, mitre://cwe, cisa://kev, \
                       first://epss, or browser://chrome for the headless Chrome rendered crawls \
                       use). Empty pulls every configured [[update]].",
         params: &[
-            ("reference", "string", "dataset reference; empty for all"),
-            (
-                "from_source",
-                "boolean",
-                "build OSV/CWE/KEV/EPSS from their upstream sources instead of the published copies",
-            ),
+            Param::string("reference", "dataset reference; empty for all"),
+            Param::boolean("from_source", "build OSV/CWE/KEV/EPSS from their upstream sources instead of the published copies").default(DefaultValue::Bool(false)),
         ],
     },
     Tool {
         name: "feed_add",
+        title: "Add a feed",
         access: Access::Write,
         description: "Add or update a URL feed in the catalog.",
         params: &[
-            ("name", "string", "feed name"),
-            ("url", "string", "feed URL"),
+            Param::string("name", "feed name").required(),
+            Param::string("url", "feed URL").required(),
         ],
     },
     Tool {
         name: "feed_rm",
+        title: "Remove a feed",
         access: Access::Write,
         description: "Remove a URL feed from the catalog.",
-        params: &[("name", "string", "feed name")],
+        params: &[
+            Param::string("name", "feed name").required(),
+        ],
     },
     Tool {
         name: "dataset_rm",
+        title: "Remove a dataset",
         access: Access::Write,
         description: "Remove a dataset and its rules from the catalog.",
-        params: &[("name", "string", "dataset name")],
+        params: &[
+            Param::string("name", "dataset name").required(),
+        ],
     },
     Tool {
         name: "plugin_set",
+        title: "Set a plugin setting",
         access: Access::Write,
         description: "Store a per-plugin setting override in the catalog. Validated against \
                       the plugin's schema; an invalid value is refused rather than stored.",
         params: &[
-            ("plugin", "string", "plugin name"),
-            ("key", "string", "setting key"),
-            ("value", "string", "setting value"),
+            Param::string("plugin", "plugin name").required(),
+            Param::string("key", "setting key").required(),
+            Param::string("value", "setting value").required(),
         ],
     },
     Tool {
         name: "plugin_remove",
+        title: "Remove plugin settings",
         access: Access::Write,
         description: "Drop a stored plugin override, restoring the config file's value or the \
                       built-in default. Omit the key to clear every override on the plugin.",
         params: &[
-            ("plugin", "string", "plugin name"),
-            ("key", "string", "setting key; omit to clear them all"),
+            Param::string("plugin", "plugin name").required(),
+            Param::string("key", "setting key; omit to clear them all"),
         ],
     },
     // ── Post-scan passes ──
     Tool {
         name: "normalize",
+        title: "Normalize findings",
         access: Access::Write,
         description: "Normalize stored findings into CIM events for cross-source correlation.",
         params: &[],
     },
     Tool {
         name: "annotate_cwe",
+        title: "Annotate findings with CWE names",
         access: Access::Write,
         description: "Annotate findings with authoritative CWE names from a pulled MITRE catalog.",
         params: &[],
     },
     Tool {
         name: "check_dns",
+        title: "Check domains by DNS",
         access: Access::Network,
         description: "Resolve every observed domain and flag those pointing at reserved \
                       addresses. Makes DNS queries.",
@@ -279,56 +493,53 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "check_whois",
+        title: "Check domains by WHOIS",
         access: Access::Network,
         description: "WHOIS-check observed domains and flag newly-registered ones. Makes \
                       port-43 queries.",
-        params: &[(
-            "recent_days",
-            "integer",
-            "flag domains registered within this many days (default 30)",
-        )],
+        params: &[
+            Param::integer("recent_days", "flag domains registered within this many days (default 30)").default(DefaultValue::Int(30)).range(Some(1.0), None),
+        ],
     },
     // ── The path model ──
     Tool {
         name: "train",
+        title: "Train the path model",
         access: Access::Write,
         description: "Train the path model that ranks what a scan looks at first, on the \
                       scans already in this store. Every recorded file is a sample; whether \
                       a finding hangs off it is the label.",
         params: &[
-            ("states", "integer", "latent states per chain (default 8)"),
-            (
-                "iterations",
-                "integer",
-                "max Baum-Welch iterations (default 30)",
-            ),
+            Param::integer("states", "latent states per chain (default 8)").default(DefaultValue::Int(8)).range(Some(1.0), Some(64.0)),
+            Param::integer("iterations", "max Baum-Welch iterations (default 30)").default(DefaultValue::Int(30)).range(Some(1.0), Some(1000.0)),
         ],
     },
     Tool {
         name: "model_score",
+        title: "Score a path",
         access: Access::Read,
         description: "The trained model's P(finding) for a path, with each path component's \
                       contribution in log-odds. The path need not exist.",
-        params: &[("path", "string", "path to score")],
+        params: &[
+            Param::string("path", "path to score").required(),
+        ],
     },
     Tool {
         name: "model_eval",
+        title: "Evaluate the path model",
         access: Access::Read,
         description: "Measure whether the path model actually helps: fit on part of the stored \
                       scans and report how much of the findings a budgeted scan recovers on the \
                       rest, against a directory-frequency baseline and blind selection. Use this \
                       before trusting a budgeted scan.",
         params: &[
-            (
-                "holdout",
-                "number",
-                "fraction held out for measurement (default 0.3)",
-            ),
-            ("states", "integer", "latent states per chain (default 8)"),
+            Param::number("holdout", "fraction held out for measurement (default 0.3)").default(DefaultValue::Num(0.3)).range(Some(0.05), Some(0.95)),
+            Param::integer("states", "latent states per chain (default 8)").default(DefaultValue::Int(8)).range(Some(1.0), Some(64.0)),
         ],
     },
     Tool {
         name: "model_get",
+        title: "Show the path model",
         access: Access::Read,
         description: "Summarize a trained path model, and warn when it was trained under a \
                       different ruleset than this store now applies.",
@@ -336,6 +547,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "run_list",
+        title: "List scan runs",
         access: Access::Read,
         description: "List the recorded scan runs, newest first. A run's name is what \
                       'search' filters on with 'run=<name>'.",
@@ -343,38 +555,50 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "run_get",
+        title: "Show a scan run",
         access: Access::Read,
         description: "Show one scan run's details by name.",
-        params: &[("name", "string", "run name")],
+        params: &[
+            Param::string("name", "run name").required(),
+        ],
     },
     Tool {
         name: "run_remove",
+        title: "Remove a scan run",
         access: Access::Write,
         description: "Forget a scan run record. Its files and findings stay, since another \
                       run may still stand behind them; 'gc' reclaims what nothing references.",
-        params: &[("name", "string", "run name")],
+        params: &[
+            Param::string("name", "run name").required(),
+        ],
     },
     Tool {
         name: "model_list",
+        title: "List path models",
         access: Access::Read,
         description: "List the trained path models in the catalog.",
         params: &[],
     },
     Tool {
         name: "model_remove",
+        title: "Remove a path model",
         access: Access::Write,
         description: "Forget a trained path model.",
-        params: &[("name", "string", "model name")],
+        params: &[
+            Param::string("name", "model name").required(),
+        ],
     },
     // ── Store maintenance ──
     Tool {
         name: "gc",
+        title: "Collect garbage",
         access: Access::Write,
         description: "Garbage-collect records unreachable from the newest scan.",
         params: &[],
     },
     Tool {
         name: "clean",
+        title: "Delete the findings store",
         access: Access::Destructive,
         description: "Delete the entire findings store directory. Irreversible. The catalog \
                       (datasets, rules, CWE) lives elsewhere and is untouched.",
@@ -382,22 +606,35 @@ const TOOLS: &[Tool] = &[
     },
 ];
 
-/// The advertised tool list, as MCP `tools/list` expects it.
+/// The advertised tool list, as MCP `tools/list` expects it, in catalog order.
 pub fn definitions() -> Value {
     let tools: Vec<Value> = TOOLS
         .iter()
         .map(|t| {
-            let mut properties = serde_json::Map::new();
-            for (name, ty, desc) in t.params {
-                properties.insert(
-                    (*name).to_string(),
-                    json!({ "type": ty, "description": desc }),
-                );
+            let properties: serde_json::Map<String, Value> = t
+                .params
+                .iter()
+                .map(|p| (p.name.to_string(), p.schema()))
+                .collect();
+            let mut schema = json!({ "type": "object", "additionalProperties": false });
+            if !properties.is_empty() {
+                schema["properties"] = Value::Object(properties);
+            }
+            let required: Vec<&str> = t
+                .params
+                .iter()
+                .filter(|p| p.required)
+                .map(|p| p.name)
+                .collect();
+            if !required.is_empty() {
+                schema["required"] = json!(required);
             }
             json!({
                 "name": t.name,
+                "title": t.title,
                 "description": format!("{} {}", t.access.tag(), t.description),
-                "inputSchema": { "type": "object", "properties": properties },
+                "inputSchema": schema,
+                "annotations": annotations(t),
             })
         })
         .collect();
@@ -408,7 +645,7 @@ pub fn definitions() -> Value {
 /// unknown tool (a caller mistake, a JSON-RPC error) from a tool that ran and
 /// failed (an `isError` result the agent should read).
 pub fn exists(name: &str) -> bool {
-    TOOLS.iter().any(|t| t.name == name)
+    find(name).is_some()
 }
 
 /// Run one named tool with its arguments.
@@ -585,6 +822,87 @@ mod tests {
         assert_eq!(by_name("check_whois"), Access::Network);
         assert_eq!(by_name("search"), Access::Read);
         assert_eq!(by_name("gc"), Access::Write);
+    }
+
+    fn def(n: &str) -> Value {
+        definitions()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == n)
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn every_tool_has_a_title_and_a_strict_schema() {
+        let mut titles = std::collections::HashSet::new();
+        for t in definitions().as_array().unwrap() {
+            let name = t["name"].as_str().unwrap();
+            let title = t["title"].as_str().unwrap_or_default();
+            assert!(
+                !title.is_empty() && title != name,
+                "{name}: title {title:?}"
+            );
+            assert!(titles.insert(title.to_string()), "duplicate title {title}");
+            let s = &t["inputSchema"];
+            assert_eq!(s["type"], "object");
+            assert_eq!(s["additionalProperties"], json!(false), "{name}");
+            for r in s["required"].as_array().into_iter().flatten() {
+                assert!(
+                    s["properties"][r.as_str().unwrap()].is_object(),
+                    "{name}: {r}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn annotations_follow_access_and_overrides() {
+        let a = |n: &str| def(n)["annotations"].clone();
+        assert_eq!(
+            a("search"),
+            json!({"title": "Search findings", "readOnlyHint": true,
+                "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})
+        );
+        assert_eq!(a("clean")["destructiveHint"], json!(true));
+        assert_eq!(a("clean")["idempotentHint"], json!(false));
+        for n in REMOVES {
+            assert_eq!(a(n)["destructiveHint"], json!(true), "{n}");
+        }
+        assert_eq!(a("feed_add")["idempotentHint"], json!(true));
+        assert_eq!(a("train")["idempotentHint"], json!(false));
+        assert_eq!(a("scan")["openWorldHint"], json!(true));
+        assert_eq!(a("scan")["readOnlyHint"], json!(false));
+    }
+
+    #[test]
+    fn the_spec_pins_these_arguments() {
+        let schema = |n: &str| def(n)["inputSchema"].clone();
+        assert_eq!(schema("scan")["required"], json!(["target"]));
+        assert_eq!(
+            schema("plugin_set")["required"],
+            json!(["plugin", "key", "value"])
+        );
+        assert_eq!(
+            schema("analyze")["properties"]["format"]["enum"],
+            json!(["text", "json", "markdown", "junit", "sarif"])
+        );
+        assert_eq!(schema("analyze")["properties"]["format"]["default"], "text");
+        assert_eq!(
+            schema("train")["properties"]["states"]["maximum"],
+            json!(64.0)
+        );
+        assert_eq!(
+            schema("check_whois")["properties"]["recent_days"]["default"],
+            json!(30)
+        );
+        assert_eq!(
+            schema("model_eval")["properties"]["holdout"]["minimum"],
+            json!(0.05)
+        );
+        assert!(schema("stats").get("required").is_none());
+        assert_eq!(schema("stats")["additionalProperties"], json!(false));
     }
 
     #[test]
