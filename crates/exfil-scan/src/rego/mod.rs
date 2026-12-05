@@ -20,10 +20,10 @@
 //! A small set of checks is built in; more come from `.rego` files listed
 //! under `[plugins.rego] policies`.
 
+pub mod cloudformation;
 pub mod dockerfile;
 pub mod helm;
 pub mod kubernetes;
-pub mod cloudformation;
 pub mod terraform;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,7 +68,10 @@ const BUILTIN: [(&str, &str); 26] = [
     ("builtin/tf006.rego", include_str!("policies/tf006.rego")),
     ("builtin/tf007.rego", include_str!("policies/tf007.rego")),
     ("builtin/tf008.rego", include_str!("policies/tf008.rego")),
-    ("builtin/lib_cfn.rego", include_str!("policies/lib_cfn.rego")),
+    (
+        "builtin/lib_cfn.rego",
+        include_str!("policies/lib_cfn.rego"),
+    ),
     ("builtin/cf001.rego", include_str!("policies/cf001.rego")),
     ("builtin/cf002.rego", include_str!("policies/cf002.rego")),
     ("builtin/cf003.rego", include_str!("policies/cf003.rego")),
@@ -287,15 +290,12 @@ impl RegoScanner {
                         known_exploited: None,
                         epss: None,
                     };
-                    if !out
-                        .iter()
-                        .any(|o| {
-                            o.rule == m.rule
-                                && o.line == m.line
-                                && o.path == m.path
-                                && o.snippet == m.snippet
-                        })
-                    {
+                    if !out.iter().any(|o| {
+                        o.rule == m.rule
+                            && o.line == m.line
+                            && o.path == m.path
+                            && o.snippet == m.snippet
+                    }) {
                         out.push(m);
                     }
                 }
@@ -588,9 +588,7 @@ impl Scanner for RegoScanner {
         let Some(kind) = file_kind(path) else {
             return false;
         };
-        self.checks
-            .iter()
-            .any(|c| kind.inputs().contains(&c.input))
+        self.checks.iter().any(|c| kind.inputs().contains(&c.input))
     }
 
     fn scan(&self, path: &Path, content: &[u8]) -> Result<Vec<Match>> {
@@ -616,9 +614,7 @@ impl Scanner for RegoScanner {
                 }
             }
             FileKind::Terraform => {
-                inputs.extend(
-                    terraform::input(text).map(|v| (Input::Terraform, shown, 1, v)),
-                );
+                inputs.extend(terraform::input(text).map(|v| (Input::Terraform, shown, 1, v)));
             }
             FileKind::Yaml => {
                 // A chart's template is checked through the rendered chart.
@@ -637,8 +633,7 @@ impl Scanner for RegoScanner {
             }
             FileKind::Json => {
                 inputs.extend(
-                    cloudformation::input(text)
-                        .map(|v| (Input::CloudFormation, shown, 1, v)),
+                    cloudformation::input(text).map(|v| (Input::CloudFormation, shown, 1, v)),
                 );
             }
         }
@@ -1122,9 +1117,20 @@ resource "azurerm_storage_container" "c" {
         };
         assert_eq!(at("misconfig:TF-0001"), [3], "the acl line");
         assert_eq!(at("misconfig:TF-0002"), [9], "only the setting that is off");
-        assert_eq!(at("misconfig:TF-0003"), [15, 47], "the ingress and allow blocks");
-        assert_eq!(at("misconfig:TF-0004"), [23], "a missing setting points at the block");
-        let tf3 = found.iter().find(|m| m.rule == "misconfig:TF-0003").unwrap();
+        assert_eq!(
+            at("misconfig:TF-0003"),
+            [15, 47],
+            "the ingress and allow blocks"
+        );
+        assert_eq!(
+            at("misconfig:TF-0004"),
+            [23],
+            "a missing setting points at the block"
+        );
+        let tf3 = found
+            .iter()
+            .find(|m| m.rule == "misconfig:TF-0003")
+            .unwrap();
         assert_eq!(tf3.severity, Some(Severity::Critical));
         assert!(tf3.snippet.contains("bastion") || tf3.snippet.contains("ssh"));
     }
@@ -1185,7 +1191,10 @@ data "aws_iam_policy_document" "read" {
         };
         let s = RegoScanner::new(&[policy]).unwrap();
         let found = scan(&s, "main.tf", RISKY_TF);
-        let tag: Vec<&Match> = found.iter().filter(|m| m.rule == "misconfig:TAG1").collect();
+        let tag: Vec<&Match> = found
+            .iter()
+            .filter(|m| m.rule == "misconfig:TAG1")
+            .collect();
         assert_eq!(tag.len(), 1, "{found:#?}");
         assert_eq!(tag[0].line, 1);
     }
@@ -1231,7 +1240,9 @@ data "aws_iam_policy_document" "read" {
         assert_eq!(found[0].path, template.to_string_lossy());
         // The template itself is checked through the chart, not again as
         // written.
-        let raw = s.scan(&template, &std::fs::read(&template).unwrap()).unwrap();
+        let raw = s
+            .scan(&template, &std::fs::read(&template).unwrap())
+            .unwrap();
         assert!(raw.is_empty(), "{raw:#?}");
     }
 
@@ -1245,14 +1256,24 @@ data "aws_iam_policy_document" "read" {
             .with_helm(None)
             .scan(&manifest, &bytes)
             .unwrap_err();
-        assert!(format!("{err:#}").contains("helm is not installed"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("helm is not installed"),
+            "{err:#}"
+        );
         if let Some(bin) = helm::find_on_path() {
-            std::fs::write(dir.join("templates/bad.yaml"), "{{ .Values.x | nosuchfunc }}\n").unwrap();
+            std::fs::write(
+                dir.join("templates/bad.yaml"),
+                "{{ .Values.x | nosuchfunc }}\n",
+            )
+            .unwrap();
             let err = builtin()
                 .with_helm(Some(bin))
                 .scan(&manifest, &bytes)
                 .unwrap_err();
-            assert!(format!("{err:#}").contains("helm template failed"), "{err:#}");
+            assert!(
+                format!("{err:#}").contains("helm template failed"),
+                "{err:#}"
+            );
         }
     }
 
@@ -1322,9 +1343,16 @@ Resources:
         );
         let at = |rule: &str| found.iter().find(|m| m.rule == rule).map(|m| m.line);
         assert_eq!(at("misconfig:CF-0001"), Some(3), "the Logs resource line");
-        assert_eq!(at("misconfig:CF-0003"), Some(8), "the Bastion resource line");
+        assert_eq!(
+            at("misconfig:CF-0003"),
+            Some(8),
+            "the Bastion resource line"
+        );
         assert_eq!(at("misconfig:CF-0004"), Some(17), "the Data volume line");
-        let cf3 = found.iter().find(|m| m.rule == "misconfig:CF-0003").unwrap();
+        let cf3 = found
+            .iter()
+            .find(|m| m.rule == "misconfig:CF-0003")
+            .unwrap();
         assert_eq!(cf3.severity, Some(Severity::Critical));
         assert!(cf3.snippet.contains("Bastion"), "{}", cf3.snippet);
     }
@@ -1358,8 +1386,14 @@ Resources:
 "#;
         let found = scan(&builtin(), "stack.yaml", text);
         let r = rules(&found);
-        assert!(r.contains(&"misconfig:CF-0001"), "ACL from a parameter default: {found:#?}");
-        assert!(r.contains(&"misconfig:CF-0003"), "CIDR from a mapping: {found:#?}");
+        assert!(
+            r.contains(&"misconfig:CF-0001"),
+            "ACL from a parameter default: {found:#?}"
+        );
+        assert!(
+            r.contains(&"misconfig:CF-0003"),
+            "CIDR from a mapping: {found:#?}"
+        );
     }
 
     /// A parameter with no default stays unresolved, so a value that only
@@ -1444,7 +1478,10 @@ Resources:
         };
         let s = RegoScanner::new(&[policy]).unwrap();
         let found = scan(&s, "stack.yaml", RISKY_CFN);
-        let mine: Vec<&Match> = found.iter().filter(|m| m.rule == "misconfig:CFN1").collect();
+        let mine: Vec<&Match> = found
+            .iter()
+            .filter(|m| m.rule == "misconfig:CFN1")
+            .collect();
         assert_eq!(mine.len(), 1, "{found:#?}");
         assert_eq!(mine[0].line, 3);
     }
@@ -1453,9 +1490,15 @@ Resources:
     /// not mistaken for CloudFormation.
     #[test]
     fn kubernetes_and_cloudformation_do_not_collide() {
-        assert_eq!(rules(&scan(&builtin(), "pod.yaml", PRIVILEGED)), ["misconfig:KSV-0017"]);
+        assert_eq!(
+            rules(&scan(&builtin(), "pod.yaml", PRIVILEGED)),
+            ["misconfig:KSV-0017"]
+        );
         let found = scan(&builtin(), "stack.yaml", RISKY_CFN);
-        assert!(!rules(&found).iter().any(|r| r.starts_with("misconfig:KSV")), "{found:#?}");
+        assert!(
+            !rules(&found).iter().any(|r| r.starts_with("misconfig:KSV")),
+            "{found:#?}"
+        );
     }
 
     /// A check whose `import` comes after a definition (some Trivy checks do
