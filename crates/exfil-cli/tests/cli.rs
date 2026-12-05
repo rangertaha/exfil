@@ -234,6 +234,125 @@ fn mcp_server_answers_over_stdio() {
         .contains("aws-access-key-id"));
 }
 
+/// Both MCP protocol eras end to end over stdio: a legacy client on the
+/// `initialize` handshake, and a 2026-07-28 client naming its version in each
+/// request's `_meta`.
+#[test]
+fn mcp_legacy_and_modern_sessions() {
+    use serde_json::{json, Value};
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let sb = Sandbox::new("mcp-eras");
+    let catalog = sb.base.join("catalog");
+    let out = exfil(&sb.store, &["scan", sb.tree.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let session = |requests: &[Value]| -> Vec<Value> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_exfil"))
+            .arg("--store")
+            .arg(&sb.store)
+            .arg("mcp")
+            .env("EXFIL_CATALOG_DIR", &catalog)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn mcp");
+        let input: String = requests.iter().map(|r| format!("{r}\n")).collect();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let done = child.wait_with_output().unwrap();
+        String::from_utf8_lossy(&done.stdout)
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    let call = |id: u64, name: &str, args: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+               "params": {"name": name, "arguments": args}})
+    };
+    let text = |v: &Value| {
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    // Legacy: initialize → initialized → tools/list → scan → search → a typo.
+    let legacy = session(&[
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                          "clientInfo": {"name": "t", "version": "0"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        call(3, "scan", json!({"target": sb.tree.to_str().unwrap()})),
+        call(4, "search", json!({"query": "aws"})),
+        call(5, "scan", json!({"path": "x"})),
+    ]);
+    assert_eq!(
+        legacy.len(),
+        5,
+        "the notification gets no reply: {legacy:?}"
+    );
+    assert_eq!(legacy[0]["result"]["protocolVersion"], "2025-06-18");
+    assert!(legacy[0]["result"]["instructions"].is_string());
+    let tools = legacy[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 36);
+    for t in tools {
+        assert!(t["annotations"].is_object(), "{t}");
+        assert_eq!(
+            t["inputSchema"]["additionalProperties"],
+            json!(false),
+            "{t}"
+        );
+    }
+    assert!(
+        legacy[2]["result"].get("isError").is_none(),
+        "{}",
+        legacy[2]
+    );
+    assert!(
+        text(&legacy[3]).contains("aws-access-key-id"),
+        "{}",
+        legacy[3]
+    );
+    assert_eq!(legacy[4]["result"]["isError"], json!(true));
+    assert_eq!(
+        legacy[4]["result"]["structuredContent"]["error"]["field"],
+        "path"
+    );
+
+    // Modern: discover → a call carrying its version and capabilities → a
+    // version this server does not speak.
+    let meta = |v: &str| {
+        json!({"io.modelcontextprotocol/protocolVersion": v,
+                                "io.modelcontextprotocol/clientCapabilities": {}})
+    };
+    let modern = session(&[
+        json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "search", "arguments": {"query": ""}, "_meta": meta("2026-07-28")}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+               "params": {"name": "search", "arguments": {"query": ""}, "_meta": meta("2030-01-01")}}),
+    ]);
+    assert_eq!(modern.len(), 3, "{modern:?}");
+    assert!(modern[0]["result"]["supportedVersions"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("2026-07-28")));
+    assert_eq!(modern[1]["result"]["resultType"], "complete");
+    assert!(
+        text(&modern[1]).contains("aws-access-key-id"),
+        "{}",
+        modern[1]
+    );
+    assert_eq!(modern[2]["error"]["code"], -32022, "{}", modern[2]);
+}
+
 /// Run exfil with an isolated catalog dir (so tests never touch the real one).
 fn exfil_catalog(store: &Path, catalog: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_exfil"))
