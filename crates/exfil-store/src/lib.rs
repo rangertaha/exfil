@@ -1357,7 +1357,11 @@ impl Store {
         // ORDER BY over a field the selection doesn't include.
         let mut res = self
             .db
-            .query("SELECT started_at, ruleset FROM scan ORDER BY started_at DESC LIMIT 1")
+            .query(
+                "SELECT started_at, ruleset FROM scan \
+                 WHERE ruleset != NONE AND ruleset != '' \
+                 ORDER BY started_at DESC LIMIT 1",
+            )
             .await
             .context("read last scan ruleset")?;
         let rows: Vec<Row> = res.take(0)?;
@@ -2821,9 +2825,11 @@ mod tests {
         store.commit_scan(&rec(5, "cccc"), &[]).await.unwrap();
         assert_eq!(store.last_ruleset().await.unwrap().as_deref(), Some("bbbb"));
 
-        // An empty fingerprint reads as "unrecorded", not as a mismatch.
+        // A scan with no fingerprint (a remote target) records nothing, so it
+        // neither mismatches nor hides the last fingerprint that was recorded:
+        // a ruleset change since then must still be noticed.
         store.commit_scan(&rec(20, ""), &[]).await.unwrap();
-        assert_eq!(store.last_ruleset().await.unwrap(), None);
+        assert_eq!(store.last_ruleset().await.unwrap().as_deref(), Some("bbbb"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

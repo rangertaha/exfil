@@ -7,8 +7,10 @@ use crate::vuln::Ecosystem;
 pub(super) fn go_mod(content: &str) -> Parsed {
     // (module, version, line) per require; then apply replaces.
     let mut requires: Vec<(String, String, u32)> = Vec::new();
-    // module → Some((new module, new version)) or None for a local path.
-    let mut replaces: Vec<(String, Option<(String, String)>)> = Vec::new();
+    // (module, the version it applies to or None for every version) →
+    // Some((new module, new version)), or None for a local path.
+    type Replace = (String, Option<String>, Option<(String, String)>);
+    let mut replaces: Vec<Replace> = Vec::new();
     let mut block: Option<&str> = None;
     for (i, raw) in content.lines().enumerate() {
         let line = raw.split("//").next().unwrap_or("").trim();
@@ -46,22 +48,33 @@ pub(super) fn go_mod(content: &str) -> Parsed {
                 let Some((from, to)) = body.split_once("=>") else {
                     continue;
                 };
-                let from = from.split_whitespace().next().unwrap_or("").to_string();
+                let mut f = from.split_whitespace();
+                let module = f.next().unwrap_or("").to_string();
+                let only = f.next().map(String::from);
                 let mut t = to.split_whitespace();
                 let target = match (t.next(), t.next()) {
                     (Some(m), Some(v)) => Some((m.to_string(), v.to_string())),
                     _ => None, // `=> ../local`: a directory, not a module version
                 };
-                replaces.push((from, target));
+                replaces.push((module, only, target));
             }
             _ => {}
         }
     }
     let mut out = Parsed::default();
     for (module, version, line) in requires {
-        match replaces.iter().find(|(from, _)| *from == module) {
-            Some((_, Some((m, v)))) => out.push(Ecosystem::Go, m, v, line),
-            Some((_, None)) => out.skipped += 1,
+        // A replace naming this exact version wins over one for the module.
+        let replace = replaces
+            .iter()
+            .find(|(m, only, _)| *m == module && only.as_deref() == Some(version.as_str()))
+            .or_else(|| {
+                replaces
+                    .iter()
+                    .find(|(m, only, _)| *m == module && only.is_none())
+            });
+        match replace {
+            Some((_, _, Some((m, v)))) => out.push(Ecosystem::Go, m, v, line),
+            Some((_, _, None)) => out.skipped += 1,
             None => out.push(Ecosystem::Go, &module, &version, line),
         }
     }
@@ -84,6 +97,18 @@ mod tests {
                 "golang.org/x/net@v0.0.0-20210101000000-abcdef123456:9",
                 "golang.org/x/text@v0.3.7:5",
             ]
+        );
+    }
+
+    /// `replace m v1 => …` applies to `m v1` only, and wins over a
+    /// version-less replace of `m`, as the Go toolchain does.
+    #[test]
+    fn a_versioned_replace_applies_only_to_that_version() {
+        let m = "module app\n\nrequire (\n\tgithub.com/a/a v1.5.0\n\tgithub.com/b/b v1.0.0\n)\n\nreplace github.com/a/a v1.0.0 => github.com/fork/a v1.2.3\nreplace github.com/b/b => github.com/any/b v2.0.0\nreplace github.com/b/b v1.0.0 => github.com/exact/b v3.0.0\n";
+        let p = go_mod(m);
+        assert_eq!(
+            entries(&p),
+            vec!["github.com/a/a@v1.5.0:4", "github.com/exact/b@v3.0.0:5"]
         );
     }
 
