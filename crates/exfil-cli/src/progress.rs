@@ -142,12 +142,12 @@ pub fn styled_line(m: &Match) -> String {
                 }
                 None => format!(
                     "{}:{}:{} {color}{}{reset} [{}] {}",
-                    m.path,
+                    fit::printable(&m.path),
                     m.line,
                     m.col,
                     sev.tag(),
-                    m.rule,
-                    m.snippet
+                    fit::printable(&m.rule),
+                    fit::printable(&m.snippet)
                 ),
             }
         }

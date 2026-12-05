@@ -59,6 +59,24 @@ pub fn elide_right(s: &str, max: usize) -> String {
     format!("{head}…")
 }
 
+/// `s` with every control character written as its escape (`\u{1b}`, `\r`),
+/// so a path or snippet carrying terminal escape sequences reads as text
+/// instead of acting on the terminal that shows it.
+pub fn printable(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.chars().any(char::is_control) {
+        return s.into();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if c.is_control() {
+            out.extend(c.escape_debug());
+        } else {
+            out.push(c);
+        }
+    }
+    out.into()
+}
+
 /// Short severity tag for a finding line, or `None` when the rule carries no
 /// severity so those lines keep their original shape.
 pub fn severity_tag(sev: Option<Severity>) -> Option<&'static str> {
@@ -68,12 +86,14 @@ pub fn severity_tag(sev: Option<Severity>) -> Option<&'static str> {
 /// One finding as `path:line:col SEV [rule] snippet`, at full length. The
 /// location stays at the front so editors and `grep` can parse it.
 pub fn match_line(m: &Match) -> String {
+    let (path, rule, snippet) = (
+        printable(&m.path),
+        printable(&m.rule),
+        printable(&m.snippet),
+    );
     match severity_tag(m.severity) {
-        Some(tag) => format!(
-            "{}:{}:{} {tag} [{}] {}",
-            m.path, m.line, m.col, m.rule, m.snippet
-        ),
-        None => format!("{}:{}:{} [{}] {}", m.path, m.line, m.col, m.rule, m.snippet),
+        Some(tag) => format!("{path}:{}:{} {tag} [{rule}] {snippet}", m.line, m.col),
+        None => format!("{path}:{}:{} [{rule}] {snippet}", m.line, m.col),
     }
 }
 
@@ -82,8 +102,8 @@ pub fn match_line(m: &Match) -> String {
 /// the tag in escapes without re-deciding the layout.
 pub fn fit_parts(m: &Match, width: usize) -> (String, Option<&'static str>, String, String) {
     let tag = severity_tag(m.severity);
-    let rule = elide_right(&m.rule, MAX_RULE);
-    let loc = format!("{}:{}:{}", m.path, m.line, m.col);
+    let rule = elide_right(&printable(&m.rule), MAX_RULE);
+    let loc = format!("{}:{}:{}", printable(&m.path), m.line, m.col);
 
     // Everything that is not the location or the snippet: the severity tag and
     // the bracketed rule, each with its separating space.
@@ -114,7 +134,7 @@ pub fn fit_parts(m: &Match, width: usize) -> (String, Option<&'static str>, Stri
     let snippet = if m.snippet.is_empty() || room < 2 {
         String::new()
     } else {
-        elide_right(&m.snippet, room)
+        elide_right(&printable(&m.snippet), room)
     };
     (loc, tag, rule, snippet)
 }
@@ -242,5 +262,23 @@ mod tests {
         assert_eq!(match_line(&m), "a.env:2:5 CRIT [aws] x");
         m.severity = None;
         assert_eq!(match_line(&m), "a.env:2:5 [aws] x");
+    }
+
+    /// A file name or a scanned file's text can carry terminal escapes; a
+    /// finding line shows them as text instead of letting them retitle the
+    /// window, clear the screen or hide the line.
+    #[test]
+    fn control_characters_are_shown_not_sent() {
+        let mut m = hit();
+        m.path = "evil\x1b]0;owned\x07.txt".into();
+        m.rule = "r\x1b[8m".into();
+        m.snippet = Snippet::verbatim("key\x1b[2J\r\u{9b}31m");
+        for line in [match_line(&m), fitted_line(&m, 200)] {
+            assert!(
+                !line.chars().any(|c| c.is_control()),
+                "control character in {line:?}"
+            );
+            assert!(line.contains("evil"), "{line:?}");
+        }
     }
 }
