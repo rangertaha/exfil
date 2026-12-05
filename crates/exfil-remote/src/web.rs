@@ -175,11 +175,11 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<Option<(String, St
 
 /// The host portion of a URL (scheme://host/…), lowercased.
 pub(crate) fn host_of(url: &str) -> Option<String> {
-    let rest = url.split_once("://")?.1;
-    let host = rest.split(['/', '?', '#']).next()?;
-    let host = host.split('@').next_back()?; // strip userinfo
-    let host = host.split(':').next()?; // strip port
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    // The URL parser, not a split on `:`: an IPv6 literal (`[2001:db8::1]`)
+    // is full of colons, and userinfo and the port are its job too.
+    let url = reqwest::Url::parse(url).ok()?;
+    let host = url.host_str().filter(|h| !h.is_empty())?;
+    Some(host.to_ascii_lowercase())
 }
 
 /// Extract absolute links from an HTML page's `href`/`src` attributes,
@@ -255,6 +255,15 @@ mod tests {
         );
         assert_eq!(host_of("http://u@h:8080/p").as_deref(), Some("h"));
         assert_eq!(host_of("notaurl"), None);
+        // An IPv6 literal is one host, not everything before its first `:`.
+        assert_eq!(
+            host_of("http://[2001:db8::10]:8080/").as_deref(),
+            Some("[2001:db8::10]")
+        );
+        assert_ne!(
+            host_of("http://[2001:db8::10]/"),
+            host_of("http://[2001:db8::99]/")
+        );
     }
 
     #[test]

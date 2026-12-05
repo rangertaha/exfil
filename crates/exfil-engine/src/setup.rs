@@ -487,13 +487,10 @@ const FINDING_SCHEMA: &str = "finding-schema=2";
 
 /// Everything [`ruleset_fingerprint_with`] hashes.
 async fn fingerprint_entries(config: Option<&Path>, ignore_unfixed: bool) -> Vec<String> {
-    let mut entries: Vec<String> = exfil_scan::builtin_rules()
-        .iter()
-        .map(|r| format!("{}={}", r.name, r.pattern))
-        .collect();
+    let mut entries: Vec<String> = exfil_scan::builtin_rules().iter().map(rule_entry).collect();
     if let Ok(catalog) = open_catalog(config).await {
         for rule in catalog.all_rules().await.unwrap_or_default() {
-            entries.push(format!("{}={}", rule.name, rule.pattern));
+            entries.push(rule_entry(&rule));
         }
     }
     if let Ok(dir) = osv_dir() {
@@ -519,6 +516,15 @@ async fn fingerprint_entries(config: Option<&Path>, ignore_unfixed: bool) -> Vec
     ));
     entries.push(FINDING_SCHEMA.to_string());
     entries
+}
+
+/// One rule's fingerprint entry: what it matches and what a match is
+/// reported as, since either changing alters an unchanged file's findings.
+fn rule_entry(r: &exfil_core::Rule) -> String {
+    format!(
+        "{}={} sev={:?} cwe={:?} cve={:?}",
+        r.name, r.pattern, r.severity, r.cwe, r.cve
+    )
 }
 
 /// The order-independent hash of fingerprint entries.
@@ -641,6 +647,26 @@ mod tests {
         assert_ne!(before, after_yara);
         std::fs::write(&ndb, "Sig.A:0:*:42424242").unwrap();
         assert_ne!(after_yara, ruleset_fingerprint(Some(&cfg)).await);
+    }
+
+    /// A rule whose severity or CWE changes yields different findings for
+    /// the same match, so unchanged files must be re-read.
+    #[test]
+    fn a_rules_severity_and_cwe_are_in_its_entry() {
+        let base = exfil_core::Rule {
+            name: "r".into(),
+            pattern: "p".into(),
+            description: String::new(),
+            severity: Some(exfil_core::Severity::Medium),
+            cwe: Some("CWE-1".into()),
+            cve: None,
+        };
+        let mut sev = base.clone();
+        sev.severity = Some(exfil_core::Severity::Critical);
+        let mut cwe = base.clone();
+        cwe.cwe = Some("CWE-2".into());
+        assert_ne!(rule_entry(&base), rule_entry(&sev));
+        assert_ne!(rule_entry(&base), rule_entry(&cwe));
     }
 
     #[tokio::test(flavor = "multi_thread")]
