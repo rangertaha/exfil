@@ -5,7 +5,9 @@
 //! transport), in both protocol eras: the legacy `initialize` handshake
 //! (2024-11-05 to 2025-11-25) and the stateless 2026-07-28 protocol
 //! (`server/discover`, a version in each request's `_meta`). Methods:
-//! `initialize`, `ping`, `server/discover`, `tools/list` and `tools/call`. The tools are
+//! `initialize`, `ping`, `server/discover`, `tools/list`, `tools/call`,
+//! `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`
+//! and `prompts/get` (see [`resources`]). The tools are
 //! exfil's whole surface — scanning, catalog management, post-scan passes, and
 //! store maintenance as well as read-only queries over the findings graph — so
 //! an agent can do anything the CLI can, driving the same library calls. See
@@ -25,6 +27,7 @@
 pub mod error;
 pub mod ops;
 pub mod output;
+pub mod resources;
 pub mod tools;
 
 pub use ops::Ctx;
@@ -51,14 +54,14 @@ const SUPPORTED_VERSIONS: &[&str] = &[
 
 /// How long a client may cache the tool list. It never changes while a
 /// process runs, and is the same for every client.
-const LIST_TTL_MS: u64 = 3_600_000;
+pub(crate) const LIST_TTL_MS: u64 = 3_600_000;
 
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 
 const METHOD_NOT_FOUND: i64 = -32601;
-const INVALID_PARAMS: i64 = -32602;
+pub(crate) const INVALID_PARAMS: i64 = -32602;
 const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 
 /// How exfil is meant to be used, sent to every client on connect.
@@ -83,14 +86,14 @@ Other indicators (emails, domains, IPs, hashes) are shown as found."
 }
 
 /// A JSON-RPC error reply.
-struct RpcError {
+pub(crate) struct RpcError {
     code: i64,
     message: String,
     data: Option<Value>,
 }
 
 impl RpcError {
-    fn new(code: i64, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: i64, message: impl Into<String>) -> Self {
         RpcError {
             code,
             message: message.into(),
@@ -104,9 +107,9 @@ fn server_info() -> Value {
     json!({ "name": "exfil", "title": "exfil", "version": env!("CARGO_PKG_VERSION") })
 }
 
-/// What this server offers. Resources and prompts come in a later phase.
+/// What this server offers.
 fn capabilities() -> Value {
-    json!({ "tools": {} })
+    json!({ "tools": {}, "resources": {}, "prompts": {} })
 }
 
 /// Handle one JSON-RPC request, returning the response value — or `None` for
@@ -139,6 +142,22 @@ pub async fn handle(ctx: &Ctx, req: &Value) -> Option<Value> {
                 "cacheScope": "public",
             })),
             "tools/call" => call_tool(ctx, params).await,
+            "resources/list" => Ok(resources::list()),
+            "resources/templates/list" => Ok(resources::templates()),
+            "resources/read" => match params.and_then(|p| p.get("uri")).and_then(Value::as_str) {
+                Some(uri) => resources::read(ctx, uri).await,
+                None => Err(RpcError::new(INVALID_PARAMS, "missing uri")),
+            },
+            "prompts/list" => Ok(resources::prompts()),
+            "prompts/get" => match params.and_then(|p| p.get("name")).and_then(Value::as_str) {
+                Some(name) => resources::get_prompt(
+                    name,
+                    params
+                        .and_then(|p| p.get("arguments"))
+                        .unwrap_or(&Value::Null),
+                ),
+                None => Err(RpcError::new(INVALID_PARAMS, "missing prompt name")),
+            },
             other => Err(RpcError::new(
                 METHOD_NOT_FOUND,
                 format!("unknown method {other:?}"),
@@ -1250,6 +1269,167 @@ mod tests {
         for t in tools {
             assert_eq!(t["outputSchema"]["type"], "object", "{}", t["name"]);
         }
+    }
+
+    /// Read a resource and return the reply's `result`.
+    async fn read(ctx: &Ctx, uri: &str) -> Value {
+        rpc(ctx, "resources/read", json!({"uri": uri})).await
+    }
+
+    #[tokio::test]
+    async fn resources_are_listed_and_readable() {
+        let (ctx, base) = ctx_with_finding().await;
+        let r = rpc(&ctx, "resources/list", json!({})).await;
+        let uris: Vec<&str> = r["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["uri"].as_str().unwrap())
+            .collect();
+        assert!(uris.contains(&"exfil://docs/query-syntax"), "{r}");
+        assert!(uris.contains(&"exfil://rules"), "{r}");
+        assert_eq!(r["result"]["cacheScope"], "public");
+        assert_eq!(r["result"]["ttlMs"], json!(3_600_000));
+
+        let r = rpc(&ctx, "resources/templates/list", json!({})).await;
+        let templates: Vec<&str> = r["result"]["resourceTemplates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["uriTemplate"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            templates,
+            ["exfil://finding/{id}", "exfil://run/{name}"],
+            "{r}"
+        );
+        assert_eq!(r["result"]["cacheScope"], "public");
+
+        let r = read(&ctx, "exfil://docs/query-syntax").await;
+        let c = &r["result"]["contents"][0];
+        assert_eq!(c["mimeType"], "text/markdown", "{r}");
+        assert!(c["text"].as_str().unwrap().contains("run="), "{r}");
+        assert_eq!(r["result"]["cacheScope"], "public");
+
+        let r = read(&ctx, "exfil://rules").await;
+        let rules: Value =
+            serde_json::from_str(r["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(
+            rules["rules"].as_array().is_some_and(|x| !x.is_empty()),
+            "{r}"
+        );
+
+        let id = first_id(&ctx).await;
+        let r = read(&ctx, &format!("exfil://finding/{id}")).await;
+        let c = &r["result"]["contents"][0];
+        assert_eq!(c["mimeType"], "application/json", "{r}");
+        let rec: Value = serde_json::from_str(c["text"].as_str().unwrap()).unwrap();
+        assert_eq!(rec["record"]["rule"], "aws-key", "{r}");
+        assert_eq!(rec["record"]["snippet"], output::WITHHELD, "{r}");
+        assert_eq!(r["result"]["ttlMs"], json!(0));
+        assert_eq!(r["result"]["cacheScope"], "private");
+        // A bare key gets its table.
+        let key = id.strip_prefix("finding:").unwrap();
+        let r = read(&ctx, &format!("exfil://finding/{key}")).await;
+        assert!(r["result"]["contents"].is_array(), "{r}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn bad_resource_uris_are_invalid_params() {
+        let (ctx, base) = ctx_with_finding().await;
+        for uri in [
+            "exfil://nope",
+            "exfil://finding/",
+            "exfil://finding/finding:nope",
+            "exfil://run/nope",
+            "http://x",
+        ] {
+            let r = read(&ctx, uri).await;
+            assert_eq!(r["error"]["code"], json!(-32602), "{uri}: {r}");
+        }
+        let r = rpc(&ctx, "resources/read", json!({})).await;
+        assert_eq!(r["error"]["code"], json!(-32602), "{r}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn prompts_are_listed_and_filled() {
+        let (ctx, base) = ctx_with_finding().await;
+        let r = rpc(&ctx, "prompts/list", json!({})).await;
+        let names: Vec<&str> = r["result"]["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["triage", "explain_finding"], "{r}");
+        assert_eq!(r["result"]["cacheScope"], "public");
+
+        let r = rpc(
+            &ctx,
+            "prompts/get",
+            json!({"name": "triage", "arguments": {"target": "/srv/app"}}),
+        )
+        .await;
+        let text = r["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        for word in ["/srv/app", "scan", "known_exploited", "coverage"] {
+            assert!(text.contains(word), "{word}: {text}");
+        }
+        assert_eq!(r["result"]["messages"][0]["role"], "user");
+
+        let r = rpc(
+            &ctx,
+            "prompts/get",
+            json!({"name": "explain_finding", "arguments": {"id": "finding:abc"}}),
+        )
+        .await;
+        let text = r["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            text.contains("finding:abc") && text.contains("neighbors"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn prompt_needs_its_argument() {
+        let (ctx, base) = ctx_with_finding().await;
+        for args in [json!({}), json!({"target": ""}), json!({"target": 3})] {
+            let r = rpc(
+                &ctx,
+                "prompts/get",
+                json!({"name": "triage", "arguments": args}),
+            )
+            .await;
+            assert_eq!(r["error"]["code"], json!(-32602), "{r}");
+            assert!(
+                r["error"]["message"].as_str().unwrap().contains("target"),
+                "{r}"
+            );
+        }
+        let r = rpc(&ctx, "prompts/get", json!({"name": "nope"})).await;
+        assert_eq!(r["error"]["code"], json!(-32602), "{r}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn capabilities_advertise_resources_and_prompts() {
+        let (ctx, base) = ctx_with_finding().await;
+        for r in [
+            rpc(&ctx, "initialize", json!({})).await,
+            rpc(&ctx, "server/discover", json!({})).await,
+        ] {
+            let caps = &r["result"]["capabilities"];
+            assert!(caps["tools"].is_object(), "{r}");
+            assert!(caps["resources"].is_object(), "{r}");
+            assert!(caps["prompts"].is_object(), "{r}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
