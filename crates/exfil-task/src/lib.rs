@@ -237,6 +237,10 @@ pub struct FileArtifacts {
     pub ast: Option<Ast>,
     /// Observables extracted from this file, if an extractor produced any.
     pub indicators: Option<Indicators>,
+    /// The tasks that failed on this file, each naming the task and the file.
+    /// A failed task contributes nothing; every other task still ran, so what
+    /// they found is kept.
+    pub errors: Vec<anyhow::Error>,
 }
 
 impl Pipeline {
@@ -330,8 +334,17 @@ impl Pipeline {
             );
             stat.calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let produced = produced
-                .map_err(|e| e.context(format!("task {:?} on {}", task.name(), path.display())))?;
+            let produced = match produced {
+                Ok(produced) => produced,
+                Err(e) => {
+                    out.errors.push(e.context(format!(
+                        "task {:?} on {}",
+                        task.name(),
+                        path.display()
+                    )));
+                    continue;
+                }
+            };
             match produced {
                 Artifact::Matches(mut m) => out.matches.append(&mut m),
                 Artifact::Files(mut f) => {
