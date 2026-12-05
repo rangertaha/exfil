@@ -24,6 +24,7 @@
 
 pub mod error;
 pub mod ops;
+pub mod output;
 pub mod tools;
 
 pub use ops::Ctx;
@@ -227,7 +228,13 @@ async fn call_tool(ctx: &Ctx, params: Option<&Value>) -> Result<Value, RpcError>
         Err(e) => return Ok(e.to_result()),
     };
     Ok(match tools::dispatch(ctx, name, &args).await {
-        Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
+        Ok(tools::ToolOutput::Text(text)) => {
+            json!({ "content": [{ "type": "text", "text": text }] })
+        }
+        Ok(tools::ToolOutput::Data(data)) => json!({
+            "content": [{ "type": "text", "text": data.to_string() }],
+            "structuredContent": data,
+        }),
         Err(e) => e.to_result(),
     })
 }
@@ -624,6 +631,62 @@ mod tests {
         assert_eq!(r["isError"], json!(true), "{resp}");
         assert_eq!(r["structuredContent"]["error"]["kind"], "invalid_argument");
         assert_eq!(r["structuredContent"]["error"]["field"], "path");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The id of the first stored finding, worst first.
+    async fn first_id(ctx: &Ctx) -> String {
+        let store = Store::open_findings(&ctx.store_dir).await.unwrap();
+        let id = store.search_stored("").await.unwrap()[0].id.clone();
+        drop(store);
+        id
+    }
+
+    /// Assert `structured` conforms to `tool`'s published `outputSchema`.
+    fn assert_conforms(tool: &str, structured: &Value) {
+        let defs = tools::definitions();
+        let schema = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == tool)
+            .unwrap()["outputSchema"]
+            .clone();
+        assert!(schema.is_object(), "{tool} has no outputSchema");
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let errors: Vec<String> = validator
+            .iter_errors(structured)
+            .map(|e| e.to_string())
+            .collect();
+        assert!(errors.is_empty(), "{tool}: {errors:?}\n{structured}");
+    }
+
+    #[tokio::test]
+    async fn get_is_typed_and_conforms() {
+        let (ctx, base) = ctx_with_finding().await;
+        let id = first_id(&ctx).await;
+        let r = call(&ctx, "get", json!({"id": id})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["id"], json!(id), "{r}");
+        assert_eq!(sc["record"]["rule"], "aws-key");
+        // Seeded through add_finding, so it reads as unredacted and is withheld.
+        assert_eq!(sc["record"]["snippet"], output::WITHHELD);
+        let text: Value =
+            serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(&text, sc);
+        assert_conforms("get", sc);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn missing_record_is_not_found_and_conforms() {
+        let (ctx, base) = ctx_with_finding().await;
+        let r = call(&ctx, "get", json!({"id": "finding:nope"})).await;
+        assert_eq!(
+            r["result"]["structuredContent"]["error"]["kind"], "not_found",
+            "{r}"
+        );
+        assert_conforms("get", &r["result"]["structuredContent"]);
         let _ = std::fs::remove_dir_all(&base);
     }
 

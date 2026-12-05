@@ -629,13 +629,17 @@ pub fn definitions() -> Value {
             if !required.is_empty() {
                 schema["required"] = json!(required);
             }
-            json!({
+            let mut def = json!({
                 "name": t.name,
                 "title": t.title,
                 "description": format!("{} {}", t.access.tag(), t.description),
                 "inputSchema": schema,
                 "annotations": annotations(t),
-            })
+            });
+            if let Some(out) = output_schema(t.name) {
+                def["outputSchema"] = out;
+            }
+            def
         })
         .collect();
     Value::Array(tools)
@@ -754,10 +758,45 @@ pub fn validate(tool: &str, args: &Value) -> Result<Value, ToolError> {
     Ok(Value::Object(out))
 }
 
-/// Run one named tool with its arguments.
+/// What a tool returns: typed data (sent as `structuredContent`, with the same
+/// JSON as text), or text for a tool not yet converted.
+#[derive(Debug)]
+pub enum ToolOutput {
+    /// Text, for a tool with no `outputSchema` yet.
+    Text(String),
+    /// Data conforming to the tool's `outputSchema`.
+    Data(Value),
+}
+
+/// A typed op's result as [`ToolOutput::Data`].
+fn data<T: serde::Serialize>(r: Result<T, ToolError>) -> Result<ToolOutput, ToolError> {
+    let value = serde_json::to_value(r?).map_err(|e| ToolError::from(anyhow::Error::from(e)))?;
+    Ok(ToolOutput::Data(value))
+}
+
+/// The `outputSchema` of a tool that returns typed data.
+pub fn output_schema(tool: &str) -> Option<Value> {
+    use crate::output::*;
+    Some(match tool {
+        "get" => schema_for::<GetResult>(),
+        _ => return None,
+    })
+}
+
+/// Run one named tool with its (validated) arguments.
 ///
-/// A bad `budget` is an `invalid_argument`; any other failure is `failed`.
-pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<String, ToolError> {
+/// A bad `budget` is an `invalid_argument`; any other failure of a text tool
+/// is `failed`. Typed tools raise their own kinds.
+pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<ToolOutput, ToolError> {
+    let str_arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
+    match name {
+        "get" => data(ops::get(ctx, str_arg("id")).await),
+        _ => text_tool(ctx, name, args).await,
+    }
+}
+
+/// A tool that still returns text.
+async fn text_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<ToolOutput, ToolError> {
     let budget = match args.get("budget").and_then(Value::as_str) {
         Some(raw) if !raw.is_empty() => Some(
             raw.parse::<exfil_engine::Budget>()
@@ -765,7 +804,7 @@ pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<String, Too
         ),
         _ => None,
     };
-    Ok(run(ctx, name, args, budget).await?)
+    Ok(ToolOutput::Text(run(ctx, name, args, budget).await?))
 }
 
 /// The tool itself.
@@ -788,7 +827,6 @@ async fn run(
         "search" => ops::search(ctx, &text("query")).await,
         "graph" => ops::graph(ctx, &text("query")).await,
         "neighbors" => ops::neighbors(ctx, &text("id")).await,
-        "get" => ops::get(ctx, &text("id")).await,
         "analyze" => ops::analyze(ctx, &text("query"), &text("format")).await,
         "stats" => ops::stats(ctx).await,
         "export" => ops::export(ctx).await,
