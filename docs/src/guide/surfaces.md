@@ -32,6 +32,8 @@ same scanners and into the same findings graph.
   binary content (compiled binaries, image layers, …); text-oriented scanners
   (regex, PII, IOC) skip it, since matching binary noise as text would just
   produce garbage findings.
+- **Photos** — EXIF metadata in JPEG, TIFF, HEIC, PNG, WebP and DNG files:
+  GPS location, camera owner or photographer, and serial numbers.
 - **Dependencies** — lockfiles (`package-lock.json`, `yarn.lock`,
   `pnpm-lock.yaml`, `poetry.lock`, `uv.lock`, `Pipfile.lock`,
   `requirements*.txt`, `Cargo.lock`, `go.mod`, `Gemfile.lock`,

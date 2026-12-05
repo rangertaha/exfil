@@ -61,6 +61,11 @@
 - **Binary-signature scanning** — YARA and ClamAV still match raw binary
   content directly; text-oriented scanners (regex, PII, IOC) skip binary
   files, since matching noise as text would only produce garbage findings.
+- **Photo metadata (EXIF)** — JPEG, TIFF, HEIC, PNG, WebP and DNG photos are
+  read for the metadata people share without meaning to: GPS coordinates
+  (`exif-gps-location`, shown only to about 11 km), the camera owner or
+  photographer (`exif-camera-owner`), and camera or lens serial numbers
+  (`exif-device-serial`), with names and serials masked.
 - **Plugin DAG orchestration** — plugins are tasks declaring the artifact kinds
   they consume/produce (`Bytes → Ast → Matches`, `Bytes → Files`); a
   topological scheduler wires them by dependency, so new analyzers slot in

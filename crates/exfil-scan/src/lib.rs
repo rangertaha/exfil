@@ -56,6 +56,7 @@ pub mod cim;
 pub mod clamav;
 pub mod container;
 pub mod dns;
+pub mod exif;
 pub mod expand;
 pub mod indicator;
 pub mod ioc;
@@ -76,6 +77,7 @@ pub mod yara;
 pub use ast::{AstExtractor, DangerousCallScanner};
 pub use builtin::builtin_rules;
 pub use clamav::ClamavScanner;
+pub use exif::ExifScanner;
 pub use expand::ArchiveExpander;
 pub use indicator::IndicatorExtractor;
 pub use ioc::HashIocScanner;
@@ -167,6 +169,7 @@ pub fn default_pipeline() -> Result<Pipeline> {
         Box::new(ScanTask(RegexScanner::new(builtin_rules())?)),
         Box::new(ScanTask(SupplyChainScanner)),
         Box::new(ScanTask(PiiScanner::new())),
+        Box::new(ScanTask(ExifScanner)),
         Box::new(ScanTask(LogScanner::new())),
         // Extract observables (emails, domains, IPs, URLs, hashes) for the graph
         // and for the checker plugins that consume them.
@@ -212,6 +215,7 @@ pub fn pipeline_with_rules(
         Box::new(ScanTask(yara)),
         Box::new(ScanTask(SupplyChainScanner)),
         Box::new(ScanTask(PiiScanner::new())),
+        Box::new(ScanTask(ExifScanner)),
         Box::new(ScanTask(LogScanner::new())),
         Box::new(IndicatorExtractor),
         Box::new(DomainTyposquatScanner::default()),

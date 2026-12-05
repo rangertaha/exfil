@@ -8,6 +8,12 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Photo metadata scanning: EXIF GPS location, camera owner or photographer,
+  and camera or lens serial numbers in JPEG, TIFF, HEIC, PNG, WebP and DNG
+  files (`exif-gps-location`, `exif-camera-owner`, `exif-device-serial`).
+
 ## [0.0.1] - 2026-08-05
 
 First tagged release.
