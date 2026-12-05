@@ -196,6 +196,9 @@ pub struct Pipeline {
     /// Per task (same order as `tasks`): time spent in `run` and calls.
     /// Atomics, because files are processed on several threads at once.
     stats: Vec<TaskStat>,
+    /// The snippet policy the pipeline's scanners were built with, so what
+    /// persists their findings can record whether snippets were redacted.
+    policy: exfil_core::SnippetPolicy,
 }
 
 #[derive(Default)]
@@ -248,7 +251,19 @@ impl Pipeline {
         Ok(Self {
             tasks: ordered,
             stats,
+            policy: exfil_core::SnippetPolicy::default(),
         })
+    }
+
+    /// Record the snippet policy this pipeline's scanners were built with.
+    pub fn with_policy(mut self, policy: exfil_core::SnippetPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// The snippet policy this pipeline's scanners were built with.
+    pub fn policy(&self) -> exfil_core::SnippetPolicy {
+        self.policy
     }
 
     /// Time spent per task since the pipeline was built, slowest first.

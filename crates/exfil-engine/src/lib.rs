@@ -388,6 +388,7 @@ async fn scan_streaming(
     events: Option<mpsc::Sender<ScanEvent>>,
     plan: &ScanPlan,
 ) -> Result<Summary> {
+    let redacted = pipeline.policy() == exfil_core::SnippetPolicy::Redact;
     if let Some(ev) = &events {
         let _ = ev.send(ScanEvent::Total(count_files(root, skip_dir, &plan.walk)));
     }
@@ -459,7 +460,7 @@ async fn scan_streaming(
     // walk that reports the same field.
     while let Ok(res) = rx.recv() {
         summary.candidates += 1;
-        persist_outcome(store, res, &mut summary, &mut hashes).await?;
+        persist_outcome(store, redacted, res, &mut summary, &mut hashes).await?;
     }
 
     store
@@ -542,6 +543,7 @@ async fn scan_ranked(
     events: Option<mpsc::Sender<ScanEvent>>,
     plan: &ScanPlan,
 ) -> Result<Summary> {
+    let redacted = pipeline.policy() == exfil_core::SnippetPolicy::Redact;
     let (index, ruleset_changed) = stat_index(store, plan).await;
     let host = gethostname::gethostname().to_string_lossy().into_owned();
     let started_at = SystemTime::now()
@@ -699,7 +701,7 @@ async fn scan_ranked(
     let mut attempted = 0u64;
     while let Ok(res) = rx.recv() {
         attempted += 1;
-        persist_outcome(store, res, &mut summary, &mut hashes).await?;
+        persist_outcome(store, redacted, res, &mut summary, &mut hashes).await?;
     }
     summary.skipped = total.saturating_sub(attempted);
 
@@ -735,6 +737,7 @@ fn is_changed(abs: &Path, md: Option<&std::fs::Metadata>, index: &ScanIndex) -> 
 /// streaming and ranked walks so both persist identically.
 async fn persist_outcome(
     store: &Store,
+    redacted: bool,
     outcome: WalkOutcome,
     summary: &mut Summary,
     hashes: &mut Vec<String>,
@@ -742,7 +745,7 @@ async fn persist_outcome(
     match outcome {
         WalkOutcome::Scanned(results) => {
             for fr in results {
-                persist_file_result(store, fr, summary, hashes).await?;
+                persist_file_result(store, redacted, fr, summary, hashes).await?;
             }
         }
         // One unchanged path can stand for several stored records (an archive
@@ -768,18 +771,20 @@ async fn persist_outcome(
 /// of the bug where an unchanged archive lost its contents.
 async fn persist_file_result(
     store: &Store,
+    redacted: bool,
     fr: FileResult,
     summary: &mut Summary,
     hashes: &mut Vec<String>,
 ) -> Result<()> {
     let started = std::time::Instant::now();
-    let r = persist_file_result_inner(store, fr, summary, hashes).await;
+    let r = persist_file_result_inner(store, redacted, fr, summary, hashes).await;
     summary.store_time += started.elapsed();
     r
 }
 
 async fn persist_file_result_inner(
     store: &Store,
+    redacted: bool,
     fr: FileResult,
     summary: &mut Summary,
     hashes: &mut Vec<String>,
@@ -811,6 +816,7 @@ async fn persist_file_result_inner(
             ast,
             indicators,
             contained_in: fr.contained_in.as_deref(),
+            redacted,
         })
         .await?;
     hashes.push(fr.meta.hash);
@@ -900,6 +906,7 @@ pub async fn scan_remote(
     store: &Store,
     events: Option<mpsc::Sender<ScanEvent>>,
 ) -> Result<Summary> {
+    let redacted = pipeline.policy() == exfil_core::SnippetPolicy::Redact;
     let host = fs.host().to_string();
     let started_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -993,7 +1000,7 @@ pub async fn scan_remote(
                     let _ = ev.send(ScanEvent::Match(m.clone()));
                 }
             }
-            persist_file_result(store, fr, &mut summary, &mut hashes).await?;
+            persist_file_result(store, redacted, fr, &mut summary, &mut hashes).await?;
         }
         if let Some(ev) = &events {
             let _ = ev.send(ScanEvent::FileDone);
@@ -1262,6 +1269,32 @@ mod tests {
     /// rescan, and every unchanged file keeps its stat fast-path — so the new
     /// rules never see them. The fingerprint is what makes the next scan
     /// distrust "unchanged".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn findings_record_the_pipelines_snippet_policy() {
+        use exfil_core::SnippetPolicy;
+        for (policy, redacted) in [
+            (SnippetPolicy::Redact, true),
+            (SnippetPolicy::ShowSecrets, false),
+        ] {
+            let (store_dir, tree) = ranked_tree(&format!("policy-{redacted}"), 1);
+            let pipeline = default_pipeline().unwrap().with_policy(policy);
+            let store = Store::open_findings(&store_dir).await.unwrap();
+            scan_with_plan(
+                &tree,
+                &pipeline,
+                &store,
+                Some(&store_dir),
+                None,
+                &ScanPlan::default(),
+            )
+            .await
+            .unwrap();
+            let rows = store.search_stored("").await.unwrap();
+            assert!(!rows.is_empty());
+            assert!(rows.iter().all(|r| r.redacted == redacted), "{policy:?}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_changed_ruleset_bypasses_the_stat_fast_path() {
         let (store_dir, tree) = ranked_tree("ruleset", 4);
