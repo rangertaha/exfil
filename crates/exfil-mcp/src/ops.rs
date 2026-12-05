@@ -24,6 +24,9 @@ use exfil_remote::target::{self, Options, Target};
 use exfil_report::{reporter_for, Analysis};
 use exfil_store::Store;
 
+use crate::error::{ErrorKind, ToolError};
+use crate::output::{withhold_value, GetResult};
+
 /// Where the server's stores live: everything an operation needs to find the
 /// findings store, the catalog, and the config that shapes both.
 #[derive(Debug, Clone)]
@@ -74,12 +77,23 @@ pub async fn graph(ctx: &Ctx, query: &str) -> Result<String> {
 
 /// Everything connected to a node by any edge.
 pub async fn neighbors(ctx: &Ctx, id: &str) -> Result<String> {
-    json(ctx.findings().await?.neighbors(id).await?)
+    withheld_json(ctx.findings().await?.neighbors(id).await?)
 }
 
-/// One record by `table:key`.
-pub async fn get(ctx: &Ctx, id: &str) -> Result<String> {
-    json(ctx.findings().await?.get_record(id).await?)
+/// One record by `table:key`, with an unredacted snippet withheld.
+pub async fn get(ctx: &Ctx, id: &str) -> std::result::Result<GetResult, ToolError> {
+    let store = ctx.findings().await?;
+    let Some(mut record) = store.get_record(id).await? else {
+        return Err(ToolError::new(
+            ErrorKind::NotFound,
+            format!("no record {id}"),
+        ));
+    };
+    withhold_value(&mut record);
+    Ok(GetResult {
+        id: id.to_string(),
+        record,
+    })
 }
 
 /// Render a report over the findings graph in any supported format.
@@ -118,7 +132,7 @@ pub async fn stats(ctx: &Ctx) -> Result<String> {
 
 /// The whole graph as a portable JSON snapshot.
 pub async fn export(ctx: &Ctx) -> Result<String> {
-    json(ctx.findings().await?.export_snapshot().await?)
+    withheld_json(ctx.findings().await?.export_snapshot().await?)
 }
 
 // ── Reading the catalog and config ───────────────────────────────────────────
@@ -870,4 +884,11 @@ pub fn clean(ctx: &Ctx) -> Result<String> {
 /// Pretty-print any serializable result as JSON text.
 fn json<T: serde::Serialize>(value: T) -> Result<String> {
     Ok(serde_json::to_string_pretty(&value)?)
+}
+
+/// [`json`], with every unredacted finding snippet withheld.
+fn withheld_json<T: serde::Serialize>(value: T) -> Result<String> {
+    let mut value = serde_json::to_value(value)?;
+    withhold_value(&mut value);
+    json(value)
 }
