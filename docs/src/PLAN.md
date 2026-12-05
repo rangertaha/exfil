@@ -313,6 +313,30 @@ release.
 - **Major dependency upgrades** — `zip` 2 → 9 and `surrealdb` 2 → 3 (the bulk
   of the remaining Dependabot advisories); the compatible updates are on
   `chore/deps`, not yet pushed.
+- **IaC and config misconfiguration** — Dockerfile, Kubernetes, Terraform,
+  CloudFormation and Helm checks, the largest gap against Trivy and Snyk.
+  Trivy's checks are Rego policies; `regorus` (Microsoft, pure Rust) can
+  evaluate Rego in-process. Checkov and KICS publish comparable rule sets.
+- **License detection** — identify each dependency's and file's license with
+  `askalono` (pure Rust, SPDX license list), for license findings and an
+  allow/deny policy.
+- **SBOM output** — CycloneDX and SPDX reports of the packages a scan found.
+- **Sigma rules** — detection rules for logs, run by the log scanner.
+- **Nuclei templates** — YAML web and network vulnerability checks, for the
+  crawl and TCP targets.
+- **capa rules (Mandiant)** — what a binary can do ("encrypts files",
+  "injects into processes"), for executables in trees and images.
+- **Semgrep rules** — code patterns for the AST and taint scanners; check
+  each rule set's license before shipping it.
+- **Suricata/Snort rules** — network signatures, mainly for packet captures.
+- **Neo23x0 signature-base** — free YARA rules plus filename and hash IOCs,
+  as a dataset source.
+- **abuse.ch feeds** — MalwareBazaar file hashes, URLhaus URLs and ThreatFox
+  IOCs, for the hash and network IOC scanners.
+- **Fuzzy hashing** — TLSH or ssdeep (both have Rust crates), to flag files
+  similar to known malware when the exact hash differs.
+- **XMP photo metadata** — the EXIF scanner does not read XMP yet (editing
+  software, document IDs, creator names).
 
 ## Resolved
 
