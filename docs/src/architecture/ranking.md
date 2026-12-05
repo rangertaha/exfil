@@ -35,11 +35,10 @@ That's a labelled corpus. No new scanning, no hand-labelling:
 `Store::training_paths()` returns exactly that: every recorded file's path,
 paired with whether any finding was ever attached to it.
 
-> **Caveat worth knowing.** `file` records are keyed by content hash, so files
-> with *identical content* collapse to a single record with one arbitrary path.
-> Training samples are therefore distinct **contents**, not distinct paths. Real
-> trees are mostly unique so this is survivable, but duplicated content
-> (vendored libraries, repeated headers) contributes once rather than many times.
+> **Worth knowing.** `file` records are keyed by path and content, so a file
+> with the same content as another is its own record and its own training
+> sample: duplicated content (vendored libraries, repeated headers) contributes
+> once per copy.
 
 ---
 

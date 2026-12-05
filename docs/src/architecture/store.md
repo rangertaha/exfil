@@ -58,8 +58,8 @@ forward automatically.
 
 | Table | Holds | Identified by |
 |-------|-------|---------------|
-| `file` | `FileMeta` — path, ownership, size, hash | **blake3 content hash** |
-| `ast` | `{ lang, symbols }` | the file's content hash |
+| `file` | `FileMeta` — path, ownership, size, hash | **blake3 of path + content** |
+| `ast` | `{ lang, symbols }` | the file's record id |
 | `finding` | `Match` — rule, location, snippet, severity | random id |
 | `scan` | `ScanRecord` — root, host, timestamp, counts | random id |
 | `dataset` | `{ name, rule count }` | dataset name |
@@ -110,8 +110,8 @@ Consequences that ripple through the whole design:
   disk; if they're identical, they're the same node.
 - **Rescans are safe.** Editing a file changes its bytes, so it gets a *new* id;
   the old content's record lingers (orphaned) until [gc](#gc). This is why
-  findings are keyed by content hash and replaced per-hash, never duplicated.
-- **Portable, diffable snapshots.** Two machines scanning the same file produce the
+  findings hang off the file's record and are replaced per record, never duplicated.
+- **Portable, diffable snapshots.** Two machines scanning the same file at the same path produce the
   same ids, so an [exported snapshot](#7-export) diffs cleanly.
 
 Rules are addressed the same way — `rule_id`
