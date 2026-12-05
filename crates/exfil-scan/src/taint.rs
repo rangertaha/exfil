@@ -156,6 +156,8 @@ impl TaintScanner {
                     severity: Some(Severity::Critical),
                     cwe: Some(sink.cwe.into()),
                     cve: None,
+                    known_exploited: None,
+                    epss: None,
                 });
             }
         }

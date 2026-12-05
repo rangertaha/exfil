@@ -99,6 +99,8 @@ mod tests {
             severity: Some(Severity::High),
             cwe: None,
             cve: None,
+            known_exploited: None,
+            epss: None,
         }
     }
 

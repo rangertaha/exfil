@@ -567,6 +567,8 @@ mod tests {
                     severity: Some(exfil_core::Severity::Info),
                     cwe: None,
                     cve: None,
+                    known_exploited: None,
+                    epss: None,
                 };
                 store.add_finding(&m, &hash).await.unwrap();
             }

@@ -65,6 +65,8 @@ pub fn check_domain(domain: &str, path: &str) -> Option<Match> {
         severity: Some(Severity::Medium),
         cwe: Some("CWE-918".into()),
         cve: None,
+        known_exploited: None,
+        epss: None,
     })
 }
 

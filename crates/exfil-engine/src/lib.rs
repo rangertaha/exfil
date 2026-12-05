@@ -1776,6 +1776,8 @@ mod tests {
                 severity: Some(exfil_core::Severity::High),
                 cwe: None,
                 cve: Some("CVE-1".into()),
+                known_exploited: None,
+                epss: None,
             },
         )];
         scan_remote(&fs, "", &pipeline, &store, None).await.unwrap();

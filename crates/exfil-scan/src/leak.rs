@@ -70,6 +70,8 @@ impl LeakScanner {
                     severity: Some(Severity::High),
                     cwe: Some("CWE-359".into()),
                     cve: None,
+                    known_exploited: None,
+                    epss: None,
                 });
             }
         }

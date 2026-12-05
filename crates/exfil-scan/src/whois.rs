@@ -135,6 +135,8 @@ pub fn check(whois: &str, domain: &str, today: i64, recent_days: i64, path: &str
         severity: Some(Severity::Medium),
         cwe: Some("CWE-1007".into()),
         cve: None,
+        known_exploited: None,
+        epss: None,
     })
 }
 

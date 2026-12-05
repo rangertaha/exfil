@@ -149,6 +149,32 @@ pub struct Match {
     /// CVE inherited from the rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cve: Option<String>,
+    /// CISA KEV's entry for this finding's CVE, when it is known to be
+    /// exploited. Recorded at scan time by the vulnerability scanner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_exploited: Option<KnownExploited>,
+    /// FIRST EPSS's score for this finding's CVE, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epss: Option<EpssScore>,
+}
+
+/// A CVE's entry in CISA's Known Exploited Vulnerabilities catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownExploited {
+    /// When CISA added it (`YYYY-MM-DD`).
+    pub since: String,
+    /// Whether it is known to be used in ransomware campaigns.
+    pub ransomware: bool,
+}
+
+/// A CVE's EPSS score: the probability of exploitation in the next 30 days,
+/// and where it ranks among all scored CVEs.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EpssScore {
+    /// Probability, 0 to 1.
+    pub score: f32,
+    /// Percentile, 0 to 1.
+    pub percentile: f32,
 }
 
 /// Whether a snippet may carry the matched value in the clear.
@@ -494,6 +520,17 @@ mod snippet_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_match_json_without_the_fields_still_reads() {
+        let m: Match = serde_json::from_value(serde_json::json!({
+            "rule": "r", "path": "p", "line": 1, "col": 1, "snippet": "s"
+        }))
+        .unwrap();
+        assert!(m.known_exploited.is_none() && m.epss.is_none());
+        let back = serde_json::to_value(&m).unwrap();
+        assert!(back.get("known_exploited").is_none() && back.get("epss").is_none());
+    }
 
     #[test]
     fn severity_weights_are_ordered() {

@@ -251,6 +251,8 @@ mod tests {
             severity: Some(sev),
             cwe: None,
             cve: None,
+            known_exploited: None,
+            epss: None,
         }
     }
 
@@ -327,6 +329,8 @@ mod dump {
                 }),
                 cwe: None,
                 cve: None,
+                known_exploited: None,
+                epss: None,
             })
             .collect();
         let a = Analysis {

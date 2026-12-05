@@ -112,6 +112,8 @@ impl NetworkIocScanner {
                 severity: Some(meta.severity),
                 cwe: Some(meta.cwe.clone()),
                 cve: None,
+                known_exploited: None,
+                epss: None,
             });
         };
         for d in &ind.domains {

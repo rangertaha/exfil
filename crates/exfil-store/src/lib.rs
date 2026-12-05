@@ -1835,6 +1835,8 @@ mod tests {
             severity: Some(exfil_core::Severity::High),
             cwe: Some("CWE-798".into()),
             cve: None,
+            known_exploited: None,
+            epss: None,
         }
     }
 

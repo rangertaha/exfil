@@ -396,6 +396,8 @@ mod tests {
             severity: None,
             cwe: None,
             cve: None,
+            known_exploited: None,
+            epss: None,
         }
     }
 

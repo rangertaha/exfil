@@ -107,6 +107,8 @@ impl Scanner for YaraScanner {
                 severity,
                 cwe,
                 cve: None,
+                known_exploited: None,
+                epss: None,
             });
         }
         Ok(matches)

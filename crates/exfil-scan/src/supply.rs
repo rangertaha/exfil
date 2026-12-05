@@ -184,6 +184,8 @@ impl SupplyChainScanner {
             severity: Some(ind.severity),
             cwe: Some(ind.cwe.to_string()),
             cve: None,
+            known_exploited: None,
+            epss: None,
         }
     }
 

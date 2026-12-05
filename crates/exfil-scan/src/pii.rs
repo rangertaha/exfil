@@ -140,6 +140,8 @@ impl Scanner for PiiScanner {
                     severity: Some(p.severity),
                     cwe: Some(p.cwe.into()),
                     cve: None,
+                    known_exploited: None,
+                    epss: None,
                 });
             }
         }

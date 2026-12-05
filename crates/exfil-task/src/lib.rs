@@ -424,6 +424,8 @@ mod tests {
                     severity: None,
                     cwe: None,
                     cve: None,
+                    known_exploited: None,
+                    epss: None,
                 }])),
                 _ => Ok(Artifact::Bytes(vec![])),
             }
@@ -617,6 +619,8 @@ mod tests {
                         severity: None,
                         cwe: None,
                         cve: None,
+                        known_exploited: None,
+                        epss: None,
                     }])
                 },
                 applies: true,
@@ -635,6 +639,8 @@ mod tests {
                         severity: None,
                         cwe: None,
                         cve: None,
+                        known_exploited: None,
+                        epss: None,
                     }])
                 },
                 applies: true,
