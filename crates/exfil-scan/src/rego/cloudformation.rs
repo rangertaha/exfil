@@ -31,6 +31,14 @@ use yaml_serde::Value as Yaml;
 /// template (not valid YAML/JSON, or without a `Resources` map that looks
 /// like CloudFormation).
 pub fn input(text: &str) -> Option<Json> {
+    // Every template has a `Resources` section, so a file without that word
+    // cannot be one: skip the full YAML/JSON parse for it. This runs on every
+    // `.yaml` and `.json` file a scan meets (a Kubernetes manifest, a lockfile,
+    // any data file), so the cheap check earns its place — on a 2.5 MB non-CFN
+    // JSON it is the difference between ~1 ms and ~290 ms.
+    if !text.contains("Resources") {
+        return None;
+    }
     let yaml: Yaml = yaml_serde::from_str(text).ok()?;
     let mut value = convert(&yaml);
     if !is_cloudformation(&value) {
