@@ -691,7 +691,10 @@ fn sink_for(name: &str) -> Option<Sink> {
             "CWE-78",
             "shell command execution",
         )),
-        (_, "popen" | "Popen" | "check_output" | "check_call") => Some(sink(
+        // `run` and `call` are too common a name alone; under `subprocess.`
+        // they are the everyday way to start a process.
+        ("subprocess.run" | "subprocess.call", _)
+        | (_, "popen" | "Popen" | "check_output" | "check_call") => Some(sink(
             "ast-subprocess",
             Severity::Medium,
             "CWE-78",
@@ -845,6 +848,13 @@ mod tests {
         // Even gibberish parses (tree-sitter is error-tolerant); no sinks.
         let m = findings("m.py", ")(*&^%$ not python @@@");
         assert!(m.is_empty());
+    }
+
+    #[test]
+    fn subprocess_run_and_call_are_flagged() {
+        let m = findings("m.py", "subprocess.run(cmd)\nsubprocess.call(cmd)\n");
+        let n = m.iter().filter(|x| x.rule == "ast-subprocess").count();
+        assert_eq!(n, 2, "{m:?}");
     }
 
     #[test]

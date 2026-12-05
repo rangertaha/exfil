@@ -122,6 +122,12 @@ impl Scanner for HashIocScanner {
         "ioc-hash"
     }
 
+    /// A whole-file hash is as meaningful for a binary as for text, and the
+    /// files hash IOCs name are mostly binaries.
+    fn binary_safe(&self) -> bool {
+        true
+    }
+
     fn applies(&self, _path: &Path) -> bool {
         // Skip hashing entirely when no hash IOCs are loaded.
         !self.algos.is_empty()
@@ -166,6 +172,27 @@ mod tests {
             cwe: Some("CWE-506".into()),
             cve: None,
         }
+    }
+
+    /// Malware is binary: a hash IOC must match a file the engine only hands
+    /// to binary-safe tasks.
+    #[test]
+    fn hash_iocs_match_binary_files() {
+        use sha2::{Digest, Sha256};
+        let bin = b"\x7fELF\x00\x01\x02 payload".to_vec();
+        let hash = hex::encode(Sha256::digest(&bin));
+        let rules = vec![hash_rule("evil-bin", &format!("sha256:{hash}"))];
+        let (pipeline, _) =
+            crate::pipeline_with_rules(rules, "", "", exfil_core::SnippetPolicy::Redact, None)
+                .unwrap();
+        let out = pipeline
+            .run_file_binary_only(std::path::Path::new("evil.bin"), bin)
+            .unwrap();
+        assert!(
+            out.matches.iter().any(|m| m.rule == "evil-bin"),
+            "{:?}",
+            out.matches
+        );
     }
 
     #[test]

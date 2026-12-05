@@ -385,9 +385,30 @@ fn gem_of(v: &str) -> Option<Vec<GemSeg>> {
     Some(segs)
 }
 
+/// `Gem::Version#canonical_segments`: the release part (before the first
+/// string segment) and the prerelease part, each without trailing zeros, so
+/// `3.0.0.rc1` and `3.0.rc1` are the same version.
+fn gem_canonical(v: &[GemSeg]) -> Vec<GemSeg> {
+    let split = v
+        .iter()
+        .position(|s| matches!(s, GemSeg::Str(_)))
+        .unwrap_or(v.len());
+    let trim = |part: &[GemSeg]| {
+        let keep = part
+            .iter()
+            .rposition(|s| !matches!(s, GemSeg::Num(0)))
+            .map_or(0, |i| i + 1);
+        part[..keep].to_vec()
+    };
+    let mut out = trim(&v[..split]);
+    out.extend(trim(&v[split..]));
+    out
+}
+
 /// `Gem::Version#<=>`: missing segments count as 0, and a string segment
 /// (a prerelease marker) sorts before any number.
 fn compare_gem(a: &[GemSeg], b: &[GemSeg]) -> Ordering {
+    let (a, b) = (gem_canonical(a), gem_canonical(b));
     let zero = GemSeg::Num(0);
     for i in 0..a.len().max(b.len()) {
         let (x, y) = (a.get(i).unwrap_or(&zero), b.get(i).unwrap_or(&zero));
@@ -504,6 +525,14 @@ mod tests {
         );
         assert_eq!(cmp(Ecosystem::RubyGems, "1.0", "1.0.0"), Some(Equal));
         assert_eq!(cmp(Ecosystem::RubyGems, "0", "0.0.1"), Some(Less));
+        // Ruby compares canonical segments: trailing zeros drop from the
+        // release part before a prerelease is compared.
+        assert_eq!(cmp(Ecosystem::RubyGems, "3.0.0.rc1", "3.0.rc2"), Some(Less));
+        assert_eq!(
+            cmp(Ecosystem::RubyGems, "3.0.rc1", "3.0.0.rc1"),
+            Some(Equal)
+        );
+        assert_eq!(cmp(Ecosystem::RubyGems, "1.0.a.0", "1.0.a"), Some(Equal));
     }
 
     #[test]

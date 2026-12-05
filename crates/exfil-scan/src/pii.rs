@@ -37,6 +37,9 @@ struct Pattern {
     validate: Option<fn(&str) -> bool>,
     severity: Severity,
     cwe: &'static str,
+    /// For a match `validate` rejects, the byte range of a part of it that
+    /// passes, if any: a card number with other digits run up against it.
+    window: Option<fn(&str) -> Option<(usize, usize)>>,
 }
 
 /// Flags personally identifiable information (PII) in text content.
@@ -61,6 +64,7 @@ impl PiiScanner {
                 label: "email address",
                 re: Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}").unwrap(),
                 validate: None,
+                window: None,
                 severity: Severity::Medium,
                 cwe: "CWE-359",
             },
@@ -69,6 +73,7 @@ impl PiiScanner {
                 label: "US SSN",
                 re: Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").unwrap(),
                 validate: Some(ssn_valid),
+                window: None,
                 severity: Severity::High,
                 cwe: "CWE-359",
             },
@@ -78,6 +83,7 @@ impl PiiScanner {
                 // 13–19 digits, optionally single-space/dash separated.
                 re: Regex::new(r"\b\d(?:[ \-]?\d){12,18}\b").unwrap(),
                 validate: Some(luhn_valid),
+                window: Some(card_window),
                 severity: Severity::High,
                 cwe: "CWE-359",
             },
@@ -87,6 +93,7 @@ impl PiiScanner {
                 label: "phone number",
                 re: Regex::new(r"\b(?:\+?1[ .\-])?\(?\d{3}\)?[ .\-]\d{3}[ .\-]\d{4}\b").unwrap(),
                 validate: None,
+                window: None,
                 severity: Severity::Low,
                 cwe: "CWE-359",
             },
@@ -95,6 +102,7 @@ impl PiiScanner {
                 label: "IBAN",
                 re: Regex::new(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b").unwrap(),
                 validate: Some(iban_valid),
+                window: None,
                 severity: Severity::Medium,
                 cwe: "CWE-359",
             },
@@ -118,10 +126,14 @@ impl Scanner for PiiScanner {
         let mut matches = Vec::new();
 
         for p in &self.patterns {
-            for hit in crate::text::hits(&text, &p.re) {
+            for mut hit in crate::text::hits(&text, &p.re) {
                 if let Some(check) = p.validate {
                     if !check(hit.text) {
-                        continue;
+                        let Some((from, to)) = p.window.and_then(|w| w(hit.text)) else {
+                            continue;
+                        };
+                        hit.col += hit.text[..from].chars().count() as u32;
+                        hit.text = &hit.text[from..to];
                     }
                 }
                 matches.push(Match {
@@ -171,6 +183,45 @@ fn mask_card(raw: &str) -> Option<String> {
 
 /// Luhn checksum over the digits of `raw` (ignoring spaces/dashes). Valid card
 /// numbers are 13–19 digits and satisfy Luhn.
+/// The longest run of whole digit groups inside `raw` that is a Luhn-valid
+/// card number, as a byte range: the regex is greedy, so a CVV or expiry after
+/// the card, or a reference number before it, joins the match and fails Luhn
+/// as a whole. Earliest wins among runs of equal length.
+fn card_window(raw: &str) -> Option<(usize, usize)> {
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut start = None;
+    for (i, c) in raw.char_indices() {
+        match (c.is_ascii_digit(), start) {
+            (true, None) => start = Some(i),
+            (false, Some(st)) => {
+                groups.push((st, i));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(st) = start {
+        groups.push((st, raw.len()));
+    }
+    let mut best: Option<(usize, usize, usize)> = None;
+    for i in 0..groups.len() {
+        for j in i..groups.len() {
+            let (from, to) = (groups[i].0, groups[j].1);
+            let digits = raw[from..to].chars().filter(char::is_ascii_digit).count();
+            if digits > 19 {
+                break;
+            }
+            if (i, j) != (0, groups.len() - 1)
+                && luhn_valid(&raw[from..to])
+                && best.is_none_or(|(n, _, _)| digits > n)
+            {
+                best = Some((digits, from, to));
+            }
+        }
+    }
+    best.map(|(_, from, to)| (from, to))
+}
+
 fn luhn_valid(raw: &str) -> bool {
     let ds: Vec<u32> = raw.chars().filter_map(|c| c.to_digit(10)).collect();
     if ds.len() < 13 || ds.len() > 19 {
@@ -250,6 +301,26 @@ mod tests {
 
     fn rules(m: &[Match]) -> Vec<&str> {
         m.iter().map(|x| x.rule.as_str()).collect()
+    }
+
+    /// A card number is found when other digits sit next to it: a CVV or an
+    /// expiry after it, a reference number before it. Its column is the
+    /// card's own.
+    #[test]
+    fn a_card_next_to_other_digits_is_found() {
+        for (src, col) in [
+            ("4111 1111 1111 1111 123", 1),
+            ("4111-1111-1111-1111 12 25", 1),
+            ("ref 99 4111 1111 1111 1111", 8),
+        ] {
+            let m: Vec<_> = scan(src)
+                .into_iter()
+                .filter(|m| m.rule == "pii-credit-card")
+                .collect();
+            assert_eq!(m.len(), 1, "{src}: {m:?}");
+            assert_eq!(m[0].col, col, "{src}");
+            assert!(m[0].snippet.ends_with("1111"), "{src}: {}", m[0].snippet);
+        }
     }
 
     /// `\d` matches any Unicode digit; a 3-byte one across the IBAN's fourth

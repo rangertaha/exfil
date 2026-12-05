@@ -161,7 +161,9 @@ impl crate::Scanner for ClamavScanner {
         // Literal body signatures.
         if let Some(ac) = &self.body {
             let mut seen = std::collections::HashSet::new();
-            for m in ac.find_iter(content) {
+            // Overlapping: a short signature must not hide a longer one that
+            // shares its bytes (a bare `MZ` and a specific PE stub).
+            for m in ac.find_overlapping_iter(content) {
                 if seen.insert(m.pattern().as_usize()) {
                     matches.push(finding(&self.body_names[m.pattern()], "body"));
                 }
@@ -245,6 +247,21 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A short signature must not hide a longer one that overlaps it.
+    #[test]
+    fn overlapping_body_signatures_all_match() {
+        let (s, _) = ClamavScanner::from_signatures("Short:0:*:4d5a\nLong:0:*:4d5a90000300\n");
+        let m = s
+            .scan(
+                std::path::Path::new("a.exe"),
+                b"\x4d\x5a\x90\x00\x03\x00 rest",
+            )
+            .unwrap();
+        let names: Vec<&str> = m.iter().map(|m| m.rule.as_str()).collect();
+        assert!(names.iter().any(|n| n.contains("Long")), "{names:?}");
+        assert!(names.iter().any(|n| n.contains("Short")), "{names:?}");
+    }
     use crate::Scanner;
 
     /// Real hash databases add a fourth "functionality level" field
