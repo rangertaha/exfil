@@ -1035,6 +1035,101 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn runs_are_typed() {
+        let (ctx, base) = ctx_with_finding().await;
+        let tree = base.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("notes.txt"), "nothing here\n").unwrap();
+        let r = call(
+            &ctx,
+            "scan",
+            json!({"target": tree.to_str().unwrap(), "name": "r1"}),
+        )
+        .await;
+        assert!(r["result"]["structuredContent"]["run"].is_string(), "{r}");
+
+        let r = call(&ctx, "run_list", json!({})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert!(
+            sc["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x["name"] == "r1"),
+            "{r}"
+        );
+        assert_conforms("run_list", sc);
+
+        let r = call(&ctx, "run_get", json!({"name": "r1"})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["name"], "r1", "{r}");
+        assert_conforms("run_get", sc);
+
+        let r = call(&ctx, "run_get", json!({"name": "nope"})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["error"]["kind"], "not_found", "{r}");
+        assert_conforms("run_get", sc);
+
+        let r = call(&ctx, "run_remove", json!({"name": "r1"})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["changed"], json!(true), "{r}");
+        assert_eq!(sc["removed"], json!(1), "{r}");
+        assert_conforms("run_remove", sc);
+        let r = call(&ctx, "run_remove", json!({"name": "r1"})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["changed"], json!(false), "{r}");
+        assert!(r["result"].get("isError").is_none(), "{r}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn model_tools_say_not_ready_without_data() {
+        let (ctx, base) = ctx_with_finding().await;
+        // One file, and it carries a finding: one class only.
+        let r = call(&ctx, "train", json!({})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["error"]["kind"], "not_ready", "{r}");
+        assert!(
+            sc["error"]["hint"].as_str().is_some_and(|h| !h.is_empty()),
+            "{r}"
+        );
+        assert_conforms("train", sc);
+
+        let r = call(&ctx, "model_eval", json!({})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["error"]["kind"], "not_ready", "{r}");
+        assert_conforms("model_eval", sc);
+
+        // The catalog is the user's own and may hold a model: either answer
+        // must conform, and the missing-model error is pinned below.
+        for (tool, args) in [
+            ("model_get", json!({})),
+            ("model_score", json!({"path": "a/b.env"})),
+        ] {
+            let r = call(&ctx, tool, args).await;
+            assert_conforms(tool, &r["result"]["structuredContent"]);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn no_model_names_train() {
+        let e = ops::no_model();
+        assert_eq!(e.kind, error::ErrorKind::NotReady);
+        assert_eq!(e.hint.as_deref(), Some("call train first"));
+    }
+
+    #[tokio::test]
+    async fn model_list_is_a_typed_list() {
+        let (ctx, base) = ctx_with_finding().await;
+        let r = call(&ctx, "model_list", json!({})).await;
+        let sc = &r["result"]["structuredContent"];
+        assert!(sc["models"].is_array(), "{r}");
+        assert_conforms("model_list", sc);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[tokio::test]
     async fn read_only_tools_over_the_wider_surface() {
         let (ctx, base) = ctx_with_finding().await;

@@ -27,10 +27,12 @@ use exfil_store::Store;
 use crate::error::{ErrorKind, ToolError};
 use crate::output::{
     decode_cursor, encode_cursor, mask_secrets, severity_word, withheld_snippet, withhold_value,
-    AnalyzeResult, BySeverity, ConfigResult, Coverage, CweResult, DatasetOut, DatasetsResult,
-    ExportResult, FeedOut, FeedsResult, Finding, GetResult, GraphResult, NeighborOut,
-    NeighborsResult, PluginSettingsResult, RuleOut, RulesResult, ScanResult, SearchResult,
-    SettingOut, SourceOut, SourcesResult, StatsResult, Warning,
+    AnalyzeResult, BySeverity, ComponentOut, ConfigResult, Coverage, CweResult, DatasetOut,
+    DatasetsResult, EvalPointOut, EvalResult, ExportResult, FeedOut, FeedsResult, Finding,
+    GetResult, GraphResult, ModelResult, ModelsResult, NeighborOut, NeighborsResult,
+    PluginSettingsResult, RemoveResult, RuleOut, RulesResult, RunOut, RunsResult, ScanResult,
+    ScoreResult, SearchResult, SettingOut, SourceOut, SourcesResult, StatsResult, TrainResult,
+    Warning,
 };
 use serde_json::Value;
 
@@ -550,11 +552,29 @@ async fn load_model(ctx: &Ctx) -> Option<exfil_model::StoredScorer> {
 
 // ── The path model ───────────────────────────────────────────────────────────
 
+/// The `not_ready` error for a tool that needs a trained model.
+pub fn no_model() -> ToolError {
+    ToolError::new(ErrorKind::NotReady, "no trained model").with_hint("call train first")
+}
+
+/// The `not_ready` error for a tool that needs scanned files.
+fn nothing_scanned(what: &str) -> ToolError {
+    ToolError::new(
+        ErrorKind::NotReady,
+        format!("nothing to {what}: no scanned files"),
+    )
+    .with_hint("call scan first")
+}
+
 /// Train the path model on the scans already in the store.
-pub async fn model_train(ctx: &Ctx, states: usize, iterations: usize) -> Result<String> {
+pub async fn model_train(
+    ctx: &Ctx,
+    states: usize,
+    iterations: usize,
+) -> std::result::Result<TrainResult, ToolError> {
     let samples = ctx.findings().await?.training_paths().await?;
     if samples.is_empty() {
-        return Ok("nothing to train on — run a scan first".into());
+        return Err(nothing_scanned("train on"));
     }
     // A classifier needs both classes: all-positive is as unlearnable as
     // all-negative, since one chain would be fitted on nothing.
@@ -566,11 +586,15 @@ pub async fn model_train(ctx: &Ctx, states: usize, iterations: usize) -> Result<
         } else {
             "every one carries a finding"
         };
-        return Ok(format!(
-            "{} file(s) recorded but {which} — a model needs examples of both to \
-             tell them apart",
-            samples.len()
-        ));
+        return Err(ToolError::new(
+            ErrorKind::NotReady,
+            format!(
+                "{} file(s) recorded but {which}: a model needs examples of both to \
+                 tell them apart",
+                samples.len()
+            ),
+        )
+        .with_hint("scan a target that has findings and files without them"));
     }
     let cfg = exfil_model::TrainConfig {
         states: states.max(1),
@@ -581,53 +605,69 @@ pub async fn model_train(ctx: &Ctx, states: usize, iterations: usize) -> Result<
     let model = exfil_model::train(&samples, &cfg);
     ctx.catalog()
         .await?
-        .upsert_path_model("default", &serde_json::to_value(&model)?)
+        .upsert_path_model(
+            "default",
+            &serde_json::to_value(&model).map_err(anyhow::Error::from)?,
+        )
         .await?;
-    Ok(format!(
-        "trained on {} path(s), {positives} with findings ({:.1}% base rate): \
-         {} states/chain, {} tokens",
-        samples.len(),
-        100.0 * positives as f64 / samples.len() as f64,
-        model.states(),
-        model.vocab.len(),
-    ))
+    let base_rate = positives as f64 / samples.len() as f64;
+    Ok(TrainResult {
+        changed: true,
+        samples: samples.len() as u64,
+        positives: positives as u64,
+        base_rate,
+        states: model.states() as u64,
+        tokens: model.vocab.len() as u64,
+        message: format!(
+            "trained on {} path(s), {positives} with findings ({:.1}% base rate): \
+             {} states/chain, {} tokens",
+            samples.len(),
+            100.0 * base_rate,
+            model.states(),
+            model.vocab.len(),
+        ),
+    })
 }
 
 /// Score one path under the trained model, with the per-component evidence.
-pub async fn model_score(ctx: &Ctx, path: &str) -> Result<String> {
-    let Some(stored) = load_model(ctx).await else {
-        return Ok("no trained model — run the `train` tool first".into());
-    };
+pub async fn model_score(ctx: &Ctx, path: &str) -> std::result::Result<ScoreResult, ToolError> {
+    let stored = load_model(ctx).await.ok_or_else(no_model)?;
     let model = stored.as_scorer();
-    let mut out = format!(
-        "{path}   [{}]\nP(finding) = {:.4}   (base rate {:.4})\n\ncomponent contributions (log-odds):\n",
-        model.name(),
-        model.score(path),
-        model.base_rate()
-    );
     // Only the sequence model has a vocabulary, so only it can report that a
     // component was never seen in training.
     let obs = match &stored {
         exfil_model::StoredScorer::PathHmm(m) => m.observe(path),
         _ => Vec::new(),
     };
-    for (i, (token, delta)) in model.explain(path).into_iter().enumerate() {
-        let unseen = if obs.get(i) == Some(&exfil_model::UNK) {
-            "  (unseen)"
-        } else {
-            ""
-        };
-        out.push_str(&format!("  {token:<28} {delta:>+9.3}{unseen}\n"));
-    }
-    Ok(out)
+    let components = model
+        .explain(path)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (token, log_odds))| ComponentOut {
+            token,
+            log_odds,
+            unseen: obs.get(i) == Some(&exfil_model::UNK),
+        })
+        .collect();
+    Ok(ScoreResult {
+        path: path.to_string(),
+        model: model.name().to_string(),
+        score: model.score(path),
+        base_rate: model.base_rate(),
+        components,
+    })
 }
 
 /// Measure the model out of sample: recall-at-budget against a
 /// directory-frequency baseline and against blind selection.
-pub async fn model_eval(ctx: &Ctx, holdout: f64, states: usize) -> Result<String> {
+pub async fn model_eval(
+    ctx: &Ctx,
+    holdout: f64,
+    states: usize,
+) -> std::result::Result<EvalResult, ToolError> {
     let samples = ctx.findings().await?.training_paths().await?;
     if samples.is_empty() {
-        return Ok("nothing to evaluate — run a scan first".into());
+        return Err(nothing_scanned("evaluate"));
     }
     let cfg = exfil_model::TrainConfig {
         states: states.max(1),
@@ -635,152 +675,146 @@ pub async fn model_eval(ctx: &Ctx, holdout: f64, states: usize) -> Result<String
         ..exfil_model::TrainConfig::default()
     };
     let Some(report) = exfil_model::eval::evaluate(&samples, &cfg, holdout) else {
-        return Ok(format!(
-            "{} path(s), but the split leaves nothing to measure — a corpus needs \
-             findings on both sides of it",
-            samples.len()
-        ));
+        return Err(ToolError::new(
+            ErrorKind::NotReady,
+            format!(
+                "{} path(s), but the split leaves nothing to measure: a corpus needs \
+                 findings on both sides of it",
+                samples.len()
+            ),
+        )
+        .with_hint("call scan first"));
     };
-    let mut out = format!(
-        "trained on {} path(s), measured on {} held out ({} with findings)\n\n\
-         budget  model  baseline  random  lift\n",
-        report.train, report.test, report.test_positives
-    );
-    for p in &report.points {
-        out.push_str(&format!(
-            "{:>5.0}%  {:>4.0}%  {:>7.0}%  {:>5.0}%  {:>4.1}x\n",
-            p.budget * 100.0,
-            p.model * 100.0,
-            p.baseline * 100.0,
-            p.random * 100.0,
-            p.lift()
-        ));
-    }
-    out.push_str(&format!(
-        "\nmean lift over blind selection: {:.1}x\ncalibration: Brier {:.3}, expected error {:.3}{}\n{}",
-        report.mean_lift(),
-        report.brier,
-        report.ece,
-        if report.is_calibrated() { "" } else { "  (uncalibrated — treat as a ranking)" },
-        if report.mean_lift() <= 1.1 {
-            "VERDICT: not beating blind selection — do not rely on budgeted scans here."
-        } else if !report.beats_baseline() {
-            "VERDICT: a plain directory-frequency prior does as well; the sequence model \
-             is not earning its complexity on this corpus."
-        } else {
-            "VERDICT: beats both blind selection and the directory baseline."
-        }
-    ));
-    Ok(out)
+    let (verdict, message) = if report.mean_lift() <= 1.1 {
+        (
+            "not_beating_random",
+            "not beating blind selection: do not rely on budgeted scans here.",
+        )
+    } else if !report.beats_baseline() {
+        (
+            "baseline_as_good",
+            "a plain directory-frequency prior does as well; the sequence model is not \
+             earning its complexity on this corpus.",
+        )
+    } else {
+        (
+            "beats_both",
+            "beats both blind selection and the directory baseline.",
+        )
+    };
+    Ok(EvalResult {
+        train: report.train as u64,
+        test: report.test as u64,
+        test_positives: report.test_positives as u64,
+        points: report
+            .points
+            .iter()
+            .map(|p| EvalPointOut {
+                budget: p.budget,
+                model: p.model,
+                baseline: p.baseline,
+                random: p.random,
+                lift: p.lift(),
+            })
+            .collect(),
+        mean_lift: report.mean_lift(),
+        brier: report.brier,
+        ece: report.ece,
+        calibrated: report.is_calibrated(),
+        verdict: verdict.to_string(),
+        message: message.to_string(),
+    })
 }
 
 /// The recorded scan runs, newest first.
-pub async fn run_list(ctx: &Ctx) -> Result<String> {
+pub async fn run_list(ctx: &Ctx) -> std::result::Result<RunsResult, ToolError> {
     let runs = ctx.findings().await?.list_runs().await?;
-    if runs.is_empty() {
-        return Ok("no runs — the `scan` tool records one\n".into());
-    }
-    let mut out = String::new();
-    for r in &runs {
-        out.push_str(&format!(
-            "{}\t{} files\t{} matches\t{}\n",
-            r.name, r.files, r.matches, r.root
-        ));
-    }
-    out.push_str(&format!("{} run(s)\n", runs.len()));
-    Ok(out)
+    Ok(RunsResult {
+        runs: runs.into_iter().map(RunOut::from).collect(),
+    })
 }
 
 /// One run's details, by name.
-pub async fn run_get(ctx: &Ctx, name: &str) -> Result<String> {
-    match ctx.findings().await?.get_run(name).await? {
-        Some(r) => Ok(format!(
-            "name     {}\nroot     {}\nhost     {}\nstarted  {}\n\
-             files    {}\nmatches  {}\nruleset  {}\n",
-            r.name, r.root, r.host, r.started_at, r.files, r.matches, r.ruleset
-        )),
-        None => Ok(format!("no run {name:?}\n")),
-    }
+pub async fn run_get(ctx: &Ctx, name: &str) -> std::result::Result<RunOut, ToolError> {
+    ctx.findings()
+        .await?
+        .get_run(name)
+        .await?
+        .map(RunOut::from)
+        .ok_or_else(|| {
+            ToolError::new(ErrorKind::NotFound, format!("no run {name:?}"))
+                .with_hint("call run_list for the recorded runs")
+        })
 }
 
 /// Forget a run record. Its files and findings stay — another run may still
 /// stand behind them — so `gc` is what reclaims anything left unreferenced.
-pub async fn run_remove(ctx: &Ctx, name: &str) -> Result<String> {
+pub async fn run_remove(ctx: &Ctx, name: &str) -> std::result::Result<RemoveResult, ToolError> {
     let n = ctx.findings().await?.remove_run(name).await?;
-    Ok(if n == 0 {
-        format!("no run {name:?}\n")
-    } else {
-        format!(
-            "removed {n} run(s) named {name:?}; findings kept, `gc` reclaims unreferenced ones\n"
-        )
+    Ok(RemoveResult {
+        changed: n > 0,
+        removed: n as u64,
+        message: if n == 0 {
+            format!("no run {name:?}")
+        } else {
+            format!(
+                "removed {n} run(s) named {name:?}; findings kept, `gc` reclaims unreferenced ones"
+            )
+        },
     })
 }
 
 /// The names of every trained model in the catalog.
-pub async fn model_list(ctx: &Ctx) -> Result<String> {
-    let names = ctx.catalog().await?.list_path_models().await?;
-    if names.is_empty() {
-        return Ok("no models — run the `train` tool to fit one".into());
-    }
-    Ok(format!("{}\n{} model(s)\n", names.join("\n"), names.len()))
+pub async fn model_list(ctx: &Ctx) -> std::result::Result<ModelsResult, ToolError> {
+    Ok(ModelsResult {
+        models: ctx.catalog().await?.list_path_models().await?,
+    })
 }
 
 /// Forget a trained model.
-pub async fn model_remove(ctx: &Ctx, name: &str) -> Result<String> {
+pub async fn model_remove(ctx: &Ctx, name: &str) -> std::result::Result<RemoveResult, ToolError> {
     let removed = ctx.catalog().await?.remove_path_model(name).await?;
-    Ok(if removed {
-        format!("removed model {name:?}\n")
-    } else {
-        format!("no model {name:?}\n")
+    Ok(RemoveResult {
+        changed: removed,
+        removed: u64::from(removed),
+        message: if removed {
+            format!("removed model {name:?}")
+        } else {
+            format!("no model {name:?}")
+        },
     })
 }
 
 /// Summarize the trained path model.
-pub async fn model_status(ctx: &Ctx) -> Result<String> {
-    let Some(stored) = load_model(ctx).await else {
-        return Ok("no trained model — run model_train first".into());
-    };
+pub async fn model_status(ctx: &Ctx) -> std::result::Result<ModelResult, ToolError> {
+    let stored = load_model(ctx).await.ok_or_else(no_model)?;
     let model = stored.as_scorer();
     let current = exfil_engine::setup::ruleset_fingerprint(ctx.config()).await;
     let stale = !model.ruleset().is_empty() && model.ruleset() != current;
-    // What one kind can say and the other cannot is reported per kind, rather
-    // than flattened into fields that would be blank for half of them.
-    let specifics = match &stored {
-        exfil_model::StoredScorer::PathHmm(m) => format!(
-            "states        {} per chain (positive + negative)\nvocabulary    {} token(s)\n\
-             calibration   {}\n",
-            m.states(),
-            m.vocab.len(),
-            if m.has_calibration() {
-                "fitted"
-            } else {
-                "identity (uncalibrated — read the scores as a ranking)"
-            }
-        ),
-        exfil_model::StoredScorer::DirPrior(p) => {
-            format!("directories   {} observed\n", p.rate.len())
-        }
+    let mut out = ModelResult {
+        kind: stored.kind().to_string(),
+        observations: stored.observations(),
+        base_rate: model.base_rate(),
+        ruleset: model.ruleset().to_string(),
+        stale,
+        current_ruleset: stale.then_some(current),
+        states: None,
+        vocabulary: None,
+        calibrated: None,
+        directories: None,
     };
-    Ok(format!(
-        "kind          {}\n\
-         {specifics}\
-         trained on    {} path(s)\n\
-         base rate     {:.4}\n\
-         ruleset       {}{}\n",
-        stored.kind(),
-        stored.observations(),
-        model.base_rate(),
-        if model.ruleset().is_empty() {
-            "(unrecorded)"
-        } else {
-            model.ruleset()
-        },
-        if stale {
-            format!(" — STALE, this store now applies {current}; retrain")
-        } else {
-            String::new()
-        },
-    ))
+    // What one kind can say and the other cannot is reported per kind.
+    match &stored {
+        exfil_model::StoredScorer::PathHmm(m) => {
+            out.states = Some(m.states() as u64);
+            out.vocabulary = Some(m.vocab.len() as u64);
+            out.calibrated = Some(m.has_calibration());
+        }
+        exfil_model::StoredScorer::DirPrior(p) => {
+            out.directories = Some(p.rate.len() as u64);
+        }
+    }
+    Ok(out)
 }
 
 // ── Catalog maintenance ──────────────────────────────────────────────────────

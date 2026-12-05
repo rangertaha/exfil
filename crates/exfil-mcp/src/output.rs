@@ -590,6 +590,190 @@ pub fn mask_secrets(toml: &str) -> String {
     out
 }
 
+/// One recorded scan run.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunOut {
+    /// The run's name; `search` takes `run=<name>`.
+    pub name: String,
+    /// What was scanned.
+    pub root: String,
+    /// The host it ran on.
+    pub host: String,
+    /// When it started, in Unix seconds.
+    pub started_at: u64,
+    /// Files it recorded.
+    pub files: u64,
+    /// Findings it recorded.
+    pub matches: u64,
+    /// The ruleset fingerprint it applied.
+    pub ruleset: String,
+}
+
+impl From<exfil_store::ScanRecord> for RunOut {
+    fn from(r: exfil_store::ScanRecord) -> Self {
+        Self {
+            name: r.name,
+            root: r.root,
+            host: r.host,
+            started_at: r.started_at,
+            files: r.files,
+            matches: r.matches,
+            ruleset: r.ruleset,
+        }
+    }
+}
+
+/// `run_list`: the recorded runs, newest first.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunsResult {
+    /// Every run.
+    pub runs: Vec<RunOut>,
+}
+
+/// What a removal did. Removing something already gone is a success with
+/// `changed: false`.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveResult {
+    /// Whether anything was removed.
+    pub changed: bool,
+    /// How many records were removed.
+    pub removed: u64,
+    /// What happened, in a sentence.
+    pub message: String,
+}
+
+/// `train`: the path model just fitted.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TrainResult {
+    /// Always true: a model was stored.
+    pub changed: bool,
+    /// Paths trained on.
+    pub samples: u64,
+    /// How many of them carried a finding.
+    pub positives: u64,
+    /// `positives / samples`.
+    pub base_rate: f64,
+    /// Hidden states per chain.
+    pub states: u64,
+    /// Path tokens in the vocabulary.
+    pub tokens: u64,
+    /// What happened, in a sentence.
+    pub message: String,
+}
+
+/// One path component's evidence.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentOut {
+    /// The path component.
+    pub token: String,
+    /// Its contribution, in log-odds of a finding.
+    pub log_odds: f64,
+    /// True when training never saw it.
+    pub unseen: bool,
+}
+
+/// `model_score`: one path's probability of holding a finding.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScoreResult {
+    /// The path scored.
+    pub path: String,
+    /// The model that scored it.
+    pub model: String,
+    /// P(finding), 0–1.
+    pub score: f64,
+    /// The model's base rate, for comparison.
+    pub base_rate: f64,
+    /// Per-component evidence, in path order.
+    pub components: Vec<ComponentOut>,
+}
+
+/// One budget point of an evaluation: recall when scanning that share of files.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EvalPointOut {
+    /// Share of files scanned, 0–1.
+    pub budget: f64,
+    /// Recall ranking by the model.
+    pub model: f64,
+    /// Recall ranking by directory frequency.
+    pub baseline: f64,
+    /// Recall picking blindly.
+    pub random: f64,
+    /// `model / random`.
+    pub lift: f64,
+}
+
+/// `model_eval`: the model measured on held-out paths.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EvalResult {
+    /// Paths trained on.
+    pub train: u64,
+    /// Paths held out.
+    pub test: u64,
+    /// Held-out paths with findings.
+    pub test_positives: u64,
+    /// Recall at each budget.
+    pub points: Vec<EvalPointOut>,
+    /// Mean lift over blind selection.
+    pub mean_lift: f64,
+    /// Brier score (lower is better).
+    pub brier: f64,
+    /// Expected calibration error.
+    pub ece: f64,
+    /// Whether scores can be read as probabilities, not just a ranking.
+    pub calibrated: bool,
+    /// `not_beating_random`, `baseline_as_good` or `beats_both`.
+    pub verdict: String,
+    /// The verdict in a sentence.
+    pub message: String,
+}
+
+/// `model_get`: the trained path model.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModelResult {
+    /// The model kind.
+    pub kind: String,
+    /// Paths it was trained on.
+    pub observations: u64,
+    /// Its base rate.
+    pub base_rate: f64,
+    /// The ruleset fingerprint it was trained under; empty if unrecorded.
+    pub ruleset: String,
+    /// True when the store now applies another ruleset: retrain.
+    pub stale: bool,
+    /// The ruleset the store applies now, when stale.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_ruleset: Option<String>,
+    /// Hidden states per chain (sequence model).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub states: Option<u64>,
+    /// Vocabulary size (sequence model).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vocabulary: Option<u64>,
+    /// Whether calibration was fitted (sequence model).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calibrated: Option<bool>,
+    /// Directories observed (directory prior).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directories: Option<u64>,
+}
+
+/// `model_list`: the trained models' names.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModelsResult {
+    /// Every model, by name.
+    pub models: Vec<String>,
+}
+
 /// How much of the target a scan examined.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -657,6 +841,73 @@ pub struct ScanResult {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Validate `value` against the success branch of `T`'s published schema.
+    fn conforms<T: JsonSchema + Serialize>(value: &T) {
+        let schema = schema_for::<T>();
+        let v = serde_json::to_value(value).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let errors: Vec<String> = validator.iter_errors(&v).map(|e| e.to_string()).collect();
+        assert!(errors.is_empty(), "{errors:?}\n{v}");
+    }
+
+    /// The model results a test cannot produce without writing a model into
+    /// the user's own catalog.
+    #[test]
+    fn model_results_conform() {
+        conforms(&TrainResult {
+            changed: true,
+            samples: 10,
+            positives: 3,
+            base_rate: 0.3,
+            states: 8,
+            tokens: 40,
+            message: "m".into(),
+        });
+        conforms(&ScoreResult {
+            path: "a/b".into(),
+            model: "path-hmm".into(),
+            score: 0.5,
+            base_rate: 0.3,
+            components: vec![ComponentOut {
+                token: "a".into(),
+                log_odds: -0.2,
+                unseen: true,
+            }],
+        });
+        conforms(&EvalResult {
+            train: 7,
+            test: 3,
+            test_positives: 1,
+            points: vec![EvalPointOut {
+                budget: 0.1,
+                model: 0.5,
+                baseline: 0.3,
+                random: 0.1,
+                lift: 5.0,
+            }],
+            mean_lift: 5.0,
+            brier: 0.1,
+            ece: 0.05,
+            calibrated: true,
+            verdict: "beats_both".into(),
+            message: "m".into(),
+        });
+        for stale in [false, true] {
+            conforms(&ModelResult {
+                kind: "path-hmm".into(),
+                observations: 10,
+                base_rate: 0.3,
+                ruleset: "abc".into(),
+                stale,
+                current_ruleset: stale.then(|| "def".into()),
+                states: Some(8),
+                vocabulary: Some(40),
+                calibrated: Some(false),
+                directories: None,
+            });
+        }
+    }
 
     #[test]
     fn mask_secrets_keeps_other_lines() {

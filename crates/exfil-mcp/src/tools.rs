@@ -805,6 +805,14 @@ pub fn output_schema(tool: &str) -> Option<Value> {
         "sources" => schema_for::<SourcesResult>(),
         "config" => schema_for::<ConfigResult>(),
         "plugin_settings" => schema_for::<PluginSettingsResult>(),
+        "run_list" => schema_for::<RunsResult>(),
+        "run_get" => schema_for::<RunOut>(),
+        "run_remove" | "model_remove" => schema_for::<RemoveResult>(),
+        "train" => schema_for::<TrainResult>(),
+        "model_score" => schema_for::<ScoreResult>(),
+        "model_eval" => schema_for::<EvalResult>(),
+        "model_get" => schema_for::<ModelResult>(),
+        "model_list" => schema_for::<ModelsResult>(),
         _ => return None,
     })
 }
@@ -838,6 +846,23 @@ pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<ToolOutput,
         "sources" => data(Ok(ops::sources())),
         "config" => data(ops::config(ctx)),
         "plugin_settings" => data(ops::plugin_settings(ctx, str_arg("plugin")).await),
+        "train" => {
+            let states = args.get("states").and_then(Value::as_u64).unwrap_or(8) as usize;
+            let iterations = args.get("iterations").and_then(Value::as_u64).unwrap_or(30) as usize;
+            data(ops::model_train(ctx, states, iterations).await)
+        }
+        "model_score" => data(ops::model_score(ctx, str_arg("path")).await),
+        "model_eval" => {
+            let holdout = args.get("holdout").and_then(Value::as_f64).unwrap_or(0.3);
+            let states = args.get("states").and_then(Value::as_u64).unwrap_or(8) as usize;
+            data(ops::model_eval(ctx, holdout, states).await)
+        }
+        "model_get" => data(ops::model_status(ctx).await),
+        "run_list" => data(ops::run_list(ctx).await),
+        "run_get" => data(ops::run_get(ctx, str_arg("name")).await),
+        "run_remove" => data(ops::run_remove(ctx, str_arg("name")).await),
+        "model_list" => data(ops::model_list(ctx).await),
+        "model_remove" => data(ops::model_remove(ctx, str_arg("name")).await),
         _ => text_tool(ctx, name, args).await,
     }
 }
@@ -907,7 +932,6 @@ async fn run(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<String> {
             .unwrap_or("")
             .to_string()
     };
-    let number = |k: &str| args.get(k).and_then(Value::as_u64).map(|n| n as usize);
 
     match name {
         // Catalog maintenance.
@@ -943,27 +967,6 @@ async fn run(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<String> {
                 .unwrap_or(30);
             ops::check_whois(ctx, days).await
         }
-
-        // The path model.
-        "train" => {
-            ops::model_train(
-                ctx,
-                number("states").unwrap_or(8),
-                number("iterations").unwrap_or(30),
-            )
-            .await
-        }
-        "model_score" => ops::model_score(ctx, &text("path")).await,
-        "model_eval" => {
-            let holdout = args.get("holdout").and_then(Value::as_f64).unwrap_or(0.3);
-            ops::model_eval(ctx, holdout, number("states").unwrap_or(8)).await
-        }
-        "model_get" => ops::model_status(ctx).await,
-        "run_list" => ops::run_list(ctx).await,
-        "run_get" => ops::run_get(ctx, &text("name")).await,
-        "run_remove" => ops::run_remove(ctx, &text("name")).await,
-        "model_list" => ops::model_list(ctx).await,
-        "model_remove" => ops::model_remove(ctx, &text("name")).await,
 
         // Store maintenance.
         "gc" => ops::gc(ctx).await,

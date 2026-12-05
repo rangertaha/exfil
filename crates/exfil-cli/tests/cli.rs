@@ -991,3 +991,92 @@ fn dataset_update_accepts_from_source() {
     let err = stderr(&out);
     assert!(err.contains("unknown CISA dataset"), "{err}");
 }
+
+/// The path-model tools over MCP, on a catalog of the test's own: a model is
+/// trained, described, applied, measured and removed, each as typed data.
+#[test]
+fn mcp_path_model_tools_are_typed() {
+    use serde_json::{json, Value};
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let sb = Sandbox::new("mcp-model");
+    let catalog = sb.base.join("catalog");
+    seeded_tree(&sb);
+    let out = exfil_catalog(&sb.store, &catalog, &["scan", sb.tree.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let calls = [
+        ("train", json!({})),
+        ("model_get", json!({})),
+        ("model_score", json!({"path": "secrets/k9.env"})),
+        ("model_eval", json!({"holdout": 0.5})),
+        ("model_remove", json!({"name": "default"})),
+        ("model_remove", json!({"name": "default"})),
+    ];
+    let input: String = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, args))| {
+            format!(
+                "{}\n",
+                json!({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                       "params": {"name": name, "arguments": args}})
+            )
+        })
+        .collect();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_exfil"))
+        .arg("--store")
+        .arg(&sb.store)
+        .arg("mcp")
+        .env("EXFIL_CATALOG_DIR", &catalog)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let done = child.wait_with_output().unwrap();
+    let replies: Vec<Value> = String::from_utf8_lossy(&done.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let sc = |i: usize| replies[i]["result"]["structuredContent"].clone();
+
+    assert_eq!(sc(0)["changed"], json!(true), "{}", replies[0]);
+    // The sandbox tree's own leak plus the eight seeded keys.
+    assert!(
+        sc(0)["positives"].as_u64().is_some_and(|p| p >= 8),
+        "{}",
+        replies[0]
+    );
+    assert_eq!(sc(1)["kind"], "path-hmm", "{}", replies[1]);
+    assert_eq!(sc(1)["stale"], json!(false), "{}", replies[1]);
+    let score = sc(2)["score"].as_f64().expect("score");
+    assert!((0.0..=1.0).contains(&score), "{}", replies[2]);
+    assert!(
+        sc(2)["components"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty()),
+        "{}",
+        replies[2]
+    );
+    // The split may or may not leave something to measure; either answer is typed.
+    let eval = sc(3);
+    assert!(
+        eval["verdict"].is_string() || eval["error"]["kind"] == "not_ready",
+        "{}",
+        replies[3]
+    );
+    assert_eq!(sc(4)["changed"], json!(true), "{}", replies[4]);
+    assert_eq!(sc(5)["changed"], json!(false), "{}", replies[5]);
+    assert!(
+        replies[5]["result"].get("isError").is_none(),
+        "{}",
+        replies[5]
+    );
+}
