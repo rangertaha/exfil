@@ -196,6 +196,22 @@ pub fn default_store_dir() -> PathBuf {
     }
 }
 
+/// The findings-store directory: `--store` when given, else the config's
+/// `store` when it names one, else [`default_store_dir`].
+pub fn store_dir(flag: Option<&str>, config: Option<&Path>) -> PathBuf {
+    if let Some(s) = flag {
+        return PathBuf::from(s);
+    }
+    // An unset key reads as the built-in default, which `default_store_dir`
+    // places per privilege; anything else was written on purpose.
+    match load(config) {
+        Ok(cfg) if !cfg.store.is_empty() && cfg.store != default_store() => {
+            PathBuf::from(cfg.store)
+        }
+        _ => default_store_dir(),
+    }
+}
+
 /// Load the config. With no explicit path, use the user config directory,
 /// writing the embedded default there if none exists yet.
 pub fn load(explicit: Option<&Path>) -> Result<Config> {
@@ -432,5 +448,22 @@ mod tests {
         assert_eq!(cfg.plugin_field("scan", "enabled"), Some("true".into()));
         assert_eq!(cfg.plugin_field("scan", "no-such-key"), None);
         assert_eq!(cfg.plugin_field("no-such-plugin", "top-ports"), None);
+    }
+
+    /// The documented `store` key is used when `--store` is not given.
+    #[test]
+    fn store_dir_is_flag_then_config_then_default() {
+        let dir = std::env::temp_dir().join(format!("exfil-cfg-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "store = \"/tmp/elsewhere\"\n").unwrap();
+        assert_eq!(store_dir(Some("x"), Some(&path)), PathBuf::from("x"));
+        assert_eq!(
+            store_dir(None, Some(&path)),
+            PathBuf::from("/tmp/elsewhere")
+        );
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(store_dir(None, Some(&path)), default_store_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
