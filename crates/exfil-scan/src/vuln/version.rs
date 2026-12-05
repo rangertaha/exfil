@@ -333,8 +333,13 @@ fn go_of(v: &str) -> Option<semver::Version> {
     semver_of(v.strip_suffix("+incompatible").unwrap_or(v))
 }
 
+/// A PEP 440 version without its local label: `2.0.0+cu118` is a build of
+/// `2.0.0`, and is affected exactly when `2.0.0` is.
 fn pep440_of(v: &str) -> Option<pep440_rs::Version> {
-    v.trim().parse().ok()
+    v.trim()
+        .parse::<pep440_rs::Version>()
+        .ok()
+        .map(|v| v.without_local())
 }
 
 /// One segment of a RubyGems version.
