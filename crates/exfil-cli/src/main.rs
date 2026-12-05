@@ -727,6 +727,27 @@ use exfil_remote::{
     find_plugin_field, plugin_number, render_by_default, resolve_plugin_setting, PLUGIN_SCHEMAS,
 };
 
+/// The findings a `--fail-on` gate weighs: every stored finding under the
+/// scanned tree, or, for a target with no tree to bound it (a crawl, ports,
+/// processes), the findings on what this run included. Never the whole store:
+/// a scan must not fail on findings from targets it did not look at.
+async fn gate_findings(
+    store: &exfil_store::Store,
+    scope: Option<&[String]>,
+    run: Option<&str>,
+) -> Result<Vec<exfil_core::Match>> {
+    Ok(match (scope, run) {
+        (Some(roots), _) => store
+            .search_findings("")
+            .await?
+            .into_iter()
+            .filter(|m| exfil_engine::setup::under_any(&m.path, roots))
+            .collect(),
+        (None, Some(run)) => store.search_findings(&format!("run={run}")).await?,
+        (None, None) => Vec::new(),
+    })
+}
+
 /// List the plugins that publish a config schema.
 fn cmd_plugin_list() {
     for schema in PLUGIN_SCHEMAS {
@@ -1154,14 +1175,14 @@ async fn cmd_scan(
     // roots, and gating a scan of `./b` on findings from `./a` fails a build
     // for something it did not look at.
     if let Some(threshold) = fail_on {
-        let findings = store.search_findings("").await?;
+        let findings = gate_findings(
+            &store,
+            gate_scope.as_deref(),
+            outcome.summary.run.as_deref(),
+        )
+        .await?;
         let breaching = findings
             .iter()
-            .filter(|m| {
-                gate_scope
-                    .as_ref()
-                    .is_none_or(|roots| exfil_engine::setup::under_any(&m.path, roots))
-            })
             .filter(|m| m.severity.is_some_and(|s| s.weight() >= threshold.weight()))
             .count();
         // A gate that passes is a claim the tree is clean, so it has to say
@@ -2071,7 +2092,83 @@ fn confirm(question: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_plugin_field, resolve_plugin_setting};
+    use super::{find_plugin_field, gate_findings, resolve_plugin_setting};
+
+    /// A crawl or process scan gates on what it found, not on a critical a
+    /// tree scan left in the same store.
+    #[tokio::test]
+    async fn a_target_without_a_tree_gates_on_its_own_run() {
+        let dir = std::env::temp_dir().join(format!("exfil-cli-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = exfil_store::Store::open_findings(&dir).await.unwrap();
+        let file = |hash: &str, path: &str| exfil_core::FileMeta {
+            path: path.into(),
+            abs: path.into(),
+            host: "h".into(),
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            user: String::new(),
+            group: String::new(),
+            size: 1,
+            mtime: String::new(),
+            hash: hash.into(),
+        };
+        let hit = |path: &str| exfil_core::Match {
+            rule: "r".into(),
+            path: path.into(),
+            line: 1,
+            col: 1,
+            snippet: exfil_core::Snippet::verbatim("x"),
+            severity: Some(exfil_core::Severity::Critical),
+            cwe: None,
+            cve: None,
+            known_exploited: None,
+            epss: None,
+        };
+        for (hash, path, run) in [
+            ("t", "/tree/a.env", "tree-run"),
+            ("p", "proc:1", "proc-run"),
+        ] {
+            let meta = file(hash, path);
+            store
+                .write_file(&exfil_store::FileWrite {
+                    meta: &meta,
+                    matches: &[hit(path)],
+                    ast: None,
+                    indicators: None,
+                    contained_in: None,
+                    redacted: true,
+                    ruleset: "",
+                })
+                .await
+                .unwrap();
+            store
+                .commit_scan(
+                    &exfil_store::ScanRecord {
+                        name: run.into(),
+                        root: path.into(),
+                        host: "h".into(),
+                        started_at: 1,
+                        files: 1,
+                        matches: 1,
+                        ruleset: String::new(),
+                    },
+                    &[hash.to_string()],
+                )
+                .await
+                .unwrap();
+        }
+        let found = gate_findings(&store, None, Some("proc-run")).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, "proc:1");
+        let found = gate_findings(&store, Some(&["/tree".to_string()]), Some("x"))
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, "/tree/a.env");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use exfil_engine::setup::walk_policy;
 
     /// `skip-dirs` replaces the built-in list, so an empty list replaces it
