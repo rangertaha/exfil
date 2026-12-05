@@ -186,8 +186,10 @@ enum Parsed {
 
 /// Parse one signature line's colon-split fields.
 fn parse_line(fields: &[&str]) -> Option<Parsed> {
-    // Hash: `hash:size:name` (exactly 3 fields, field0 is md5/sha256 hex).
-    if fields.len() == 3 {
+    // Hash: `hash:size:name`, optionally followed by a functionality level
+    // (`hash:*:name:73`); field0 is md5/sha256 hex. A body signature's field0
+    // is a name, so the hex test is what tells them apart.
+    if fields.len() >= 3 && matches!(fields[0].len(), 32 | 64) && is_hex(fields[0]) {
         let hex = fields[0].to_ascii_lowercase();
         let kind = match hex.len() {
             32 if is_hex(&hex) => HashKind::Md5,
@@ -244,6 +246,22 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::Scanner;
+
+    /// Real hash databases add a fourth "functionality level" field
+    /// (`hash:*:name:73`). It must parse as a hash signature, not as a body
+    /// signature whose hex `73` matches every file holding an `s`.
+    #[test]
+    fn a_hash_line_with_a_functionality_level_is_a_hash() {
+        let content = b"totally malicious";
+        let sha = ClamavScanner::digest(HashKind::Sha256, content);
+        let (scanner, skipped) = ClamavScanner::from_signatures(&format!("{sha}:*:Evil:73"));
+        assert_eq!(skipped, 0);
+        assert!(scanner
+            .scan(Path::new("f"), b"this is fine")
+            .unwrap()
+            .is_empty());
+        assert_eq!(scanner.scan(Path::new("f"), content).unwrap().len(), 1);
+    }
 
     #[test]
     fn parses_and_matches_hash_signature() {

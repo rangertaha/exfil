@@ -110,10 +110,10 @@ impl FileTask for ArchiveExpander {
     }
 }
 
-/// Decompress a single gzip stream, bounded by `cap` bytes.
+/// Decompress a gzip stream, every member of it, bounded by `cap` bytes.
 fn gunzip(bytes: &[u8], cap: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    let decoder = flate2::read::GzDecoder::new(bytes);
+    let decoder = flate2::read::MultiGzDecoder::new(bytes);
     let _ = decoder.take(cap as u64).read_to_end(&mut out);
     out
 }
@@ -264,6 +264,21 @@ mod tests {
         let files = run("lib.jar", zip_of(&[("META-INF/x", b"data")]));
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "lib.jar!META-INF/x");
+    }
+
+    /// Concatenated gzip members are one file to `gunzip`; the second member
+    /// must not be invisible.
+    #[test]
+    fn every_gzip_member_is_expanded() {
+        let mut gz = Vec::new();
+        for part in [&b"benign\n"[..], &b"second member\n"[..]] {
+            let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::default());
+            enc.write_all(part).unwrap();
+            enc.finish().unwrap();
+        }
+        let files = run("x.txt.gz", gz);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].content, b"benign\nsecond member\n");
     }
 
     #[test]

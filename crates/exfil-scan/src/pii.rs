@@ -213,7 +213,9 @@ fn ssn_valid(raw: &str) -> bool {
 /// IBAN mod-97 validation (ISO 7064): move the first four chars to the end,
 /// convert letters to numbers (A=10…Z=35), and check the big number ≡ 1 mod 97.
 fn iban_valid(raw: &str) -> bool {
-    if raw.len() < 15 || raw.len() > 34 {
+    // The pattern's `\d` admits any Unicode digit; an IBAN is ASCII, and only
+    // ASCII can be split at a fixed byte.
+    if !raw.is_ascii() || raw.len() < 15 || raw.len() > 34 {
         return false;
     }
     let rearranged: String = raw[4..].chars().chain(raw[..4].chars()).collect();
@@ -248,6 +250,14 @@ mod tests {
 
     fn rules(m: &[Match]) -> Vec<&str> {
         m.iter().map(|x| x.rule.as_str()).collect()
+    }
+
+    /// `\d` matches any Unicode digit; a 3-byte one across the IBAN's fourth
+    /// byte used to panic the slice that rearranges it.
+    #[test]
+    fn a_unicode_digit_in_an_iban_does_not_panic() {
+        let m = scan("x GB\u{0966}1WEST12345698765432 y\n");
+        assert!(!rules(&m).contains(&"pii-iban"), "{:?}", rules(&m));
     }
 
     #[test]
