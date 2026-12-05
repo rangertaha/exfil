@@ -303,9 +303,15 @@ pub(crate) fn parse(spec: &LangSpec, content: &[u8]) -> Ast {
         lang: spec.lang.to_string(),
         ..Ast::default()
     };
-    walk(tree.root_node(), content, spec, &mut ast);
+    walk(tree.root_node(), content, spec, &mut ast, 0);
     ast
 }
+
+/// How deep the recursive walks below descend. Real source nests a few dozen
+/// levels; a generated or hostile file nesting deeper would otherwise
+/// overflow the stack, which aborts the process rather than failing one file.
+/// What lies past it is left out of the facts.
+const MAX_DEPTH: usize = 400;
 
 /// Parses supported source files into an [`Ast`] of symbols, calls, and
 /// assignments.
@@ -348,7 +354,11 @@ fn collect_facts(
     fn_field: &str,
     idents: &mut Vec<String>,
     calls: &mut Vec<String>,
+    depth: usize,
 ) {
+    if depth > MAX_DEPTH {
+        return;
+    }
     match node.kind() {
         "identifier" => {
             if let Ok(t) = node.utf8_text(src) {
@@ -385,7 +395,7 @@ fn collect_facts(
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_facts(child, src, call_kinds, fn_field, idents, calls);
+        collect_facts(child, src, call_kinds, fn_field, idents, calls, depth + 1);
     }
 }
 
@@ -400,13 +410,16 @@ fn callee_node<'a>(call: Node<'a>, fn_field: &str) -> Option<Node<'a>> {
 /// The name of `node` if it is an identifier, else the first identifier in its
 /// subtree — so a wrapped assignment target (Go `expression_list`, a pattern)
 /// still yields a variable name.
-fn first_identifier(node: Node, src: &[u8]) -> Option<String> {
+fn first_identifier(node: Node, src: &[u8], depth: usize) -> Option<String> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
     if node.kind() == "identifier" {
         return node.utf8_text(src).ok().map(String::from);
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if let Some(name) = first_identifier(child, src) {
+        if let Some(name) = first_identifier(child, src, depth + 1) {
             return Some(name);
         }
     }
@@ -416,7 +429,10 @@ fn first_identifier(node: Node, src: &[u8]) -> Option<String> {
 /// Depth-first walk collecting symbols, call facts, and assignment facts. A
 /// call's name is the full callee text (`os.system`, `child_process.exec`), so
 /// dotted sinks are recognizable downstream.
-fn walk(node: Node, src: &[u8], spec: &LangSpec, ast: &mut Ast) {
+fn walk(node: Node, src: &[u8], spec: &LangSpec, ast: &mut Ast, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
     let kind = node.kind();
     if spec.call_kinds.contains(&kind) {
         if let Some(callee) = callee_node(node, spec.fn_field) {
@@ -436,6 +452,7 @@ fn walk(node: Node, src: &[u8], spec: &LangSpec, ast: &mut Ast) {
                         spec.fn_field,
                         &mut arg_idents,
                         &mut arg_calls,
+                        depth,
                     );
                 }
                 ast.calls.push(Call {
@@ -460,7 +477,7 @@ fn walk(node: Node, src: &[u8], spec: &LangSpec, ast: &mut Ast) {
         if let Some((target, rhs)) = assignment_parts(node) {
             // The target may be a bare identifier or wrap one (Go's
             // `expression_list`, a Rust pattern); take the first identifier.
-            if let Some(name) = first_identifier(target, src) {
+            if let Some(name) = first_identifier(target, src, depth) {
                 let (mut rhs_idents, mut rhs_calls) = (Vec::new(), Vec::new());
                 collect_facts(
                     rhs,
@@ -469,6 +486,7 @@ fn walk(node: Node, src: &[u8], spec: &LangSpec, ast: &mut Ast) {
                     spec.fn_field,
                     &mut rhs_idents,
                     &mut rhs_calls,
+                    depth,
                 );
                 ast.assigns.push(Assign {
                     target: name,
@@ -481,7 +499,7 @@ fn walk(node: Node, src: &[u8], spec: &LangSpec, ast: &mut Ast) {
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk(child, src, spec, ast);
+        walk(child, src, spec, ast, depth + 1);
     }
 }
 
@@ -731,6 +749,16 @@ impl FileTask for DangerousCallScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pathological nesting is a hostile or generated file, not a reason to
+    /// overflow the stack, which no panic handler can catch.
+    #[test]
+    fn deep_nesting_does_not_overflow_the_stack() {
+        let n = 100_000;
+        let src = format!("x = {}1{};\nfoo(y);\n", "[".repeat(n), "]".repeat(n));
+        let ast = ast_of("deep.js", &src);
+        assert_eq!(ast.lang, "javascript");
+    }
 
     fn ast_of(path: &str, src: &str) -> Ast {
         let spec = spec_for(Path::new(path)).expect("supported language");
