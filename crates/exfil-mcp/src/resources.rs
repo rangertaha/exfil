@@ -15,6 +15,28 @@ use serde_json::{json, Value};
 use crate::ops::{self, Ctx};
 use crate::{RpcError, INVALID_PARAMS, LIST_TTL_MS};
 
+/// `s` with `%XX` escapes decoded, as a client's template expansion encodes
+/// reserved characters (`finding%3Aabc` for `finding:abc`). A malformed
+/// escape is kept as written.
+fn percent_decode(s: &str) -> String {
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi << 4 | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// The query grammar, as markdown.
 pub const QUERY_SYNTAX: &str = "# exfil query syntax
 
@@ -110,15 +132,18 @@ pub(crate) async fn read(ctx: &Ctx, uri: &str) -> Result<Value, RpcError> {
                 .strip_prefix("exfil://finding/")
                 .filter(|s| !s.is_empty())
             {
+                let id = percent_decode(id);
                 let id = if id.contains(':') {
-                    id.to_string()
+                    id
                 } else {
                     format!("finding:{id}")
                 };
                 let record = ops::get(ctx, &id).await.map_err(|_| unknown())?;
                 (contents("application/json", to_text(json!(record))), false)
             } else if let Some(name) = uri.strip_prefix("exfil://run/").filter(|s| !s.is_empty()) {
-                let run = ops::run_get(ctx, name).await.map_err(|_| unknown())?;
+                let run = ops::run_get(ctx, &percent_decode(name))
+                    .await
+                    .map_err(|_| unknown())?;
                 (contents("application/json", to_text(json!(run))), false)
             } else {
                 return Err(unknown());

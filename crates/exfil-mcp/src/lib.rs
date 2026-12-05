@@ -1039,7 +1039,7 @@ mod tests {
         let (ctx, base) = ctx_with_finding().await;
         std::fs::write(
             ctx.config.as_ref().unwrap(),
-            "store = \".exfil\"\n[database]\nendpoint = \"ws://x\"\npassword = \"hunter2-db\"\n[plugins.web]\napi_token = \"tok-abc\"\n",
+            "store = \".exfil\"\n[database]\nendpoint = \"ws://x\"\npassword = \"hunter2-db\"\n[plugins.web]\napi-token = \"tok-abc\"\n",
         )
         .unwrap();
         let r = call(&ctx, "config", json!({})).await;
@@ -1341,6 +1341,47 @@ mod tests {
         let key = id.strip_prefix("finding:").unwrap();
         let r = read(&ctx, &format!("exfil://finding/{key}")).await;
         assert!(r["result"]["contents"].is_array(), "{r}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn resource_ids_may_be_percent_encoded() {
+        let (ctx, base) = ctx_with_finding().await;
+        let id = first_id(&ctx).await;
+        let r = read(&ctx, &format!("exfil://finding/{}", id.replace(':', "%3A"))).await;
+        let text = r["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{r}"));
+        assert!(text.contains("aws-key"), "{r}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn stored_urls_are_masked_in_feeds_and_pull() {
+        let (ctx, base) = ctx_with_finding().await;
+        let feed = format!("exfil-test-feed-mask-{}", std::process::id());
+        call(
+            &ctx,
+            "feed_add",
+            json!({"name": feed, "url": "https://h.example/f?token=SEEDED-FEED-1"}),
+        )
+        .await;
+        let r = call(&ctx, "feeds", json!({})).await;
+        call(&ctx, "feed_rm", json!({"name": feed})).await;
+        assert!(r.to_string().contains(&feed), "{r}");
+        assert!(!r.to_string().contains("SEEDED-FEED-1"), "{r}");
+
+        std::fs::write(
+            ctx.config.as_ref().unwrap(),
+            "store = \".exfil\"\n[[update]]\nname = \"x\"\nref = \"file:///nonexistent/x.yaml?token=SEEDED-REF-2\"\n",
+        )
+        .unwrap();
+        let r = call(&ctx, "pull", json!({})).await;
+        assert!(
+            r["result"]["structuredContent"]["datasets"].is_array(),
+            "{r}"
+        );
+        assert!(!r.to_string().contains("SEEDED-REF-2"), "{r}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
