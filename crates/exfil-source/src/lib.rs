@@ -96,6 +96,21 @@ impl Source for FileSource {
     }
 }
 
+/// The HTTP client every download here uses: a stalled server ends the
+/// request after a minute without a byte, rather than hanging `exfil update`
+/// forever, while a slow but live download of a large file is not cut off.
+pub(crate) fn http_client() -> reqwest::Client {
+    client_with(std::time::Duration::from_secs(60))
+}
+
+fn client_with(read: std::time::Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(read)
+        .build()
+        .unwrap_or_default()
+}
+
 /// Downloads a dataset over HTTP(S).
 pub struct HttpSource {
     client: reqwest::Client,
@@ -103,8 +118,17 @@ pub struct HttpSource {
 
 impl Default for HttpSource {
     fn default() -> Self {
+        Self::with_read_timeout(std::time::Duration::from_secs(60))
+    }
+}
+
+impl HttpSource {
+    /// A source whose requests fail after `read` without a byte, so a
+    /// stalled server ends the fetch instead of hanging it. A slow but live
+    /// download of a large dataset is not cut off.
+    fn with_read_timeout(read: std::time::Duration) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: client_with(read),
         }
     }
 }
@@ -181,6 +205,23 @@ pub async fn fetch(reference: &str) -> Result<Dataset> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that accepts and then says nothing fails the fetch; it does
+    /// not hang `exfil update` forever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_server_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().take(2).collect();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            drop(held);
+        });
+        let src = HttpSource::with_read_timeout(std::time::Duration::from_millis(300));
+        let url = format!("http://{addr}/rules.json");
+        let res = tokio::time::timeout(std::time::Duration::from_secs(10), src.fetch(&url)).await;
+        assert!(matches!(res, Ok(Err(_))), "the fetch must fail, not hang");
+    }
 
     #[test]
     fn scheme_detection() {
