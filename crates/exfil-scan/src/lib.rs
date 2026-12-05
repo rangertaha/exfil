@@ -224,7 +224,7 @@ pub fn pipeline_with_rules(
     if let Some(v) = vuln {
         tasks.push(Box::new(ScanTask(v)));
     }
-    let pipeline = Pipeline::new(tasks)?;
+    let pipeline = Pipeline::new(tasks)?.with_policy(policy);
     Ok((pipeline, skipped))
 }
 
@@ -364,6 +364,15 @@ impl Scanner for RegexScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipeline_records_its_snippet_policy() {
+        use exfil_core::SnippetPolicy;
+        for policy in [SnippetPolicy::ShowSecrets, SnippetPolicy::Redact] {
+            let (p, _) = pipeline_with_rules(vec![], "", "", policy, None).unwrap();
+            assert_eq!(p.policy(), policy);
+        }
+    }
     use exfil_core::Severity;
 
     fn rule(name: &str, pattern: &str) -> Rule {

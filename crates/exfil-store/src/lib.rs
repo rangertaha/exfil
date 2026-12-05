@@ -110,6 +110,36 @@ pub struct FileWrite<'a> {
     pub indicators: Option<serde_json::Value>,
     /// The record id of the archive it was expanded from.
     pub contained_in: Option<&'a str>,
+    /// Whether the findings' snippets were redacted. Recorded on each finding
+    /// so a surface that must never show a secret (MCP) can withhold the
+    /// snippets of a `--show-secrets` scan.
+    pub redacted: bool,
+}
+
+/// One finding as stored: its record id, whether its snippet was redacted,
+/// and the match itself.
+#[derive(Debug, Clone, Deserialize)]
+pub struct StoredFinding {
+    /// The record id (`finding:…`), as `get_record` and `neighbors` accept.
+    // Selected as `fid`: `OMIT id` would drop a column aliased `id` too.
+    #[serde(rename = "fid")]
+    pub id: String,
+    /// Whether the snippet was redacted when stored. Absent on findings written
+    /// before this was recorded, and on findings written outside a scan, which
+    /// therefore read as unredacted.
+    #[serde(default)]
+    pub redacted: bool,
+    /// The finding.
+    #[serde(flatten)]
+    pub m: Match,
+}
+
+/// A match as `write_file` stores it, with its redaction flag.
+#[derive(Serialize)]
+struct FindingRow<'a> {
+    #[serde(flatten)]
+    m: &'a Match,
+    redacted: bool,
 }
 
 /// A parsed finding filter: the SQL to run, what to bind, and **which result
@@ -518,7 +548,19 @@ impl Store {
             .bind(("file", RecordId::from(("file", w.meta.hash.as_str()))))
             .bind(("h", w.meta.hash.clone()))
             .bind(("meta", w.meta.clone()))
-            .bind(("data", w.matches.to_vec()))
+            .bind((
+                "data",
+                serde_json::to_value(
+                    w.matches
+                        .iter()
+                        .map(|m| FindingRow {
+                            m,
+                            redacted: w.redacted,
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .context("serialize findings")?,
+            ))
             .bind(("lang", lang))
             .bind(("symbols", symbols))
             .bind(("ind", w.indicators.clone().unwrap_or_default()))
@@ -584,6 +626,18 @@ impl Store {
         // seen first; unrated findings sort last. Stable, so same-severity
         // findings keep their storage order.
         rows.sort_by_key(|m| std::cmp::Reverse(m.severity.map(|s| s.weight() + 1).unwrap_or(0)));
+        Ok(rows)
+    }
+
+    /// Stored findings with their record ids and redaction flags, worst first
+    /// like [`search_findings`](Self::search_findings), for the same filter.
+    pub async fn search_stored(&self, filter: &str) -> Result<Vec<StoredFinding>> {
+        let plan = FilterPlan::parse(
+            filter,
+            "SELECT type::string(id) AS fid, * OMIT id FROM finding",
+        )?;
+        let mut rows: Vec<StoredFinding> = plan.run(&self.db).await.context("search findings")?;
+        rows.sort_by_key(|r| std::cmp::Reverse(r.m.severity.map(|s| s.weight() + 1).unwrap_or(0)));
         Ok(rows)
     }
 
@@ -1877,6 +1931,7 @@ mod tests {
             ast: Some(("py", serde_json::json!([{"name": "f"}]))),
             indicators: Some(ind.clone()),
             contained_in: Some("outer"),
+            redacted: true,
         };
         store.write_file(&w).await.unwrap();
         // Rewriting replaces rather than adds.
@@ -1902,6 +1957,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn write(meta: &FileMeta, matches: &[Match], redacted: bool) -> FileWrite<'static> {
+        FileWrite {
+            meta: Box::leak(Box::new(meta.clone())),
+            matches: Box::leak(matches.to_vec().into_boxed_slice()),
+            ast: None,
+            indicators: None,
+            contained_in: None,
+            redacted,
+        }
+    }
+
+    #[tokio::test]
+    async fn write_file_records_whether_snippets_were_redacted() {
+        let (store, dir) = filled_store("redacted-flag", 0, 0).await;
+        let a = sample_meta("ha", "a.env");
+        let b = sample_meta("hb", "b.env");
+        store
+            .write_file(&write(&a, &[sample_match("r", "a.env")], true))
+            .await
+            .unwrap();
+        store
+            .write_file(&write(&b, &[sample_match("r", "b.env")], false))
+            .await
+            .unwrap();
+        let rows = store.search_stored("").await.unwrap();
+        let by_path = |p: &str| rows.iter().find(|r| r.m.path == p).unwrap();
+        assert!(by_path("a.env").redacted);
+        assert!(!by_path("b.env").redacted);
+        assert!(by_path("a.env").id.starts_with("finding:"));
+        // The id is one get_record accepts.
+        assert!(store
+            .get_record(&by_path("a.env").id)
+            .await
+            .unwrap()
+            .is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn old_rows_without_the_flag_are_withheld() {
+        // add_finding writes no `redacted` field, like every row before it existed.
+        let (store, dir) = filled_store("redacted-old", 0, 0).await;
+        store
+            .upsert_file(&sample_meta("aaa", "a.env"))
+            .await
+            .unwrap();
+        store
+            .add_finding(&sample_match("r", "a.env"), "aaa")
+            .await
+            .unwrap();
+        let rows = store.search_stored("").await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].redacted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn search_stored_is_worst_first() {
+        let (store, dir) = filled_store("stored-order", 0, 0).await;
+        let mut low = sample_match("low", "a.env");
+        low.severity = Some(exfil_core::Severity::Low);
+        let mut critical = sample_match("crit", "b.env");
+        critical.severity = Some(exfil_core::Severity::Critical);
+        store
+            .write_file(&write(&sample_meta("ha", "a.env"), &[low], true))
+            .await
+            .unwrap();
+        store
+            .write_file(&write(&sample_meta("hb", "b.env"), &[critical], true))
+            .await
+            .unwrap();
+        let rows = store.search_stored("").await.unwrap();
+        let rules: Vec<&str> = rows.iter().map(|r| r.m.rule.as_str()).collect();
+        assert_eq!(rules, ["crit", "low"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     #[ignore = "benchmark"]
     async fn bench_write_paths() {
@@ -1919,6 +2051,7 @@ mod tests {
                     ast: None,
                     indicators: Some(ind.clone()),
                     contained_in: None,
+                    redacted: true,
                 })
                 .await
                 .unwrap();
