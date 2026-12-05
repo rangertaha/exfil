@@ -625,6 +625,15 @@ mod tests {
                 "get indicators",
                 call(&ctx, "get", json!({"id": "indicators:zzz"})).await,
             ),
+            (
+                "resource finding",
+                rpc(
+                    &ctx,
+                    "resources/read",
+                    json!({"uri": format!("exfil://finding/{id}")}),
+                )
+                .await,
+            ),
         ];
         for format in ["text", "json", "markdown", "junit", "sarif"] {
             replies.push((
