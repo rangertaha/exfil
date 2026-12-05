@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 
-use super::{key_path, line_after, object_key_lines, Parsed};
+use super::{key_path, object_key_lines, Lines, Parsed};
 use crate::vuln::Ecosystem;
 
 const ECO: Ecosystem = Ecosystem::PyPI;
@@ -11,6 +11,7 @@ const ECO: Ecosystem = Ecosystem::PyPI;
 pub(super) fn toml_lock(content: &str) -> Result<Parsed> {
     let doc: toml::Value = toml::from_str(content).context("lockfile is not valid TOML")?;
     let mut out = Parsed::default();
+    let lines = Lines::new(content);
     let mut cursor = 0;
     for pkg in doc
         .get("package")
@@ -20,7 +21,7 @@ pub(super) fn toml_lock(content: &str) -> Result<Parsed> {
     {
         let name = pkg.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let version = pkg.get("version").and_then(|v| v.as_str()).unwrap_or("");
-        cursor = line_after(content, &format!("name = \"{name}\""), cursor);
+        cursor = lines.after(&format!("name = \"{name}\""), cursor);
         // uv: the project itself and workspace members are editable or
         // virtual sources, not PyPI releases.
         let local = pkg

@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 
-use super::{line_after, Parsed};
+use super::{Lines, Parsed};
 use crate::vuln::Ecosystem;
 
 /// `composer.lock`: `packages` and `packages-dev`. Branch versions
@@ -11,6 +11,7 @@ pub(super) fn composer_lock(content: &str) -> Result<Parsed> {
     let json: serde_json::Value =
         serde_json::from_str(content).context("composer.lock is not valid JSON")?;
     let mut out = Parsed::default();
+    let lines = Lines::new(content);
     let mut cursor = 0;
     for section in ["packages", "packages-dev"] {
         for pkg in json
@@ -21,7 +22,7 @@ pub(super) fn composer_lock(content: &str) -> Result<Parsed> {
         {
             let name = pkg.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let version = pkg.get("version").and_then(|v| v.as_str()).unwrap_or("");
-            cursor = line_after(content, &format!("\"name\": \"{name}\""), cursor);
+            cursor = lines.after(&format!("\"name\": \"{name}\""), cursor);
             // Branch checkouts (`dev-main`, `2.x-dev`) are not releases.
             if version.starts_with("dev-") || version.ends_with("-dev") {
                 out.skipped += 1;

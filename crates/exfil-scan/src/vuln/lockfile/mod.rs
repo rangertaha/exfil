@@ -252,19 +252,36 @@ pub fn parse(eco: Ecosystem, path: &Path, content: &str) -> Result<Parsed> {
     }
 }
 
-/// 1-based line of the first line after line `after` containing `needle`;
-/// falls back to the first anywhere, then to 1. Walking a lockfile's entries
-/// in order with the previous entry's line as `after` gives a repeated name
-/// (the same crate at two versions) each its own line.
-fn line_after(content: &str, needle: &str, after: u32) -> u32 {
-    content
-        .lines()
-        .enumerate()
-        .skip(after as usize)
-        // At the start of the line: an entry's own `name = "x"` key, not a
-        // mention inside another entry's inline dependency table.
-        .find(|(_, l)| l.trim_start().starts_with(needle))
-        .map_or_else(|| line_of(content, needle), |(i, _)| i as u32 + 1)
+/// A lockfile's lines, split once, for locating entries in order.
+pub(super) struct Lines<'a> {
+    content: &'a str,
+    lines: Vec<&'a str>,
+}
+
+impl<'a> Lines<'a> {
+    pub(super) fn new(content: &'a str) -> Self {
+        Self {
+            content,
+            lines: content.lines().collect(),
+        }
+    }
+
+    /// 1-based line of the first line after line `after` that starts (past
+    /// indentation) with `needle`; falls back to the first line anywhere
+    /// containing it, then to 1. Walking a lockfile's entries in order with
+    /// the previous entry's line as `after` gives a repeated name (the same
+    /// crate at two versions) each its own line, and costs one pass over the
+    /// file in all rather than one per entry.
+    pub(super) fn after(&self, needle: &str, after: u32) -> u32 {
+        self.lines
+            .iter()
+            .enumerate()
+            .skip(after as usize)
+            // At the start of the line: an entry's own `name = "x"` key, not
+            // a mention inside another entry's inline dependency table.
+            .find(|(_, l)| l.trim_start().starts_with(needle))
+            .map_or_else(|| line_of(self.content, needle), |(i, _)| i as u32 + 1)
+    }
 }
 
 /// 1-based line of the first line containing `needle`, or 1.
@@ -305,6 +322,23 @@ mod tests {
             Some(Ecosystem::Packagist)
         );
         assert_eq!(detect(Path::new("my-yarn.lock.bak")), None);
+    }
+
+    /// Locating each entry's line walks forward from the last one, so a
+    /// lockfile with tens of thousands of packages parses in linear time.
+    #[test]
+    fn a_large_cargo_lock_parses_quickly() {
+        let mut lock = String::from("version = 3\n");
+        for i in 0..20_000 {
+            lock.push_str(&format!(
+                "\n[[package]]\nname = \"crate{i}\"\nversion = \"1.0.{i}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+            ));
+        }
+        let t = std::time::Instant::now();
+        let p = parse(Ecosystem::CratesIo, Path::new("Cargo.lock"), &lock).unwrap();
+        assert_eq!(p.packages.len(), 20_000);
+        assert_eq!(p.packages[19_999].line, 5 * 19_999 + 4);
+        assert!(t.elapsed().as_secs() < 3, "took {:?}", t.elapsed());
     }
 
     /// Each format's fix command uses its own tool.
