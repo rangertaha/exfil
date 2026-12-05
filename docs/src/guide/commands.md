@@ -301,7 +301,7 @@ exfil plugin config scan   # interactive: prompts for top-ports, pre-filled with
 
 | Command | What it does |
 |---|---|
-| `exfil mcp` | Run an MCP server on stdio giving AI agents exfil's whole tool surface (30 tools: query, scan, catalog, model, maintenance) |
+| `exfil mcp` | Run an MCP server on stdio giving AI agents exfil's whole tool surface (36 tools: query, scan, catalog, model, maintenance) |
 | `exfil config` | Show the resolved config path and contents |
 | `exfil store export` | Export the whole graph as a portable snapshot (CBOR or JSON) |
 | `exfil store gc` | Garbage-collect unreachable records |
@@ -311,7 +311,7 @@ exfil plugin config scan   # interactive: prompts for top-ports, pre-filled with
 ## AI agents (MCP)
 
 `exfil mcp` speaks [MCP](https://modelcontextprotocol.io/) over stdio, exposing
-**30 tools** — everything the CLI does, not just reading results. Point any MCP
+**36 tools** — everything the CLI does, not just reading results. Point any MCP
 client at the binary:
 
 ```jsonc
@@ -326,9 +326,10 @@ a report, all in one session:
 | Query results | `search` `graph` `neighbors` `get` `analyze` `stats` `export` |
 | Inspect config | `rules` `cwe` `datasets` `feeds` `sources` `config` `plugin_settings` |
 | Scan | `scan` (path, `processes`, `host:port`, host/CIDR + ports, or a URL) |
-| Manage catalog | `pull` `feed_add` `feed_rm` `dataset_rm` `plugin_set` |
+| Manage catalog | `pull` `feed_add` `feed_rm` `dataset_rm` `plugin_set` `plugin_remove` |
 | Post-scan passes | `normalize` `annotate_cwe` `check_dns` `check_whois` |
-| Path model | `hmm_train` `hmm_score` `hmm_status` `hmm_eval` |
+| Path model | `train` `model_score` `model_eval` `model_get` `model_list` `model_remove` |
+| Scan runs | `run_list` `run_get` `run_remove` |
 | Maintenance | `gc` `clean` |
 
 Every tool's description is prefixed with what it does beyond reading, so an
@@ -337,8 +338,14 @@ agent sees the consequence before it calls:
 - `[read-only]` — changes nothing
 - `[writes to the local store]` — modifies the findings store or catalog
 - `[network: reaches remote systems]` — `scan` on a remote target, `pull`,
-  `check dns`, `check whois`
+  `check_dns`, `check_whois`
 - `[DESTRUCTIVE: deletes stored data]` — `clean`
+
+Every tool returns typed JSON (`structuredContent`, with an `outputSchema`), and
+errors name their `kind` and the argument at fault. The server also offers
+resources (`exfil://docs/query-syntax`, `exfil://rules`, `exfil://finding/{id}`,
+`exfil://run/{name}`) and prompts (`triage`, `explain_finding`). See
+[Integrations](../architecture/integrations.md) for the details.
 
 > Pass `--store` / `--config` to `exfil mcp` as usual; the server honors them for
 > every tool. Since the surface includes network scans and store deletion, point

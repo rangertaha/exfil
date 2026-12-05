@@ -304,6 +304,7 @@ fn mcp_legacy_and_modern_sessions() {
     assert_eq!(tools.len(), 36);
     for t in tools {
         assert!(t["annotations"].is_object(), "{t}");
+        assert_eq!(t["outputSchema"]["type"], "object", "{t}");
         assert_eq!(
             t["inputSchema"]["additionalProperties"],
             json!(false),
@@ -351,8 +352,27 @@ fn mcp_legacy_and_modern_sessions() {
                "params": {"name": "search", "arguments": {"query": ""}, "_meta": meta("2026-07-28")}}),
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                "params": {"name": "search", "arguments": {"query": ""}, "_meta": meta("2030-01-01")}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "resources/read",
+               "params": {"uri": "exfil://docs/query-syntax", "_meta": meta("2026-07-28")}}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "prompts/get",
+               "params": {"name": "triage", "arguments": {"target": "."}, "_meta": meta("2026-07-28")}}),
     ]);
-    assert_eq!(modern.len(), 3, "{modern:?}");
+    assert_eq!(modern.len(), 5, "{modern:?}");
+    assert!(modern[0]["result"]["capabilities"]["resources"].is_object());
+    assert!(
+        modern[3]["result"]["contents"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("run=")),
+        "{}",
+        modern[3]
+    );
+    assert!(
+        modern[4]["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("scan")),
+        "{}",
+        modern[4]
+    );
     assert!(modern[0]["result"]["supportedVersions"]
         .as_array()
         .unwrap()

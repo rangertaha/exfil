@@ -273,8 +273,8 @@ exfil scan ./project --budget 20%    # worst-first, stops at 20%
 exfil scan ./project --budget 30s    # …or after 30 seconds
 ```
 
-Agents reach the same three via the MCP tools `hmm_train`, `hmm_score` and
-`hmm_status` ([Integrations](./integrations.md)).
+Agents reach the same through the MCP tools `train`, `model_score`, `model_get`
+and `model_eval` ([Integrations](./integrations.md)).
 
 ---
 
