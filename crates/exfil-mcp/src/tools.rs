@@ -648,6 +648,107 @@ pub fn exists(name: &str) -> bool {
     find(name).is_some()
 }
 
+/// The JSON type of a value, as an error message names it.
+fn json_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Check a call's arguments against the tool's [`Param`]s before it runs, and
+/// return them normalized: a whole-number float given for an integer becomes
+/// an integer, and an empty string for an optional argument is dropped (it
+/// means "not given"). The first failure wins, and names the field at fault.
+///
+/// `tool` must be an advertised tool.
+pub fn validate(tool: &str, args: &Value) -> Result<Value, ToolError> {
+    let t = find(tool).expect("validate is only called for advertised tools");
+    let given = match args {
+        Value::Null => serde_json::Map::new(),
+        Value::Object(map) => map.clone(),
+        _ => {
+            return Err(ToolError::invalid(
+                "arguments",
+                "arguments must be an object",
+            ))
+        }
+    };
+    let param = |k: &str| t.params.iter().find(|p| p.name == k);
+
+    for k in given.keys() {
+        if param(k).is_none() {
+            let takes = if t.params.is_empty() {
+                format!("{tool} takes no arguments")
+            } else {
+                let names: Vec<&str> = t.params.iter().map(|p| p.name).collect();
+                format!("{tool} takes: {}", names.join(", "))
+            };
+            return Err(ToolError::invalid(
+                k,
+                format!("unknown argument {k:?}; {takes}"),
+            ));
+        }
+    }
+
+    let mut out = serde_json::Map::new();
+    for (k, v) in given {
+        let p = param(&k).expect("checked above");
+        let ok = match p.kind {
+            Kind::String => v.is_string(),
+            Kind::Boolean => v.is_boolean(),
+            Kind::Number => v.is_number(),
+            Kind::Integer => {
+                v.is_i64() || v.is_u64() || v.as_f64().is_some_and(|f| f.fract() == 0.0)
+            }
+        };
+        if !ok {
+            return Err(ToolError::invalid(
+                &k,
+                format!("expected {}, got {}", p.kind.word(), json_type(&v)),
+            ));
+        }
+        let v = match (p.kind, v.as_f64()) {
+            (Kind::Integer, Some(f)) if !v.is_i64() && !v.is_u64() => json!(f as i64),
+            _ => v,
+        };
+        if !p.required && v.as_str() == Some("") {
+            continue;
+        }
+        out.insert(k, v);
+    }
+
+    for p in t.params {
+        let v = out.get(p.name);
+        if p.required && v.is_none_or(|v| v.as_str() == Some("")) {
+            return Err(ToolError::invalid(
+                p.name,
+                format!("missing required argument {:?}", p.name),
+            ));
+        }
+        let Some(v) = v else { continue };
+        if !p.choices.is_empty() && !v.as_str().is_some_and(|s| p.choices.contains(&s)) {
+            return Err(ToolError::invalid(
+                p.name,
+                format!("must be one of: {}", p.choices.join(", ")),
+            ));
+        }
+        if let Some(n) = v.as_f64() {
+            if let Some(min) = p.min.filter(|&min| n < min) {
+                return Err(ToolError::invalid(p.name, format!("must be >= {min}")));
+            }
+            if let Some(max) = p.max.filter(|&max| n > max) {
+                return Err(ToolError::invalid(p.name, format!("must be <= {max}")));
+            }
+        }
+    }
+    Ok(Value::Object(out))
+}
+
 /// Run one named tool with its arguments.
 ///
 /// A bad `budget` is an `invalid_argument`; any other failure is `failed`.
@@ -797,6 +898,7 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ErrorKind;
 
     #[test]
     fn every_tool_is_dispatchable_and_tagged() {
@@ -903,6 +1005,80 @@ mod tests {
         );
         assert!(schema("stats").get("required").is_none());
         assert_eq!(schema("stats")["additionalProperties"], json!(false));
+    }
+
+    fn kind_field_msg(r: Result<Value, ToolError>) -> (ErrorKind, Option<String>, String) {
+        let e = r.unwrap_err();
+        (e.kind, e.field, e.message)
+    }
+
+    #[test]
+    fn unknown_argument_lists_the_real_ones() {
+        let (k, f, m) = kind_field_msg(validate("scan", &json!({"path": "/x"})));
+        assert_eq!(k, ErrorKind::InvalidArgument);
+        assert_eq!(f.as_deref(), Some("path"));
+        assert!(
+            m.starts_with("unknown argument \"path\"; scan takes: target, ports"),
+            "{m}"
+        );
+        let (_, _, m) = kind_field_msg(validate("stats", &json!({"x": 1})));
+        assert!(m.ends_with("stats takes no arguments"), "{m}");
+    }
+
+    #[test]
+    fn missing_required_wrong_type_choices_and_range() {
+        assert_eq!(
+            kind_field_msg(validate("scan", &json!({}))).1.as_deref(),
+            Some("target")
+        );
+        assert_eq!(
+            kind_field_msg(validate("scan", &json!({"target": ""})))
+                .1
+                .as_deref(),
+            Some("target")
+        );
+        let (_, f, m) = kind_field_msg(validate("scan", &json!({"target": 5})));
+        assert_eq!(
+            (f.as_deref(), m.as_str()),
+            (Some("target"), "expected string, got number")
+        );
+        let (_, _, m) = kind_field_msg(validate("analyze", &json!({"format": "pdf"})));
+        assert_eq!(m, "must be one of: text, json, markdown, junit, sarif");
+        let (_, _, m) = kind_field_msg(validate("train", &json!({"states": 65})));
+        assert_eq!(m, "must be <= 64");
+    }
+
+    #[test]
+    fn integer_edges() {
+        assert_eq!(
+            validate("train", &json!({"states": 5.0})).unwrap()["states"],
+            json!(5)
+        );
+        assert!(validate("train", &json!({"states": 5.5})).is_err());
+        assert!(validate("train", &json!({"states": "5"})).is_err());
+        assert_eq!(
+            kind_field_msg(validate("scan", &json!({"target": "/t", "max_pages": 0}))).2,
+            "must be >= 1"
+        );
+    }
+
+    #[test]
+    fn empty_optional_strings_mean_absent() {
+        assert_eq!(
+            validate("analyze", &json!({"format": ""})).unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            validate("search", &json!({"query": ""})).unwrap(),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn arguments_that_are_not_an_object_are_invalid() {
+        assert_eq!(validate("search", &Value::Null).unwrap(), json!({}));
+        let (_, f, _) = kind_field_msg(validate("search", &json!(["q"])));
+        assert_eq!(f.as_deref(), Some("arguments"));
     }
 
     #[test]

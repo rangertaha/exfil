@@ -76,6 +76,10 @@ async fn call_tool(ctx: &Ctx, params: Option<&Value>) -> std::result::Result<Val
         return Err(format!("unknown tool {name:?}"));
     }
 
+    let args = match tools::validate(name, &args) {
+        Ok(args) => args,
+        Err(e) => return Ok(e.to_result()),
+    };
     Ok(match tools::dispatch(ctx, name, &args).await {
         Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
         Err(e) => e.to_result(),
@@ -288,6 +292,17 @@ mod tests {
         // The text block is the same JSON.
         let text: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(text, r["structuredContent"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn bad_argument_comes_back_as_invalid_argument() {
+        let (ctx, base) = ctx_with_finding().await;
+        let resp = call(&ctx, "scan", json!({"path": "/x"})).await;
+        let r = &resp["result"];
+        assert_eq!(r["isError"], json!(true), "{resp}");
+        assert_eq!(r["structuredContent"]["error"]["kind"], "invalid_argument");
+        assert_eq!(r["structuredContent"]["error"]["field"], "path");
         let _ = std::fs::remove_dir_all(&base);
     }
 
