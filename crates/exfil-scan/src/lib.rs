@@ -237,6 +237,10 @@ struct Compiled {
 /// Scans text files by matching a set of regex [`Rule`]s line by line.
 pub struct RegexScanner {
     rules: Vec<Compiled>,
+    /// Every rule's pattern in one set, so each line is searched once to
+    /// learn which rules can match it, and only those run. `None` when the
+    /// set cannot be built (too large), in which case every rule runs.
+    set: Option<regex::RegexSet>,
     /// Whether matched values appear in the clear in the findings this
     /// produces. This is the scanner that finds credentials, so it is the one
     /// the policy is really about.
@@ -261,10 +265,20 @@ impl RegexScanner {
                 .with_context(|| format!("compile rule {:?} pattern", rule.name))?;
             compiled.push(Compiled { rule, re });
         }
-        Ok(Self {
-            rules: compiled,
+        Ok(Self::from_compiled(compiled))
+    }
+
+    fn from_compiled(rules: Vec<Compiled>) -> Self {
+        // One rule gains nothing from a set; past that, a set a pattern makes
+        // too large to build just means every rule runs, as before.
+        let set = (rules.len() > 1)
+            .then(|| regex::RegexSet::new(rules.iter().map(|c| c.re.as_str())).ok())
+            .flatten();
+        Self {
+            rules,
+            set,
             policy: Default::default(),
-        })
+        }
     }
 
     /// Compile rules leniently: patterns that don't compile are skipped (with
@@ -289,13 +303,7 @@ impl RegexScanner {
                 Err(_) => skipped.push(rule.name),
             }
         }
-        (
-            Self {
-                rules: compiled,
-                policy: Default::default(),
-            },
-            skipped,
-        )
+        (Self::from_compiled(compiled), skipped)
     }
 
     /// Show matched values in the clear rather than masking them — for
@@ -332,27 +340,42 @@ impl Scanner for RegexScanner {
         let path_str = path.to_string_lossy().into_owned();
         let mut matches = Vec::new();
 
-        for c in &self.rules {
-            // Every hit, not just the first on each line: two keys side by side
-            // are two findings, and a minified file is one very long line.
-            for hit in crate::text::hits(&text, &c.re) {
-                matches.push(Match {
-                    rule: c.rule.name.clone(),
-                    path: path_str.clone(),
-                    line: hit.line,
-                    col: hit.col,
-                    snippet: exfil_core::Snippet::around(
-                        hit.line_text,
-                        hit.col,
-                        hit.text,
-                        self.policy,
-                    ),
-                    severity: c.rule.severity,
-                    cwe: c.rule.cwe.clone(),
-                    cve: c.rule.cve.clone(),
-                    known_exploited: None,
-                    epss: None,
-                });
+        let mut push = |c: &Compiled, hit: crate::text::Hit<'_>| {
+            matches.push(Match {
+                rule: c.rule.name.clone(),
+                path: path_str.clone(),
+                line: hit.line,
+                col: hit.col,
+                snippet: exfil_core::Snippet::around(hit.line_text, hit.col, hit.text, self.policy),
+                severity: c.rule.severity,
+                cwe: c.rule.cwe.clone(),
+                cve: c.rule.cve.clone(),
+                known_exploited: None,
+                epss: None,
+            });
+        };
+        match &self.set {
+            // One search per line finds the rules that can match it; only
+            // those run. Same lines, same patterns, so the same findings.
+            Some(set) => {
+                for (idx, line_text) in text.lines().enumerate() {
+                    for i in set.matches(line_text).iter() {
+                        let c = &self.rules[i];
+                        for hit in crate::text::line_hits(idx, line_text, &c.re) {
+                            push(c, hit);
+                        }
+                    }
+                }
+            }
+            None => {
+                for c in &self.rules {
+                    // Every hit, not just the first on each line: two keys
+                    // side by side are two findings, and a minified file is
+                    // one very long line.
+                    for hit in crate::text::hits(&text, &c.re) {
+                        push(c, hit);
+                    }
+                }
             }
         }
         // Rules are the outer loop, but findings stream to a reader in file
@@ -365,6 +388,33 @@ impl Scanner for RegexScanner {
 
 #[cfg(test)]
 mod tests {
+    /// The one-pass prefilter finds exactly what running every rule on
+    /// every line finds: same findings, same order.
+    #[test]
+    fn the_rule_set_prefilter_changes_nothing_found() {
+        let mut rules = builtin_rules();
+        let proto = rules[0].clone();
+        for (n, pat) in [r"^start\w+", r"end$", r"(?i)passw(or)?d\s*=\s*\S+", r"a.c"]
+            .iter()
+            .enumerate()
+        {
+            let mut r = proto.clone();
+            r.name = format!("extra-{n}");
+            r.pattern = pat.to_string();
+            rules.push(r);
+        }
+        let with_set = RegexScanner::new(rules.clone()).unwrap();
+        assert!(with_set.set.is_some());
+        let mut without = RegexScanner::new(rules).unwrap();
+        without.set = None;
+        let text = "startHere and end\r\nAWS=AKIA0123456789ABCDEF AKIA0123456789ABCDE1\n\
+                    PASSWORD = hunter2 abc a\u{e9}c\nnothing\n\nghp_abcdefghijklmnopqrstuvwxyz0123456789 end";
+        let a = with_set.scan(Path::new("x"), text.as_bytes()).unwrap();
+        let b = without.scan(Path::new("x"), text.as_bytes()).unwrap();
+        assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        assert!(a.len() >= 6, "{a:?}");
+    }
+
     use super::*;
 
     #[test]

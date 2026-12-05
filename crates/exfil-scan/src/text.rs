@@ -44,14 +44,21 @@ pub fn hits<'t>(content: &'t str, re: &'t Regex) -> impl Iterator<Item = Hit<'t>
     content
         .lines()
         .enumerate()
-        .flat_map(move |(idx, line_text)| {
-            re.find_iter(line_text).map(move |m| Hit {
-                line: idx as u32 + 1,
-                col: line_text[..m.start()].chars().count() as u32 + 1,
-                text: m.as_str(),
-                line_text,
-            })
-        })
+        .flat_map(move |(idx, line_text)| line_hits(idx, line_text, re))
+}
+
+/// Every match of `re` in one line, the `idx`-th (0-based) of its file.
+pub fn line_hits<'t>(
+    idx: usize,
+    line_text: &'t str,
+    re: &'t Regex,
+) -> impl Iterator<Item = Hit<'t>> + 't {
+    re.find_iter(line_text).map(move |m| Hit {
+        line: idx as u32 + 1,
+        col: line_text[..m.start()].chars().count() as u32 + 1,
+        text: m.as_str(),
+        line_text,
+    })
 }
 
 #[cfg(test)]
