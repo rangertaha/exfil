@@ -101,6 +101,8 @@ pub struct Summary {
     pub ruleset_changed: bool,
     /// Wall-clock time spent writing records and findings into the store.
     pub store_time: std::time::Duration,
+    /// The name of the run this scan recorded, which `run=<name>` filters on.
+    pub run: Option<String>,
 }
 
 /// Content a scan recorded but did not search, by reason.
@@ -463,10 +465,12 @@ async fn scan_streaming(
         persist_outcome(store, redacted, res, &mut summary, &mut hashes).await?;
     }
 
+    let run = plan.run_name(started_at);
+    summary.run = Some(run.clone());
     store
         .commit_scan(
             &ScanRecord {
-                name: plan.run_name(started_at),
+                name: run,
                 root: root.display().to_string(),
                 host,
                 started_at,
@@ -705,10 +709,12 @@ async fn scan_ranked(
     }
     summary.skipped = total.saturating_sub(attempted);
 
+    let run = plan.run_name(started_at);
+    summary.run = Some(run.clone());
     store
         .commit_scan(
             &ScanRecord {
-                name: plan.run_name(started_at),
+                name: run,
                 root: root.display().to_string(),
                 host,
                 started_at,
@@ -1007,10 +1013,12 @@ pub async fn scan_remote(
         }
     }
 
+    let run = plan::generated_run_name(started_at);
+    summary.run = Some(run.clone());
     store
         .commit_scan(
             &ScanRecord {
-                name: plan::generated_run_name(started_at),
+                name: run,
                 root: format!("{host}:{root}"),
                 host,
                 started_at,
@@ -1269,6 +1277,21 @@ mod tests {
     /// rescan, and every unchanged file keeps its stat fast-path — so the new
     /// rules never see them. The fingerprint is what makes the next scan
     /// distrust "unchanged".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn summary_names_its_run() {
+        let (store_dir, tree) = ranked_tree("run-name", 1);
+        let pipeline = default_pipeline().unwrap();
+        let store = Store::open_findings(&store_dir).await.unwrap();
+        let plan = ScanPlan {
+            name: "r1".into(),
+            ..Default::default()
+        };
+        let summary = scan_with_plan(&tree, &pipeline, &store, Some(&store_dir), None, &plan)
+            .await
+            .unwrap();
+        assert_eq!(summary.run.as_deref(), Some("r1"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn findings_record_the_pipelines_snippet_policy() {
         use exfil_core::SnippetPolicy;

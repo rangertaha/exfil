@@ -571,8 +571,12 @@ fn mcp_server_scans_and_lists_the_wider_surface() {
 
     // The scan ran and wrote to the store.
     let scanned: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
-    let scan_text = scanned["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(scan_text.contains("scanned"), "{scan_text}");
+    assert!(
+        scanned["result"]["structuredContent"]["files"]
+            .as_u64()
+            .is_some_and(|n| n > 0),
+        "{scanned}"
+    );
 
     // …and the very next tool call sees its findings.
     let stats: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();

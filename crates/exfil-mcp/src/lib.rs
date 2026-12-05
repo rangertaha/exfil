@@ -914,6 +914,83 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn scan_is_typed_with_coverage_warnings_and_run() {
+        let (ctx, base) = ctx_with_finding().await;
+        let tree = base.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("leak.env"), "AWS=AKIA0123456789ABCDEF\n").unwrap();
+        let r = call(
+            &ctx,
+            "scan",
+            json!({"target": tree.to_str().unwrap(), "name": "t1"}),
+        )
+        .await;
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["run"], "t1", "{r}");
+        assert_eq!(sc["coverage"]["complete"], json!(true), "{r}");
+        assert_eq!(sc["next"], "search with query \"run=t1\"");
+        let by = &sc["by_severity"];
+        assert!(
+            by["critical"].as_u64().unwrap() + by["high"].as_u64().unwrap() >= 1,
+            "{r}"
+        );
+        assert_conforms("scan", sc);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn budgeted_scan_is_not_complete() {
+        let (ctx, base) = ctx_with_finding().await;
+        let tree = base.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        for i in 0..3 {
+            std::fs::write(tree.join(format!("f{i}.txt")), format!("file {i}\n")).unwrap();
+        }
+        let r = call(
+            &ctx,
+            "scan",
+            json!({"target": tree.to_str().unwrap(), "budget": "1"}),
+        )
+        .await;
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["coverage"]["complete"], json!(false), "{r}");
+        let kinds: Vec<&str> = sc["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["kind"].as_str().unwrap())
+            .collect();
+        assert!(kinds.contains(&"partial_coverage"), "{kinds:?}");
+        assert_conforms("scan", sc);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_result_without_a_run_validates() {
+        let result = output::ScanResult {
+            run: None,
+            target: "x".into(),
+            unit: "files".into(),
+            mode: "passive".into(),
+            files: 0,
+            unchanged: 0,
+            matches: 0,
+            unreadable: 0,
+            by_severity: output::BySeverity::default(),
+            coverage: output::Coverage {
+                complete: true,
+                examined: 0,
+                candidates: 0,
+                percent: 100.0,
+                ranking: "walk-order".into(),
+            },
+            warnings: vec![],
+            next: None,
+        };
+        assert_conforms("scan", &serde_json::to_value(result).unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn scan_tool_walks_a_tree_into_the_store() {
         let (ctx, base) = ctx_with_finding().await;
         let tree = base.join("tree");
@@ -921,9 +998,9 @@ mod tests {
         std::fs::write(tree.join("leak.env"), "AWS=AKIA0123456789ABCDEF\n").unwrap();
 
         let resp = call(&ctx, "scan", json!({"target": tree.to_str().unwrap()})).await;
-        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("scanned 1 files"), "{text}");
-        assert!(text.contains("passive"), "{text}");
+        let sc = &resp["result"]["structuredContent"];
+        assert_eq!(sc["files"], json!(1), "{resp}");
+        assert_eq!(sc["mode"], "passive", "{resp}");
 
         // The finding is queryable straight afterwards.
         let search = call(&ctx, "search", json!({"query": "aws"})).await;
