@@ -404,7 +404,8 @@ pub struct FileMeta {
     /// Modification time since the Unix epoch, as [`mtime_stamp`] renders it
     /// (stringly, for portability across stores).
     pub mtime: String,
-    /// blake3 of the contents (hex); used as the file's content-addressed id.
+    /// The file's record id (hex): blake3 of its path and contents, so the
+    /// same bytes at two paths are two records.
     pub hash: String,
 }
 

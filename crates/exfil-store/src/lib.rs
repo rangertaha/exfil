@@ -351,8 +351,7 @@ impl Store {
         &self.db
     }
 
-    /// Upsert one file's metadata, keyed by its content hash (dedup: the same
-    /// content seen at two paths keeps one record, last path wins).
+    /// Upsert one file's metadata, keyed by its `hash` (its record id).
     pub async fn upsert_file(&self, meta: &FileMeta) -> Result<()> {
         let _: Option<FileMeta> = self
             .db

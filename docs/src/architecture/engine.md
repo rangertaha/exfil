@@ -395,7 +395,7 @@ Back in the drain loop, for each scanned file the engine writes
 
 ```mermaid
 flowchart LR
-    FR["FileResult"] --> UF["upsert_file(meta)<br/>keyed by content hash"]
+    FR["FileResult"] --> UF["upsert_file(meta)<br/>keyed by path + content hash"]
     UF --> CF["clear_findings(hash)<br/>⚠ remove stale findings first"]
     CF --> AF["add_finding(m) × N<br/>+ in_file edge"]
     AF --> AST{"has AST<br/>symbols?"}
@@ -414,8 +414,9 @@ never *duplicate* findings. The engine's integration test rescans a tree three
 times and asserts the finding count stays correct
 ([`lib.rs:524`](../../crates/exfil-engine/src/lib.rs#L524)).
 
-Because files are **content-addressed** (the record id *is* the blake3 hash),
-editing a file produces a *new* record at the new hash; the old content's record
+Because a file's record id is the blake3 hash of its path and content (so the
+same bytes at two paths are two records, each with its own findings), editing a
+file produces a *new* record at the new id; the old content's record
 lingers, orphaned, until [garbage collection](./store.md#gc) prunes it.
 
 Finally, `commit_scan` ([`lib.rs:302`](../../crates/exfil-engine/src/lib.rs#L302))

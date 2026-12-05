@@ -1124,16 +1124,20 @@ fn process_file(
     } else {
         std::fs::read(path).with_context(|| format!("read {}", path.display()))?
     };
-    let hash = if oversize {
+    let content_hash = if oversize {
         hash_file_streaming(path).with_context(|| format!("hash {}", path.display()))?
     } else {
         blake3::hash(&content).to_hex().to_string()
     };
+    // Keyed by where the file is as well as what it holds: the same bytes at
+    // two paths are two files, each with its own findings and stat entry.
+    let abs_str = abs.display().to_string();
+    let hash = record_id(&content_hash, &abs_str, true);
     let own = ownership(&md);
 
     let meta = FileMeta {
         path: path.display().to_string(),
-        abs: abs.display().to_string(),
+        abs: abs_str,
         host: host.to_string(),
         mode: own.mode,
         uid: own.uid,
@@ -1167,7 +1171,7 @@ fn process_file(
         pipeline,
         1,
         &mut results,
-        false,
+        true,
     );
 
     Ok(WalkOutcome::Scanned(results))
@@ -1660,6 +1664,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(store_dir.parent().unwrap());
     }
 
+    /// The record key of the stored file whose path ends with `suffix`.
+    async fn file_key(store: &Store, suffix: &str) -> String {
+        let mut res = store
+            .db()
+            .query("SELECT VALUE record::id(id) FROM file WHERE string::ends_with(path, $s)")
+            .bind(("s", suffix.to_string()))
+            .await
+            .unwrap();
+        let keys: Vec<String> = res.take(0).unwrap();
+        assert_eq!(
+            keys.len(),
+            1,
+            "one file record ends with {suffix}: {keys:?}"
+        );
+        keys.into_iter().next().unwrap()
+    }
+
+    /// The same bytes at two paths are two files: each keeps its findings,
+    /// and a rescan finds both unchanged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn identical_files_at_two_paths_keep_their_own_findings() {
+        let base = std::env::temp_dir().join(format!("exfil-engine-dup-{}", std::process::id()));
+        let tree = base.join("tree");
+        let store_dir = base.join("store");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(tree.join("a")).unwrap();
+        std::fs::create_dir_all(tree.join("b")).unwrap();
+        for d in ["a", "b"] {
+            std::fs::write(tree.join(d).join("x.env"), "AWS_KEY=AKIA0123456789ABCDEF\n").unwrap();
+        }
+        let pipeline = default_pipeline().unwrap();
+        let store = Store::open_findings(&store_dir).await.unwrap();
+        scan(&tree, &pipeline, &store, Some(&store_dir), None)
+            .await
+            .unwrap();
+        let mut paths: Vec<String> = store
+            .search_findings("aws-access-key-id")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.path)
+            .collect();
+        paths.sort();
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert!(
+            paths[0].ends_with("a/x.env") && paths[1].ends_with("b/x.env"),
+            "{paths:?}"
+        );
+
+        let again = scan(&tree, &pipeline, &store, Some(&store_dir), None)
+            .await
+            .unwrap();
+        assert_eq!(again.unchanged, 2, "both files take the stat fast-path");
+        assert_eq!(store.search_findings("").await.unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn scans_a_tree_and_persists_findings() {
         let base = std::env::temp_dir().join(format!("exfil-engine-test-{}", std::process::id()));
@@ -1706,15 +1767,13 @@ mod tests {
         assert!(found[0].path.ends_with("leak.env"));
         assert_eq!(found[0].line, 1);
 
-        // The file record is retrievable by its content hash.
-        let hash = blake3::hash(b"AWS_KEY=AKIA0123456789ABCDEF\n")
-            .to_hex()
-            .to_string();
+        // The file record is retrievable by its record id.
+        let hash = file_key(&store, "leak.env").await;
         let rec = store
             .get_record(&format!("file:{hash}"))
             .await
             .unwrap()
-            .expect("file record by content hash");
+            .expect("file record by id");
         assert!(rec["path"].as_str().unwrap().ends_with("leak.env"));
 
         // Rescan without touching anything: every file takes the stat
@@ -2393,9 +2452,7 @@ rule Detect_Evil {
         assert!(found[0].path.ends_with("handler.py"));
 
         // The file's AST was persisted and linked with has_ast.
-        let hash = blake3::hash(b"def handle(req):\n    return os.system(req)\n")
-            .to_hex()
-            .to_string();
+        let hash = file_key(&store, "handler.py").await;
         let mut res = store
             .db()
             .query("SELECT count() AS n FROM has_ast WHERE in = type::thing('file', $h) GROUP ALL")
@@ -2502,7 +2559,11 @@ rule Detect_Evil {
         let index = store.file_index().await.unwrap();
         let abs = std::fs::canonicalize(&big).unwrap().display().to_string();
         let stat = index.get(&abs).expect("oversize file is in the index");
-        assert_eq!(stat.hash, expected, "oversize file keeps a real hash");
+        assert_eq!(
+            stat.hash,
+            record_id(&expected, &abs, true),
+            "oversize file keeps a real hash"
+        );
         assert_eq!(stat.size, MAX_SCAN_BYTES + 1);
 
         let _ = std::fs::remove_dir_all(&base);
@@ -2569,10 +2630,8 @@ rule Detect_Evil {
         assert!(found[0].path.contains("dist.zip!"), "{:?}", found[0].path);
 
         // The inner file is linked to its container via contained_in.
-        let inner_hash = blake3::hash(b"AWS_KEY=AKIA0123456789ABCDEF\n")
-            .to_hex()
-            .to_string();
-        let container_hash = blake3::hash(&zip_bytes).to_hex().to_string();
+        let inner_hash = file_key(&store, "dist.zip!app/.env").await;
+        let container_hash = file_key(&store, "dist.zip").await;
         let mut res = store
             .db()
             .query(
@@ -2706,10 +2765,8 @@ rule Detect_Evil {
         );
 
         // The expanded table is linked to its container database via contained_in.
-        let inner_hash = blake3::hash(b"id=1 note=AWS_KEY=AKIA0123456789ABCDEF\n")
-            .to_hex()
-            .to_string();
-        let container_hash = blake3::hash(&db_bytes).to_hex().to_string();
+        let inner_hash = file_key(&store, "app.db!users").await;
+        let container_hash = file_key(&store, "app.db").await;
         let mut res = store
             .db()
             .query(
