@@ -66,8 +66,8 @@ pub struct BuiltPipeline {
 }
 
 /// Build the scan pipeline: built-in rules plus any catalog datasets, plus
-/// YARA rules and ClamAV signatures from the files listed under
-/// `[plugins.yara]` / `[plugins.clamav]` in config. Non-compiling external
+/// YARA rules, ClamAV signatures and Rego checks from the files listed under
+/// `[plugins.yara]` / `[plugins.clamav]` / `[plugins.rego]` in config. Non-compiling external
 /// regex patterns are reported in [`BuiltPipeline::skipped`] and skipped.
 pub async fn build_pipeline(
     config: Option<&Path>,
@@ -96,8 +96,15 @@ pub async fn build_pipeline(
     // Dependency vulnerability matching reads the local OSV index only; a
     // scan never downloads anything.
     let vuln = vuln_scanner(config, ignore_unfixed);
-    let (pipeline, skipped) =
-        exfil_scan::pipeline_with_rules(rules, &clamav_signatures, &yara_rules, policy, vuln)?;
+    let rego = load_rego_policies(config);
+    let (pipeline, skipped) = exfil_scan::pipeline_with_rules(
+        rules,
+        &clamav_signatures,
+        &yara_rules,
+        &rego,
+        policy,
+        vuln,
+    )?;
     Ok(BuiltPipeline { pipeline, skipped })
 }
 
@@ -581,6 +588,52 @@ pub fn load_plugin_files(config: Option<&Path>, plugin: &str, field: &str) -> St
     text
 }
 
+/// The Rego modules listed under `[plugins.rego] policies`: each entry a
+/// `.rego` file, or a directory searched for them (a checkout of Trivy's
+/// checks, say, libraries included). Rego unit tests (`_test.rego`) are left
+/// out; entries that cannot be read are skipped.
+pub fn load_rego_policies(config: Option<&Path>) -> Vec<exfil_scan::rego::Policy> {
+    let Ok(cfg) = exfil_config::load(config) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in cfg.plugin_strings("rego", "policies") {
+        collect_rego(Path::new(&entry), &mut out);
+    }
+    out
+}
+
+fn collect_rego(path: &Path, out: &mut Vec<exfil_scan::rego::Policy>) {
+    if path.is_dir() {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        let mut children: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for child in children {
+            // Hidden directories (.git) hold nothing to load, and a linked
+            // directory inside the tree may lead back up it.
+            let hidden = child
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+            if !hidden && !(child.is_symlink() && child.is_dir()) {
+                collect_rego(&child, out);
+            }
+        }
+        return;
+    }
+    let name = path.to_string_lossy();
+    if !name.ends_with(".rego") || name.ends_with("_test.rego") {
+        return;
+    }
+    if let Ok(source) = std::fs::read_to_string(path) {
+        out.push(exfil_scan::rego::Policy {
+            path: name.into_owned(),
+            source,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// A tree scanned as `tree` and gated as `./tree` (or by its absolute
@@ -961,6 +1014,50 @@ mod tests {
         assert!(load_plugin_files(Some(&cfg), "yara", "rules").is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `[plugins.rego] policies` lists files and directories; a directory
+    /// gives every `.rego` under it except tests, as a Trivy checks checkout
+    /// is laid out.
+    #[test]
+    fn rego_policies_load_from_files_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let checks = dir.path().join("checks/docker");
+        std::fs::create_dir_all(&checks).unwrap();
+        std::fs::write(checks.join("ds1.rego"), "package a").unwrap();
+        std::fs::write(checks.join("ds1_test.rego"), "package a_test").unwrap();
+        std::fs::write(checks.join("notes.md"), "no").unwrap();
+        let one = dir.path().join("one.rego");
+        std::fs::write(&one, "package b").unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[plugins.rego]\npolicies = [{:?}, {:?}, {:?}]\n",
+                dir.path().join("checks").display().to_string(),
+                one.display().to_string(),
+                dir.path().join("missing").display().to_string()
+            ),
+        )
+        .unwrap();
+        let mut got: Vec<String> = load_rego_policies(Some(&cfg))
+            .into_iter()
+            .map(|p| p.source)
+            .collect();
+        got.sort();
+        assert_eq!(got, ["package a", "package b"]);
+    }
+
+    /// A link back up the tree is not followed round and round.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_loop_in_a_policy_directory_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rego"), "package a").unwrap();
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("loop")).unwrap();
+        let mut out = Vec::new();
+        collect_rego(dir.path(), &mut out);
+        assert_eq!(out.len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

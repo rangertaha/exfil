@@ -40,6 +40,10 @@ md-5 = "0.10"
 hex = "0.4"
 aho-corasick = "1"
 yara-x = "1.19"
+# Rego policies (Trivy-compatible misconfiguration checks), without the
+# OPA extras a config check does not use (HTTP, time zones, JSON schema).
+regorus = { version = "0.15", default-features = false, features = ["std", "arc", "regex", "glob", "graph", "jsonpatch", "semver", "base64", "hex", "net"] }
+yaml_serde = "0.10"
 serde = { workspace = true, features = ["derive"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 tempfile = "3"
