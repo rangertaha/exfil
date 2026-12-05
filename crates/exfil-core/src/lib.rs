@@ -203,6 +203,12 @@ pub const MAX_SNIPPET_CHARS: usize = 200;
 /// Characters of surrounding line kept on each side of a match.
 const CONTEXT_CHARS: usize = 80;
 
+/// Where `inner` starts in `outer`, when it is a non-empty slice of it.
+fn offset_in(outer: &str, inner: &str) -> Option<usize> {
+    let (o, i) = (outer.as_ptr() as usize, inner.as_ptr() as usize);
+    (!inner.is_empty() && i >= o && i + inner.len() <= o + outer.len()).then(|| i - o)
+}
+
 /// What a finding shows about what was found.
 ///
 /// A newtype rather than a `String` because the snippet is the one field of a
@@ -247,25 +253,52 @@ impl Snippet {
     }
 
     /// Rebuild `line` with `shown` in place of the match, windowed around it.
+    ///
+    /// Works in byte offsets and walks only the window around the match, so
+    /// a match a megabyte into a minified line costs its context, not the
+    /// line. When `matched` is a slice of `line` (as scanners pass it) its
+    /// place is read off the slice; otherwise it is found by `col`.
     fn render(line: &str, col: u32, matched: &str, shown: String) -> Self {
-        let chars: Vec<char> = line.chars().collect();
-        let start = (col.saturating_sub(1) as usize).min(chars.len());
-        let end = (start + matched.chars().count()).min(chars.len());
         let shown_len = shown.chars().count();
+        let (start, end) = match offset_in(line, matched) {
+            Some(at) => (at, at + matched.len()),
+            None => {
+                let start = line
+                    .char_indices()
+                    .nth(col.saturating_sub(1) as usize)
+                    .map_or(line.len(), |(i, _)| i);
+                let end = line[start..]
+                    .char_indices()
+                    .nth(matched.chars().count())
+                    .map_or(line.len(), |(i, _)| start + i);
+                (start, end)
+            }
+        };
 
         // Window around the match, not around the start of the line: on a
         // minified file the match can sit a megabyte in, and the first 200
         // characters of the line say nothing about it.
-        let from = start.saturating_sub(CONTEXT_CHARS);
-        let to = (end + CONTEXT_CHARS).min(chars.len());
+        let from = if CONTEXT_CHARS == 0 {
+            start
+        } else {
+            line[..start]
+                .char_indices()
+                .rev()
+                .nth(CONTEXT_CHARS - 1)
+                .map_or(0, |(i, _)| i)
+        };
+        let to = line[end..]
+            .char_indices()
+            .nth(CONTEXT_CHARS)
+            .map_or(line.len(), |(i, _)| end + i);
         let mut out = String::new();
         if from > 0 {
             out.push('…');
         }
-        out.extend(&chars[from..start]);
+        out.push_str(&line[from..start]);
         out.push_str(&shown);
-        out.extend(&chars[end..to]);
-        if to < chars.len() {
+        out.push_str(&line[end..to]);
+        if to < line.len() {
             out.push('…');
         }
 
@@ -523,6 +556,85 @@ mod snippet_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The windowing as first written: the whole line as chars. Kept as the
+    /// reference the faster [`Snippet::render`] must agree with.
+    fn render_reference(line: &str, col: u32, matched: &str, shown: String) -> Snippet {
+        let chars: Vec<char> = line.chars().collect();
+        let start = (col.saturating_sub(1) as usize).min(chars.len());
+        let end = (start + matched.chars().count()).min(chars.len());
+        let shown_len = shown.chars().count();
+        let from = start.saturating_sub(CONTEXT_CHARS);
+        let to = (end + CONTEXT_CHARS).min(chars.len());
+        let mut out = String::new();
+        if from > 0 {
+            out.push('…');
+        }
+        out.extend(&chars[from..start]);
+        out.push_str(&shown);
+        out.extend(&chars[end..to]);
+        if to < chars.len() {
+            out.push('…');
+        }
+        let out = out.trim().to_string();
+        if out.chars().count() > MAX_SNIPPET_CHARS.max(shown_len) {
+            let kept: String = out.chars().take(MAX_SNIPPET_CHARS).collect();
+            return Snippet(format!("{kept}…"));
+        }
+        Snippet(out)
+    }
+
+    #[test]
+    fn render_agrees_with_the_reference() {
+        let lines = [
+            "key = AKIA0123456789ABCDEF".to_string(),
+            format!("{}secret{}", "é".repeat(120), "ü".repeat(130)),
+            format!("{}TOKEN", "x".repeat(79)),
+            format!("{}TOKEN", "x".repeat(81)),
+            format!("TOKEN{}", "y".repeat(200)),
+            format!("  {}  ", "z".repeat(300)),
+        ];
+        for line in &lines {
+            for (start, _) in line.char_indices().step_by(7) {
+                for len in [0usize, 1, 5, 40, 400] {
+                    let end = line[start..]
+                        .char_indices()
+                        .nth(len)
+                        .map_or(line.len(), |(i, _)| start + i);
+                    let matched = &line[start..end];
+                    let col = line[..start].chars().count() as u32 + 1;
+                    let shown = "#".repeat(matched.chars().count().min(9));
+                    assert_eq!(
+                        Snippet::render(line, col, matched, shown.clone()).0,
+                        render_reference(line, col, matched, shown.clone()).0,
+                        "slice at {start}+{len}"
+                    );
+                    // A match that is not a slice of the line goes by `col`.
+                    let owned = matched.to_string();
+                    assert_eq!(
+                        Snippet::render(line, col, &owned, shown.clone()).0,
+                        render_reference(line, col, &owned, shown).0,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Thousands of matches on one multi-megabyte line (a minified bundle)
+    /// render without copying the line for each.
+    #[test]
+    fn render_on_a_long_line_is_not_quadratic() {
+        let line = "a".repeat(4 << 20) + "AKIA0123456789ABCDEF";
+        let at = line.len() - 20;
+        let matched = &line[at..];
+        let col = at as u32 + 1;
+        let t = std::time::Instant::now();
+        for _ in 0..2000 {
+            let s = Snippet::around(&line, col, matched, SnippetPolicy::Redact);
+            assert!(s.0.starts_with('…'));
+        }
+        assert!(t.elapsed().as_secs() < 3, "took {:?}", t.elapsed());
+    }
+
     use super::*;
 
     /// A value under 16 characters keeps at most a quarter of them: 4 + 4 of a
