@@ -22,6 +22,8 @@
 //! is AWS-only, and Trivy's own CloudFormation checks read a cloud model its
 //! Go code builds, so they do not run here; these are exfil's own checks.
 
+use std::collections::HashMap;
+
 use serde_json::{json, Map, Value as Json};
 use yaml_serde::Value as Yaml;
 
@@ -299,8 +301,8 @@ fn stamp_lines(value: &mut Json, text: &str) {
 /// happens to share a resource's name is not mistaken for the resource. Best
 /// effort: a minified single-line template, or one indented in a way this
 /// does not follow, leaves a resource without a line (0).
-fn resource_lines(text: &str) -> std::collections::HashMap<String, u32> {
-    let mut out = std::collections::HashMap::new();
+fn resource_lines(text: &str) -> HashMap<String, u32> {
+    let mut out = HashMap::new();
     let lines: Vec<&str> = text.lines().collect();
     let indent = |l: &str| l.len() - l.trim_start().len();
     let is_skippable = |l: &str| {
@@ -418,7 +420,10 @@ Resources:
       Mapped: !Ref Port
 "#;
         let v = input(text).unwrap();
-        assert_eq!(v["Resources"]["B"]["Properties"]["AccessControl"], "public-read");
+        assert_eq!(
+            v["Resources"]["B"]["Properties"]["AccessControl"],
+            "public-read"
+        );
         // A numeric default resolves to a number, not a string.
         assert_eq!(v["Resources"]["B"]["Properties"]["Mapped"], 22);
     }
@@ -447,7 +452,10 @@ Resources:
 "#;
         let v = input(text).unwrap();
         // The map key is itself a !Ref, resolved first.
-        assert_eq!(v["Resources"]["B"]["Properties"]["AccessControl"], "public-read");
+        assert_eq!(
+            v["Resources"]["B"]["Properties"]["AccessControl"],
+            "public-read"
+        );
         // Long-form Fn::FindInMap resolves too.
         assert_eq!(v["Resources"]["V"]["Properties"]["Encrypted"], false);
     }
@@ -493,7 +501,10 @@ Resources:
         let text = "Resources:\n  Thing:\n    Type: AWS::IAM::Role\n    Properties:\n      Policy: arn:aws:iam::x\n  Policy:\n    Type: AWS::IAM::ManagedPolicy\n    Properties:\n      PolicyDocument:\n        Statement: []\n";
         let v = input(text).unwrap();
         // The "Policy" resource is on line 6, not the "Policy:" property on line 5.
-        assert_eq!(v["Resources"]["Policy"]["__defsec_metadata"]["startline"], 6);
+        assert_eq!(
+            v["Resources"]["Policy"]["__defsec_metadata"]["startline"],
+            6
+        );
         assert_eq!(v["Resources"]["Thing"]["__defsec_metadata"]["startline"], 2);
     }
 
@@ -501,15 +512,24 @@ Resources:
     fn an_unresolved_ref_or_getatt_is_left_as_text() {
         let text = "Resources:\n  B:\n    Type: AWS::S3::Bucket\n    Properties:\n      BucketName: !Ref SomeResource\n      Arn: !GetAtt Other.Arn\n";
         let v = input(text).unwrap();
-        assert_eq!(v["Resources"]["B"]["Properties"]["BucketName"], "${Ref SomeResource}");
-        assert_eq!(v["Resources"]["B"]["Properties"]["Arn"], "${GetAtt Other.Arn}");
+        assert_eq!(
+            v["Resources"]["B"]["Properties"]["BucketName"],
+            "${Ref SomeResource}"
+        );
+        assert_eq!(
+            v["Resources"]["B"]["Properties"]["Arn"],
+            "${GetAtt Other.Arn}"
+        );
     }
 
     #[test]
     fn long_form_ref_without_a_default_stays_unresolved() {
         let text = "Resources:\n  B:\n    Type: AWS::S3::Bucket\n    Properties:\n      BucketName:\n        Ref: NameParam\n";
         let v = input(text).unwrap();
-        assert_eq!(v["Resources"]["B"]["Properties"]["BucketName"], "${Ref NameParam}");
+        assert_eq!(
+            v["Resources"]["B"]["Properties"]["BucketName"],
+            "${Ref NameParam}"
+        );
     }
 
     #[test]
