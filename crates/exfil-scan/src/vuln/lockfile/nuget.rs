@@ -86,7 +86,13 @@ pub(super) fn csproj(content: &str) -> Parsed {
         if let Some(name) = name {
             match attr(line, "Version") {
                 Some(version) => out.push(ECO, name, version, ln),
-                None => pending = Some((name.to_string(), ln)), // version may follow
+                // A version may follow as a child `<Version>`, but only if the
+                // tag is left open; a self-closed `<… />` has no children, so a
+                // version-less one (Central Package Management, whose version
+                // is in Directory.Packages.props) is dropped, not left pending
+                // to capture an unrelated later `<Version>` element.
+                None if !line.contains("/>") => pending = Some((name.to_string(), ln)),
+                None => {}
             }
             continue;
         }
@@ -243,6 +249,25 @@ mod tests {
             ]
         );
         assert_eq!(p.skipped, 1, "the Project reference is not a package");
+    }
+
+    #[test]
+    fn csproj_self_closed_versionless_ref_does_not_capture_a_later_version() {
+        // Central Package Management: the PackageReference carries no version
+        // (it lives in Directory.Packages.props). A later <Version> element —
+        // here the project's own version — must not be attributed to it.
+        let xml = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Serilog" />
+  </ItemGroup>
+  <PropertyGroup>
+    <Version>2.5.0</Version>
+  </PropertyGroup>
+</Project>
+"#;
+        let p = csproj(xml);
+        assert!(p.packages.is_empty(), "{:?}", p.packages);
+        assert!(p.unparsed.is_empty());
     }
 
     #[test]
