@@ -332,15 +332,28 @@ rez-api / sftp-service / tsd-cirro-signalr surfaced six concrete gaps.
   layer overlay + filesystem scan already exist (`exfil-remote/src/image/`).
   The gaps: (a) **local image sources** — the running Docker/containerd daemon's
   images and `docker save` / OCI-layout tarballs, not only a remote registry;
-  and (b) **in-image OS-package inventory** for CVE matching (the "OS packages
-  in container images" note below) — read `/var/lib/dpkg`, `/lib/apk`,
-  rpmdb, and (for Windows base images) registry/MSI from the overlaid layers so
-  image contents get the same version→CVE matching as a host scan.
+  and (b) **in-image inventory for the image types that lack it** — Linux
+  dpkg/apk/rpm databases are already recognised at their image-internal paths
+  and matched (`os::db_kind`/`os::parse`), but **Windows base images**
+  (registry/MSI) and the **BerkeleyDB/NDB rpm** formats (`var/lib/rpm/Packages`,
+  `Packages.db`, currently bailed as unsupported) are not, so those layers'
+  packages get no version→CVE matching.
 - **RDP / Windows remote-host scanning** — the SSH remote-host channel was
   removed, and there is no Windows equivalent. Add a remote Windows target
   (RDP, or WinRM/SMB for file and inventory access) so a Windows host can be
   scanned remotely the way SSH once reached Linux hosts — pairs with the SSH
   pivot item and feeds the Windows inventory/CPE matcher above.
+- **Performance metrics + instrumentation** — the engine tracks almost no
+  timing today: `RunSummary` carries only `store_time`, and the only other
+  clock is the stop-after `Budget::Time`. Instrument the pipeline end to end —
+  per-stage (fetch → walk → expand → scan → report → commit), per-scanner
+  (regex / AST / taint / IOC / ClamAV / YARA / vuln), and per-source — with
+  wall-clock, file and byte throughput (files/s, MiB/s) and allocation/peak-RSS
+  where cheap. Surface it as a `--timing`/`--stats` report section and an
+  optional machine-readable export (JSON, and `tracing` spans for flame-graph
+  capture), so the slow scanners and hot directories are visible and the
+  profile can gate regressions in CI. Goal is to *find and fix* bottlenecks,
+  not just measure.
 - **Provision dataset signing / publishing** — `exfil dataset update
   osv://all` in published mode refuses without signing keys, so only
   `--from-source` works. Set up the signing keypair and a signed, published
