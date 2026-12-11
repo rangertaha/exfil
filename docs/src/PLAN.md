@@ -354,6 +354,16 @@ rez-api / sftp-service / tsd-cirro-signalr surfaced six concrete gaps.
   capture), so the slow scanners and hot directories are visible and the
   profile can gate regressions in CI. Goal is to *find and fix* bottlenecks,
   not just measure.
+- **MCP: full task execution + per-call performance** — the MCP server already
+  exposes ~30 tools over the CLI surface (`exfil-mcp`), but it is CLI-command
+  shaped, not task shaped. Close the gap so every unit of work is runnable over
+  MCP: (a) audit CLI-action → MCP-tool parity and add any missing mutating
+  tools, and (b) expose the plugin task/pipeline DAG (`exfil-task`
+  Artifact/FileTask/Pipeline) so an agent can enqueue and run an arbitrary
+  task/pipeline, not only the fixed top-level commands. Then (c) attach the
+  per-call performance measurements from the metrics item above to each tool's
+  structured output (stage/scanner timings, files/s, bytes scanned), so an MCP
+  client can both drive the whole system and see what each call cost.
 - **Provision dataset signing / publishing** — `exfil dataset update
   osv://all` in published mode refuses without signing keys, so only
   `--from-source` works. Set up the signing keypair and a signed, published
