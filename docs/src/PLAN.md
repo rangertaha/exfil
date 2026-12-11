@@ -512,6 +512,75 @@ tsd-cirro-signalr) drove the first of these:
 - **XMP photo metadata** — the EXIF scanner does not read XMP yet (editing
   software, document IDs, creator names).
 
+## Professionalization
+
+The engine is capable, but "a professional tool" is the trust, correctness, and
+integration layer *around* it. Already in place: a 3-OS CI matrix (fmt +
+`clippy -D warnings` + 800+ tests), a 5-target release pipeline with checksums,
+README / LICENSE (GPL-3.0) / CHANGELOG, and an mdBook. Missing, roughly in
+priority order:
+
+### Trust in the tool itself (highest priority)
+
+- **Zero out exfil's own advisories** — GitHub reports ~117 advisories (several
+  critical) in exfil's dependencies on `main`. A vulnerability scanner must not
+  ship with known-vulnerable dependencies. This is the **Major dependency
+  upgrades** item (zip 2→9, surrealdb 2→3); it should be treated as release-
+  blocking, not backlog.
+- **`cargo-deny` in CI** — ✅ added (`deny.toml` + a CI job): licenses, banned/
+  duplicate crates, and source registries are **enforced** (green today); the
+  RustSec advisory check runs **informational** for now (it reports ~55 RustSec
+  advisories) and flips to **blocking** once the advisory debt above is cleared.
+- **SurrealDB BUSL-1.1 license** — `cargo-deny` surfaced that `surrealdb` /
+  `surrealdb-core` 2.x are under the **Business Source License 1.1** — source-
+  available, not an OSI/FSF licence — which is a genuine compatibility question
+  for a GPL-3.0 project and for redistribution. It is allowed today as a
+  **documented, scoped exception** in `deny.toml` (not hidden). Resolve it:
+  confirm the terms are acceptable for exfil's distribution, or move the store
+  off BUSL (SurrealKV alone, or another embedded engine). Note the "surrealdb
+  2→3" upgrade does **not** change this — 3.x is BUSL-1.1 too.
+- **Signed releases + provenance** — releases carry checksums but no
+  **signatures (cosign/sigstore), SLSA provenance, or an attached SBOM**. Add
+  all three. (Shares the keypair/signing work with the **dataset signing**
+  item, so datasets and binaries are both verifiable.)
+
+### Correctness honesty (what separates a real SAST tool)
+
+- **"Not fully examined" must always be honest** — resolve the **Suspected,
+  unverified** bugs (silent tar truncation, dropped nested archives, stale
+  records). A scan that silently misses content is worse than no scan; for a
+  security tool this is a correctness-*and*-trust issue.
+- **First-class suppression / baseline** — `.exfilignore`, inline
+  `# exfil:ignore` with a justification, a baseline file, and an audit trail,
+  so findings can be triaged without losing the signal.
+- **Accuracy regression corpus** — precision/recall measured against known-
+  vulnerable fixtures, run in CI, so detection cannot quietly regress.
+- **Reproducible results** — pin the OSV snapshot and record dataset versions
+  in every report.
+
+### Adoption & integration
+
+- **CI integration surface** — a reusable **GitHub Action**, SARIF upload to
+  GitHub code scanning (SARIF output already exists — package the integration),
+  a pre-commit hook, and documented **severity-gated exit codes**.
+- **Distribution beyond raw binaries** — `cargo install`, a Homebrew tap, a
+  container image, deb/rpm, Scoop/winget; ship **man pages + shell completions**
+  (clap generates both) inside the release tarballs.
+- **Published benchmarks** — throughput and precision/recall vs. trivy / grype /
+  semgrep on a standard corpus (depends on the **Performance metrics** item).
+
+### Governance & stability
+
+- **Governance files** — ✅ `SECURITY.md` (private vulnerability disclosure),
+  `CONTRIBUTING.md`, and `.github/dependabot.yml` added. Still to add:
+  `CODEOWNERS`, a `CODE_OF_CONDUCT.md`, and issue/PR templates.
+- **Stability commitment** — exfil is `0.0.1` with no documented semver policy
+  and no pinned output-format schema (SARIF/JSON). Publish a versioning and
+  deprecation policy and freeze the machine-readable output contracts so CI
+  consumers can depend on them.
+- **Per-finding documentation** — each rule/finding needs a remediation note,
+  not just the CLI reference; link findings to their docs by id.
+
 ## Resolved
 
 - Storage: **SurrealDB only** (SurrealKV engine), content-hash IDs. No IPLD.

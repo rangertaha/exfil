@@ -10,6 +10,10 @@ and this project adheres to
 
 ### Added
 
+- Project hygiene: `SECURITY.md` (private vulnerability disclosure),
+  `CONTRIBUTING.md`, Dependabot config, and a `cargo-deny` supply-chain gate
+  in CI (`deny.toml`) enforcing licenses, bans, and sources, with an
+  informational RustSec advisory check.
 - Photo metadata scanning: EXIF GPS location, camera owner or photographer,
   and camera or lens serial numbers in JPEG, TIFF, HEIC, PNG, WebP and DNG
   files (`exif-gps-location`, `exif-camera-owner`, `exif-device-serial`).

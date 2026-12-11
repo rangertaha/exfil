@@ -1,0 +1,73 @@
+# cargo-deny configuration — supply-chain hygiene for exfil.
+# Run locally with: cargo deny check
+# See https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+# RustSec advisory DB (the default source). In CI the advisory check runs
+# informationally until exfil's own advisory debt (the dependency upgrades in
+# PLAN.md) is cleared, after which it becomes a blocking gate.
+yanked = "warn"
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+# exfil is GPL-3.0-or-later, which can incorporate permissive and weak-copyleft
+# dependencies. This allow-list is the common permissive set; it is verified
+# against the actual dependency tree with `cargo deny check licenses`.
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "MIT",
+  "MIT-0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+  "MPL-2.0",
+  "CC0-1.0",
+  "BSL-1.0",
+  "CDLA-Permissive-2.0",
+  "Unlicense",
+  # exfil's own crates.
+  "GPL-3.0-or-later",
+]
+
+# SurrealDB 2.x relicensed to BUSL-1.1 (the Business Source License) — a
+# source-available, non-OSI license, not a FOSS license. It is allowed here
+# ONLY for the surrealdb crates, as a tracked exception, so the gate stays
+# green while the compatibility question is resolved (see "Professionalization"
+# in PLAN.md). Detection scores below the confidence threshold, so the license
+# is asserted explicitly via `clarify` below.
+[[licenses.exceptions]]
+crate = "surrealdb"
+allow = ["BUSL-1.1"]
+
+[[licenses.exceptions]]
+crate = "surrealdb-core"
+allow = ["BUSL-1.1"]
+
+[[licenses.clarify]]
+crate = "surrealdb"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0x2273894e }]
+
+[[licenses.clarify]]
+crate = "surrealdb-core"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0x2273894e }]
+
+[bans]
+# Duplicate versions are noise, not an error, on a large tree — warn so they
+# are visible without blocking.
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
