@@ -251,17 +251,34 @@ release.
 **Gaps found in the Dealer dependency-scan session (Dec 2026):** scanning
 rez-api / sftp-service / tsd-cirro-signalr surfaced six concrete gaps.
 
-- **NuGet ecosystem (.NET)** — *in progress.* `Ecosystem::NuGet`,
-  `NuGetVersion` ordering, and a `packages.lock.json` / `packages.config` /
-  `*.csproj` lockfile parser, matched against OSV's `NuGet` feed
-  (`osv://nuget`). The Dealer repos returned no dependency findings only
-  because `.csproj` references were never parsed; OSV lists AutoMapper and
-  Newtonsoft.Json CVEs for them. (Enum + version ordering landed; lockfile
-  parser, dispatch and OSV download remain.)
-- **Maven / Gradle ecosystem (Java)** — the other large missing ecosystem:
-  parse `pom.xml`, `gradle.lockfile` and `*.gradle(.kts)` dependency blocks
-  into an `Ecosystem::Maven` (`group:artifact` coordinates, OSV `Maven` feed).
-  Noted under supply-chain below; raised here to its own item.
+- **NuGet ecosystem (.NET)** — ✅ done. `Ecosystem::NuGet`, `NuGetVersion`
+  ordering, and parsers for `packages.lock.json` / `packages.config` /
+  `*.csproj` / `*.vbproj` / `*.fsproj` / `Directory.Packages.props` (Central
+  Package Management, incl. `<GlobalPackageReference>`), matched against OSV's
+  `NuGet` feed (`osv://nuget`). Verified on rez-api (AutoMapper, Newtonsoft.Json
+  and JwtBearer CVEs), which previously scanned clean because `.csproj`
+  references were never parsed.
+- **Maven / Gradle ecosystem (Java)** — ✅ done. `Ecosystem::Maven`
+  (`groupId:artifactId` coordinates, case-sensitive) with a faithful port of
+  Apache Maven's `ComparableVersion` ordering, and parsers for `gradle.lockfile`
+  (exact resolved versions), `pom.xml` (`<dependency>`, skipping `<exclusions>`
+  and unresolved `${property}`/managed versions) and `build.gradle(.kts)` string
+  coordinates, matched against OSV's `Maven` feed (`osv://maven`). Verified on a
+  fixture (Log4Shell and jackson-databind CVEs from both pom and lockfile).
+- **Maven/Gradle version resolution (follow-ups to the above)** — the Java
+  parsers skip coordinates they can't resolve to a concrete version; close the
+  gaps so more real dependencies get matched:
+  - Resolve `pom.xml` `${property}` versions from `<properties>` (and
+    `project.version`) instead of routing them to unparsed.
+  - Parse Gradle **version catalogs** (`gradle/libs.versions.toml`) and the
+    `libs.*` aliases that reference them.
+  - Handle Gradle map-form (`group:'g', name:'a', version:'v'`) and
+    interpolated (`"g:a:$ver"`) dependency declarations, not just quoted
+    `g:a:v` string tokens.
+  - De-duplicate versions declared in `<dependencyManagement>` against the
+    `<dependencies>` that inherit them, and keep classifier coordinates distinct.
+  - Factor the shared XML element/attribute scanning out of `nuget.rs` and
+    `maven.rs` into one helper used by both.
 - **CVE/CPE (NVD) matching for installed packages** — vulnerability matching
   needs a package name *and* an exact version from a manifest. Packages
   installed by name without a pinned version (yum/apt, `pkg.installed`, Qualys

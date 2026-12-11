@@ -881,6 +881,10 @@ mod tests {
         // numerically, not lexically.
         assert_eq!(c("1.0-alpha1", "1.0-alpha-1"), Some(Equal));
         assert_eq!(c("1-alpha2", "1-alpha10"), Some(Less));
+        // A single a/b/m is the short alpha/beta/milestone only before a digit.
+        assert_eq!(c("1.0a1", "1.0-alpha-1"), Some(Equal));
+        assert_eq!(c("1-b2", "1-beta2"), Some(Equal));
+        assert_eq!(c("1-m1", "1-milestone1"), Some(Equal));
         // A real advisory boundary: log4j-core affected < 2.17.0 fix.
         assert_eq!(c("2.14.1", "2.17.0"), Some(Less));
         assert_eq!(c("2.17.0", "2.17.0"), Some(Equal));
