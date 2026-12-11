@@ -79,9 +79,16 @@ pub(super) fn csproj(content: &str) -> Parsed {
 }
 
 /// `Directory.Packages.props`: Central Package Management's central version
-/// list, `<PackageVersion Include="X" Version="Y"/>`.
+/// list — `<PackageVersion Include="X" Version="Y"/>`, plus
+/// `<GlobalPackageReference Include="X" Version="Y"/>` (a version pinned for
+/// every project, e.g. a build-time analyzer).
 pub(super) fn package_versions(content: &str) -> Parsed {
-    references(content, "packageversion", &["Include"])
+    let mut out = references(content, "packageversion", &["Include"]);
+    let global = references(content, "globalpackagereference", &["Include"]);
+    out.packages.extend(global.packages);
+    out.skipped += global.skipped;
+    out.unparsed.extend(global.unparsed);
+    out
 }
 
 /// MSBuild `<Tag Include="X" .../>` dependency items whose version is a
@@ -300,6 +307,7 @@ mod tests {
     <PackageVersion Include="Newtonsoft.Json">
       <Version>12.0.3</Version>
     </PackageVersion>
+    <GlobalPackageReference Include="Roslynator.Analyzers" Version="4.1.0" />
   </ItemGroup>
 </Project>
 "#;
@@ -309,6 +317,7 @@ mod tests {
             vec![
                 ("AutoMapper".into(), "10.0.0".into(), 3),
                 ("Newtonsoft.Json".into(), "12.0.3".into(), 4),
+                ("Roslynator.Analyzers".into(), "4.1.0".into(), 7),
             ]
         );
     }
