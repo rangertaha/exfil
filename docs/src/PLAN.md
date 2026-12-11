@@ -344,7 +344,7 @@ rez-api / sftp-service / tsd-cirro-signalr surfaced six concrete gaps.
   scanned remotely the way SSH once reached Linux hosts — pairs with the SSH
   pivot item and feeds the Windows inventory/CPE matcher above.
 - **Performance metrics + instrumentation** — the engine tracks almost no
-  timing today: `RunSummary` carries only `store_time`, and the only other
+  timing today: its `Summary` carries only `store_time`, and the only other
   clock is the stop-after `Budget::Time`. Instrument the pipeline end to end —
   per-stage (fetch → walk → expand → scan → report → commit), per-scanner
   (regex / AST / taint / IOC / ClamAV / YARA / vuln), and per-source — with
