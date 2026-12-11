@@ -145,7 +145,11 @@ fn expand_zip(container: &str, bytes: &[u8], limits: &Limits) -> Vec<VirtualFile
         if entry.size() as usize > limits.max_file_bytes {
             continue;
         }
-        let name = entry.name().to_string();
+        // zip 9's `name()` returns `Result<Cow<str>, _>`; skip entries whose
+        // name is not valid UTF-8 rather than guessing an encoding.
+        let Ok(name) = entry.name().map(|n| n.to_string()) else {
+            continue;
+        };
         let mut buf = Vec::new();
         if entry
             .take(limits.max_file_bytes as u64)

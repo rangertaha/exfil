@@ -788,7 +788,9 @@ fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
         if !file.is_file() {
             continue;
         }
-        let name = file.name().to_string();
+        let Ok(name) = file.name().map(|n| n.to_string()) else {
+            continue;
+        };
         let mut data = Vec::new();
         file.read_to_end(&mut data).context("read zip entry")?;
         members.push((name, data));

@@ -44,6 +44,36 @@ and this project adheres to
   `helm template` (when `helm` is on `PATH`) and checked as the Kubernetes
   manifests they produce; without `helm`, a chart is reported as unchecked.
 
+### Changed
+
+- **Breaking:** upgraded the embedded store to SurrealDB 4.1 (from 2.6).
+  SurrealDB 4 cannot read stores written by earlier exfil builds. Opening one
+  now explains this (rather than SurrealDB's misleading "manifest corruption"
+  message). The store is intact. Move it aside and let exfil re-create it:
+  rescan to rebuild a findings store, and run `exfil dataset update` to re-pull
+  the catalog. Datasets, feeds, plugin settings, and path models you added to
+  the old catalog must be added again.
+- **Breaking:** an embedded store can now be open in only one process at a
+  time, because SurrealDB 4 locks it exclusively. A second process that needs
+  the same store (for example a CLI command while an `exfil mcp` server holds
+  the catalog) now fails with a message naming the cause.
+- Queries use `type::record` (formerly `type::thing`). Results cross the store
+  boundary as JSON, so the domain types in `exfil-core` stay free of database
+  dependencies. Every embedded store opens on one process-wide runtime, so all
+  of a process's runtimes share a single connection to it.
+- SurrealDB's query spill files now live inside each on-disk store (`spill/`)
+  instead of a shared `$TMPDIR/surrealdb`.
+- The MCP tests no longer read or write the user's real catalog.
+
+### Security
+
+- Upgraded `zip` to 9.9 (from 2.4) and `yara-x` to 1.25 (from 1.19, which also
+  removes a transitive zip 8), clearing the zip SUID/SGID-preservation advisory
+  (GHSA-vv5m-jxxh-4627). Together with the SurrealDB upgrade, this reduces
+  RustSec advisories against exfil's dependencies from 55 to 13.
+- Zip entries whose names are not valid UTF-8 are now skipped rather than
+  decoded with a guessed encoding.
+
 ## [0.0.1] - 2026-08-05
 
 First tagged release.

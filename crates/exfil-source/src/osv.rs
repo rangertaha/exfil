@@ -227,7 +227,7 @@ pub fn index_from_zip<R: Read + Seek>(reader: R, eco: Ecosystem) -> Result<(Inde
     let mut buf = Vec::new();
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).context("read OSV archive entry")?;
-        if !file.name().ends_with(".json") {
+        if !file.name().map(|n| n.ends_with(".json")).unwrap_or(false) {
             continue;
         }
         buf.clear();

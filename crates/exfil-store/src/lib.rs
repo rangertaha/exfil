@@ -27,20 +27,62 @@ use exfil_core::{CweEntry, Dataset, FileMeta, Match, Rule};
 use serde::{Deserialize, Serialize};
 use surrealdb::engine::any::{self, Any};
 use surrealdb::opt::auth::Root;
-use surrealdb::{RecordId, Surreal};
+use surrealdb::types::{RecordId, ToSql};
+use surrealdb::Surreal;
 
 /// The single SurrealDB namespace all exfil data lives under.
 pub const NAMESPACE: &str = "exfil";
 
+/// Decode query result `index` into serde types.
+///
+/// SurrealDB 4 decodes results through its own `SurrealValue` trait rather
+/// than serde. exfil's domain types are serde-only — they live in `exfil-core`,
+/// which must not depend on the database — so rows cross the boundary as
+/// `serde_json::Value` (which SurrealDB implements `SurrealValue` for) and are
+/// decoded with serde here.
+fn take_json<T: serde::de::DeserializeOwned>(
+    res: &mut surrealdb::IndexedResults,
+    index: usize,
+) -> Result<Vec<T>> {
+    let rows: Vec<serde_json::Value> = res.take(index)?;
+    rows.into_iter()
+        .map(|v| serde_json::from_value(v).context("decode database row"))
+        .collect()
+}
+
+/// Encode a serde value for `.bind()` / `.content()`; see [`take_json`].
+fn to_json<T: Serialize>(value: &T) -> Result<serde_json::Value> {
+    serde_json::to_value(value).context("encode value for the database")
+}
+
 /// Build an embedded SurrealKV endpoint for a filesystem path. An absolute path
 /// is used so `surrealkv://<path>` is unambiguous (a leading `/` yields the
 /// `surrealkv:///abs/path` file-URL form).
-/// Embedded stores this process has open, by endpoint, database and tokio
-/// runtime: see [`Store::connect`].
-type OpenStores = HashMap<(String, String, tokio::runtime::Id), Store>;
+/// Embedded stores this process has open, by endpoint and database: see
+/// [`Store::connect`].
+type OpenStores = HashMap<(String, String), Store>;
 static OPEN_STORES: std::sync::LazyLock<std::sync::Mutex<OpenStores>> =
     std::sync::LazyLock::new(Default::default);
 static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The runtime every embedded store is opened on.
+///
+/// SurrealDB 4 locks a store's directory exclusively, so a process can hold
+/// only one connection to each store, and a connection's engine runs on the
+/// runtime that opened it. Opening stores here, rather than on whichever
+/// runtime asked first, lets every runtime in the process share that one
+/// connection (queries reach it over channels), and it never shuts down under
+/// them. A process normally has one runtime, but each `#[tokio::test]` has its
+/// own, and they run in parallel.
+static STORE_RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
+    std::sync::LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("exfil-store")
+            .enable_all()
+            .build()
+            .expect("start the embedded store runtime")
+    });
 
 fn open_stores() -> std::sync::MutexGuard<'static, OpenStores> {
     OPEN_STORES.lock().unwrap_or_else(|e| e.into_inner())
@@ -230,7 +272,7 @@ impl FilterPlan {
         if let Some(v) = self.bind {
             q = q.bind(("v", v));
         }
-        Ok(q.await?.take(self.slot)?)
+        take_json(&mut q.await?, self.slot)
     }
 }
 
@@ -278,25 +320,22 @@ impl Store {
         if !cfg.endpoint.starts_with("surrealkv://") {
             return Self::connect_new(cfg, database).await;
         }
-        // One connection per embedded store for the life of the process. The
-        // engine closes a dropped connection in a background task nothing
-        // can wait for, so opening the same files again straight away (each
-        // MCP tool call does) put two datastores on them and corrupted
-        // reads. Opens are serialised so two first opens can't race either.
-        //
-        // A connection lives on the tokio runtime that opened it, so it is
-        // kept per runtime: a process normally has one, but each
-        // `#[tokio::test]` has its own and ends it with the test.
-        let key = (
-            cfg.endpoint.clone(),
-            database.to_string(),
-            tokio::runtime::Handle::current().id(),
-        );
+        // One connection per embedded store for the life of the process:
+        // SurrealDB 4 refuses a second open of a locked store, and the engine
+        // closes a dropped connection in a background task nothing can wait
+        // for (each MCP tool call opens the store again). Opens are serialised
+        // so two first opens can't race, and run on the shared store runtime
+        // (see [`STORE_RUNTIME`]) so the connection outlives the caller's.
+        let key = (cfg.endpoint.clone(), database.to_string());
         let _opening = OPENING.lock().await;
         if let Some(store) = open_stores().get(&key) {
             return Ok(store.clone());
         }
-        let store = Self::connect_new(cfg, database).await?;
+        let (cfg_owned, database_owned) = (cfg.clone(), database.to_string());
+        let store = STORE_RUNTIME
+            .spawn(async move { Self::connect_new(&cfg_owned, &database_owned).await })
+            .await
+            .context("embedded store runtime")??;
         open_stores().insert(key, store.clone());
         Ok(store)
     }
@@ -306,17 +345,55 @@ impl Store {
     /// open starts a fresh connection.
     pub fn release(path: &Path) {
         let endpoint = surrealkv_endpoint(path);
-        open_stores().retain(|(e, _, _), _| *e != endpoint);
+        open_stores().retain(|(e, _), _| *e != endpoint);
     }
 
     async fn connect_new(cfg: &DbConfig, database: &str) -> Result<Self> {
-        let db = any::connect(cfg.endpoint.clone())
-            .await
-            .with_context(|| format!("connect to database {}", cfg.endpoint))?;
+        let db = match cfg.endpoint.strip_prefix("surrealkv://") {
+            // SurrealDB 4 spills large sorts to disk, by default under a shared
+            // `$TMPDIR/surrealdb` it leaves behind. Keep that inside the store,
+            // so it lives and is removed with the store it belongs to.
+            Some(path) => {
+                let config = surrealdb::opt::Config::new()
+                    .temporary_directory(Some(Path::new(path).join("spill")));
+                any::connect((cfg.endpoint.clone(), config)).await
+            }
+            None => any::connect(cfg.endpoint.clone()).await,
+        }
+        .map_err(|e| {
+            let msg = e.to_string();
+            let old_format = msg.contains("Unsupported manifest format version");
+            let locked = msg.contains("is already locked by another process");
+            let err =
+                anyhow::Error::new(e).context(format!("connect to database {}", cfg.endpoint));
+            if locked {
+                // SurrealDB 4 locks an embedded store exclusively, so only one
+                // process can use it at a time.
+                err.context(
+                    "another exfil process is using this store (an `exfil mcp` \
+                     server, or a scan still running); an embedded store can be \
+                     open in one process at a time, so stop that process or wait \
+                     for it to finish",
+                )
+            } else if old_format {
+                // SurrealDB reports this as corruption, but the store is intact:
+                // it was written by an exfil built on SurrealDB 2, whose
+                // on-disk format SurrealDB 4 cannot read.
+                err.context(
+                    "this store was written by an older exfil (SurrealDB 2) and \
+                     this version cannot read it; it is not corrupted. Move it \
+                     aside and let exfil re-create it: rescan to rebuild a \
+                     findings store, or run `exfil dataset update` to re-pull \
+                     the catalog",
+                )
+            } else {
+                err
+            }
+        })?;
         if !cfg.username.is_empty() {
             db.signin(Root {
-                username: &cfg.username,
-                password: &cfg.password,
+                username: cfg.username.clone(),
+                password: cfg.password.clone(),
             })
             .await
             .context("sign in to database")?;
@@ -358,10 +435,10 @@ impl Store {
 
     /// Upsert one file's metadata, keyed by its `hash` (its record id).
     pub async fn upsert_file(&self, meta: &FileMeta) -> Result<()> {
-        let _: Option<FileMeta> = self
+        let _: Option<serde_json::Value> = self
             .db
             .upsert(("file", meta.hash.as_str()))
-            .content(meta.clone())
+            .content(to_json(&meta)?)
             .await
             .with_context(|| format!("upsert file {}", meta.path))?;
         Ok(())
@@ -411,9 +488,9 @@ impl Store {
         }
         let mut all: Vec<RecordId> = keys
             .iter()
-            .map(|k| RecordId::from(("file", k.as_str())))
+            .map(|k| RecordId::new("file", k.as_str()))
             .collect();
-        let mut seen: std::collections::HashSet<String> = keys.iter().cloned().collect();
+        let mut seen: std::collections::HashSet<String> = all.iter().map(ToSql::to_sql).collect();
         let mut frontier = all.clone();
         while !frontier.is_empty() {
             let mut res = self
@@ -425,7 +502,7 @@ impl Store {
             let kids: Vec<RecordId> = res.take(0)?;
             frontier = kids
                 .into_iter()
-                .filter(|k| seen.insert(k.to_string()))
+                .filter(|k| seen.insert(k.to_sql()))
                 .collect();
             all.extend(frontier.iter().cloned());
         }
@@ -460,7 +537,7 @@ impl Store {
             .query("SELECT abs, size, mtime, hash, ruleset FROM file")
             .await
             .context("load file index")?;
-        let rows: Vec<FileStat> = res.take(0)?;
+        let rows: Vec<FileStat> = take_json(&mut res, 0)?;
         Ok(rows.into_iter().map(|f| (f.abs.clone(), f)).collect())
     }
 
@@ -484,7 +561,7 @@ impl Store {
             .query("SELECT record::id(`in`) AS inner, record::id(`out`) AS container FROM contained_in")
             .await
             .context("load containment index")?;
-        let rows: Vec<Edge> = res.take(0)?;
+        let rows: Vec<Edge> = take_json(&mut res, 0)?;
         let mut map: HashMap<String, Vec<String>> = HashMap::new();
         for e in rows {
             map.entry(e.container).or_default().push(e.inner);
@@ -502,7 +579,7 @@ impl Store {
                 // finding in the store, once per file scanned.
                 "DELETE $file<-in_file<-finding; DELETE $file<-in_file;",
             )
-            .bind(("file", RecordId::from(("file", file_hash))))
+            .bind(("file", RecordId::new("file", file_hash)))
             .await
             .context("clear findings")?
             .check()
@@ -518,8 +595,8 @@ impl Store {
                 "DELETE $inner->contained_in WHERE out = $container; \
                  RELATE $inner->contained_in->$container;",
             )
-            .bind(("inner", RecordId::from(("file", inner_hash))))
-            .bind(("container", RecordId::from(("file", container_hash))))
+            .bind(("inner", RecordId::new("file", inner_hash)))
+            .bind(("container", RecordId::new("file", container_hash)))
             .await
             .context("relate contained_in")?
             .check()
@@ -537,14 +614,14 @@ impl Store {
     ) -> Result<()> {
         self.db
             .query(
-                "UPSERT type::thing('ast', $h) CONTENT { lang: $lang, symbols: $symbols }; \
+                "UPSERT type::record('ast', $h) CONTENT { lang: $lang, symbols: $symbols }; \
                  DELETE $file->has_ast; \
-                 RELATE $file->has_ast->(type::thing('ast', $h));",
+                 RELATE $file->has_ast->(type::record('ast', $h));",
             )
             .bind(("h", file_hash.to_string()))
             .bind(("lang", lang.to_string()))
             .bind(("symbols", symbols.clone()))
-            .bind(("file", RecordId::from(("file", file_hash))))
+            .bind(("file", RecordId::new("file", file_hash)))
             .await
             .context("upsert ast")?
             .check()
@@ -561,13 +638,13 @@ impl Store {
     ) -> Result<()> {
         self.db
             .query(
-                "UPSERT type::thing('indicators', $h) CONTENT $ind; \
+                "UPSERT type::record('indicators', $h) CONTENT $ind; \
                  DELETE $file->has_indicators; \
-                 RELATE $file->has_indicators->(type::thing('indicators', $h));",
+                 RELATE $file->has_indicators->(type::record('indicators', $h));",
             )
             .bind(("h", file_hash.to_string()))
             .bind(("ind", indicators.clone()))
-            .bind(("file", RecordId::from(("file", file_hash))))
+            .bind(("file", RecordId::new("file", file_hash)))
             .await
             .context("upsert indicators")?
             .check()
@@ -579,8 +656,8 @@ impl Store {
     pub async fn add_finding(&self, m: &Match, file_hash: &str) -> Result<()> {
         self.db
             .query("LET $f = (CREATE finding CONTENT $data)[0].id; RELATE $f->in_file->$file;")
-            .bind(("data", m.clone()))
-            .bind(("file", RecordId::from(("file", file_hash))))
+            .bind(("data", to_json(&m)?))
+            .bind(("file", RecordId::new("file", file_hash)))
             .await
             .context("create finding")?
             .check()
@@ -608,16 +685,16 @@ impl Store {
         }
         if w.ast.is_some() {
             sql.push_str(
-                "UPSERT type::thing('ast', $h) CONTENT { lang: $lang, symbols: $symbols }; \
+                "UPSERT type::record('ast', $h) CONTENT { lang: $lang, symbols: $symbols }; \
                  DELETE $file->has_ast; \
-                 RELATE $file->has_ast->(type::thing('ast', $h)); ",
+                 RELATE $file->has_ast->(type::record('ast', $h)); ",
             );
         }
         if w.indicators.is_some() {
             sql.push_str(
-                "UPSERT type::thing('indicators', $h) CONTENT $ind; \
+                "UPSERT type::record('indicators', $h) CONTENT $ind; \
                  DELETE $file->has_indicators; \
-                 RELATE $file->has_indicators->(type::thing('indicators', $h)); ",
+                 RELATE $file->has_indicators->(type::record('indicators', $h)); ",
             );
         }
         if w.contained_in.is_some() {
@@ -633,9 +710,9 @@ impl Store {
         };
         self.db
             .query(sql)
-            .bind(("file", RecordId::from(("file", w.meta.hash.as_str()))))
+            .bind(("file", RecordId::new("file", w.meta.hash.as_str())))
             .bind(("h", w.meta.hash.clone()))
-            .bind(("meta", w.meta.clone()))
+            .bind(("meta", to_json(&w.meta)?))
             .bind(("ruleset", w.ruleset.to_string()))
             .bind((
                 "data",
@@ -655,7 +732,7 @@ impl Store {
             .bind(("ind", w.indicators.clone().unwrap_or_default()))
             .bind((
                 "container",
-                RecordId::from(("file", w.contained_in.unwrap_or_default())),
+                RecordId::new("file", w.contained_in.unwrap_or_default()),
             ))
             .await
             .with_context(|| format!("store {}", w.meta.path))?
@@ -677,8 +754,8 @@ impl Store {
                    RELATE $f->in_file->$file; \
                  };",
             )
-            .bind(("data", ms.to_vec()))
-            .bind(("file", RecordId::from(("file", file_hash))))
+            .bind(("data", to_json(&ms)?))
+            .bind(("file", RecordId::new("file", file_hash)))
             .await
             .context("create findings")?
             .check()
@@ -691,9 +768,9 @@ impl Store {
         self.db
             .query(
                 "LET $s = (CREATE scan CONTENT $data)[0].id; \
-                 FOR $h IN $hashes { RELATE $s->includes->(type::thing('file', $h)); };",
+                 FOR $h IN $hashes { RELATE $s->includes->(type::record('file', $h)); };",
             )
-            .bind(("data", scan.clone()))
+            .bind(("data", to_json(&scan)?))
             .bind(("hashes", file_hashes.to_vec()))
             .await
             .context("create scan record")?
@@ -787,17 +864,15 @@ impl Store {
     /// removed. A store with zero or one scan is left untouched.
     pub async fn gc(&self) -> Result<GcStats> {
         // The latest scan (by start time). Nothing to prune without one.
-        #[derive(Deserialize)]
-        struct ScanId {
-            id: RecordId,
-        }
         let mut res = self
             .db
             .query("SELECT id, started_at FROM scan ORDER BY started_at DESC LIMIT 1")
             .await
             .context("find latest scan")?;
-        let latest: Vec<ScanId> = res.take(0)?;
-        let Some(latest) = latest.into_iter().next().map(|s| s.id) else {
+        // Take the `id` field natively: a RecordId is a SurrealValue, whereas a
+        // serde round-trip would see it rendered as a "scan:…" string.
+        let latest: Vec<RecordId> = res.take((0, "id"))?;
+        let Some(latest) = latest.into_iter().next() else {
             return Ok(GcStats::default());
         };
 
@@ -871,7 +946,7 @@ impl Store {
             .query("SELECT * OMIT id FROM scan ORDER BY started_at DESC")
             .await
             .context("list runs")?;
-        Ok(res.take(0)?)
+        take_json(&mut res, 0)
     }
 
     /// One run by name, or `None`. When two runs share a name — nothing stops
@@ -884,7 +959,7 @@ impl Store {
             .bind(("n", name.to_string()))
             .await
             .context("get run")?;
-        let rows: Vec<ScanRecord> = res.take(0)?;
+        let rows: Vec<ScanRecord> = take_json(&mut res, 0)?;
         Ok(rows.into_iter().next())
     }
 
@@ -917,8 +992,8 @@ impl Store {
         // Dataset record + clear its old rule edges (rules may have changed).
         self.db
             .query(
-                "UPSERT type::thing('dataset', $name) CONTENT { name: $name, rules: $count }; \
-                 DELETE from_dataset WHERE out = type::thing('dataset', $name);",
+                "UPSERT type::record('dataset', $name) CONTENT { name: $name, rules: $count }; \
+                 DELETE from_dataset WHERE out = type::record('dataset', $name);",
             )
             .bind(("name", name.to_string()))
             .bind(("count", count))
@@ -931,11 +1006,11 @@ impl Store {
             let id = rule_id(rule);
             self.db
                 .query(
-                    "UPSERT type::thing('rule', $id) CONTENT $rule; \
-                     RELATE (type::thing('rule', $id))->from_dataset->(type::thing('dataset', $name));",
+                    "UPSERT type::record('rule', $id) CONTENT $rule; \
+                     RELATE (type::record('rule', $id))->from_dataset->(type::record('dataset', $name));",
                 )
                 .bind(("id", id))
-                .bind(("rule", rule.clone()))
+                .bind(("rule", to_json(&rule)?))
                 .bind(("name", name.to_string()))
                 .await
                 .with_context(|| format!("store rule {}", rule.name))?
@@ -997,7 +1072,7 @@ impl Store {
             .query("SELECT category, count() AS n FROM event GROUP BY category")
             .await
             .context("event summary")?;
-        let mut rows: Vec<Row> = res.take(0)?;
+        let mut rows: Vec<Row> = take_json(&mut res, 0)?;
         rows.sort_by(|a, b| b.n.cmp(&a.n).then(a.category.cmp(&b.category)));
         Ok(rows.into_iter().map(|r| (r.category, r.n)).collect())
     }
@@ -1017,7 +1092,7 @@ impl Store {
             .query("SELECT type::string(id) AS iid, domains FROM indicators")
             .await
             .context("list indicator domains")?;
-        let rows: Vec<Row> = res.take(0)?;
+        let rows: Vec<Row> = take_json(&mut res, 0)?;
         Ok(rows
             .into_iter()
             .filter(|r| !r.domains.is_empty())
@@ -1082,7 +1157,7 @@ impl Store {
             .query("SELECT name, rules FROM dataset ORDER BY name")
             .await
             .context("list datasets")?;
-        let rows: Vec<Row> = res.take(0)?;
+        let rows: Vec<Row> = take_json(&mut res, 0)?;
         Ok(rows.into_iter().map(|r| (r.name, r.rules)).collect())
     }
 
@@ -1091,7 +1166,7 @@ impl Store {
         // Confirm the dataset exists.
         let mut d = self
             .db
-            .query("SELECT name FROM type::thing('dataset', $name)")
+            .query("SELECT name FROM type::record('dataset', $name)")
             .bind(("name", name.to_string()))
             .await
             .context("get dataset")?;
@@ -1112,12 +1187,12 @@ impl Store {
             .db
             .query(
                 "SELECT * OMIT id FROM rule \
-                 WHERE ->from_dataset->dataset CONTAINS type::thing('dataset', $name)",
+                 WHERE ->from_dataset->dataset CONTAINS type::record('dataset', $name)",
             )
             .bind(("name", name.to_string()))
             .await
             .context("rules of dataset")?;
-        Ok(res.take(0)?)
+        take_json(&mut res, 0)
     }
 
     /// Every rule reachable from a dataset (what a scan applies). Deduplicated
@@ -1128,7 +1203,7 @@ impl Store {
             .query("SELECT * OMIT id FROM rule WHERE count(->from_dataset) > 0")
             .await
             .context("all rules")?;
-        Ok(res.take(0)?)
+        take_json(&mut res, 0)
     }
 
     /// Store (or refresh) the MITRE CWE catalog: reference data used to enrich
@@ -1140,7 +1215,7 @@ impl Store {
             let key = e.id.strip_prefix("CWE-").unwrap_or(&e.id);
             self.db
                 .query(
-                    "UPSERT type::thing('cwe', $k) CONTENT \
+                    "UPSERT type::record('cwe', $k) CONTENT \
                      { name: $n, abstraction: $a, status: $s, description: $d }",
                 )
                 .bind(("k", key.to_string()))
@@ -1177,7 +1252,7 @@ impl Store {
             )
             .await
             .context("load cwe catalog")?;
-        let rows: Vec<Row> = res.take(0)?;
+        let rows: Vec<Row> = take_json(&mut res, 0)?;
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -1210,7 +1285,7 @@ impl Store {
     /// that publishes detection data; `feeds pull` fetches it into a dataset.
     pub async fn upsert_feed(&self, name: &str, url: &str) -> Result<()> {
         self.db
-            .query("UPSERT type::thing('feed', $n) CONTENT { url: $u }")
+            .query("UPSERT type::record('feed', $n) CONTENT { url: $u }")
             .bind(("n", name.to_string()))
             .bind(("u", url.to_string()))
             .await
@@ -1233,7 +1308,7 @@ impl Store {
             .query("SELECT type::string(id) AS rid, url FROM feed")
             .await
             .context("list feeds")?;
-        let rows: Vec<Row> = res.take(0)?;
+        let rows: Vec<Row> = take_json(&mut res, 0)?;
         let mut feeds: Vec<(String, String)> = rows
             .into_iter()
             .map(|r| {
@@ -1255,7 +1330,7 @@ impl Store {
     pub async fn remove_feed(&self, name: &str) -> Result<bool> {
         let existed = self.list_feeds().await?.iter().any(|(n, _)| n == name);
         self.db
-            .query("DELETE type::thing('feed', $n)")
+            .query("DELETE type::record('feed', $n)")
             .bind(("n", name.to_string()))
             .await
             .context("remove feed")?
@@ -1278,7 +1353,7 @@ impl Store {
     pub async fn set_plugin_setting(&self, plugin: &str, key: &str, value: &str) -> Result<()> {
         self.db
             .query(
-                "UPSERT type::thing('plugin_setting', [$p, $k]) CONTENT { plugin: $p, key: $k, setting_value: $v }",
+                "UPSERT type::record('plugin_setting', [$p, $k]) CONTENT { plugin: $p, key: $k, setting_value: $v }",
             )
             .bind(("p", plugin.to_string()))
             .bind(("k", key.to_string()))
@@ -1298,12 +1373,12 @@ impl Store {
         }
         let mut res = self
             .db
-            .query("SELECT setting_value FROM type::thing('plugin_setting', [$p, $k])")
+            .query("SELECT setting_value FROM type::record('plugin_setting', [$p, $k])")
             .bind(("p", plugin.to_string()))
             .bind(("k", key.to_string()))
             .await
             .context("get plugin setting")?;
-        let rows: Vec<Row> = res.take(0)?;
+        let rows: Vec<Row> = take_json(&mut res, 0)?;
         Ok(rows.into_iter().next().map(|r| r.setting_value))
     }
 
@@ -1325,7 +1400,7 @@ impl Store {
         match key {
             Some(k) => {
                 self.db
-                    .query("DELETE type::thing('plugin_setting', [$p, $k])")
+                    .query("DELETE type::record('plugin_setting', [$p, $k])")
                     .bind(("p", plugin.to_string()))
                     .bind(("k", k.to_string()))
                     .await
@@ -1359,7 +1434,7 @@ impl Store {
             .bind(("p", plugin.to_string()))
             .await
             .context("list plugin settings")?;
-        let rows: Vec<Row> = res.take(0)?;
+        let rows: Vec<Row> = take_json(&mut res, 0)?;
         Ok(rows.into_iter().map(|r| (r.key, r.setting_value)).collect())
     }
 
@@ -1372,7 +1447,7 @@ impl Store {
     /// other trained/downloaded artifact.
     pub async fn upsert_path_model(&self, name: &str, model: &serde_json::Value) -> Result<()> {
         self.db
-            .query("UPSERT type::thing('path_model', $k) CONTENT { model: $m }")
+            .query("UPSERT type::record('path_model', $k) CONTENT { model: $m }")
             .bind(("k", name.to_string()))
             .bind(("m", model.clone()))
             .await
@@ -1390,11 +1465,11 @@ impl Store {
         }
         let mut res = self
             .db
-            .query("SELECT model FROM type::thing('path_model', $k)")
+            .query("SELECT model FROM type::record('path_model', $k)")
             .bind(("k", name.to_string()))
             .await
             .context("load path model")?;
-        let rows: Vec<Row> = res.take(0)?;
+        let rows: Vec<Row> = take_json(&mut res, 0)?;
         Ok(rows.into_iter().next().map(|r| r.model))
     }
 
@@ -1402,7 +1477,7 @@ impl Store {
     pub async fn remove_path_model(&self, name: &str) -> Result<bool> {
         let existed = self.load_path_model(name).await?.is_some();
         self.db
-            .query("DELETE type::thing('path_model', $k)")
+            .query("DELETE type::record('path_model', $k)")
             .bind(("k", name.to_string()))
             .await
             .context("remove path model")?
@@ -1422,7 +1497,7 @@ impl Store {
         struct Row {
             rid: String,
         }
-        let rows: Vec<Row> = res.take(0)?;
+        let rows: Vec<Row> = take_json(&mut res, 0)?;
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -1453,7 +1528,7 @@ impl Store {
             )
             .await
             .context("read last scan ruleset")?;
-        let rows: Vec<Row> = res.take(0)?;
+        let rows: Vec<Row> = take_json(&mut res, 0)?;
         Ok(rows
             .into_iter()
             .next()
@@ -1485,8 +1560,8 @@ impl Store {
             .query("SELECT type::string(out) AS f FROM in_file")
             .await
             .context("load training paths")?;
-        let files: Vec<FileRow> = res.take(0)?;
-        let edges: Vec<EdgeRow> = res.take(1)?;
+        let files: Vec<FileRow> = take_json(&mut res, 0)?;
+        let edges: Vec<EdgeRow> = take_json(&mut res, 1)?;
 
         // Edge targets arrive as `file:<hash>` (sometimes bracket-quoted);
         // reduce to the bare hash so it matches the file rows.
@@ -1513,8 +1588,8 @@ impl Store {
         let existed = self.get_dataset(name).await?.is_some();
         self.db
             .query(
-                "DELETE from_dataset WHERE out = type::thing('dataset', $name); \
-                 DELETE type::thing('dataset', $name);",
+                "DELETE from_dataset WHERE out = type::record('dataset', $name); \
+                 DELETE type::record('dataset', $name);",
             )
             .bind(("name", name.to_string()))
             .await
@@ -1590,7 +1665,7 @@ impl Store {
         let (table, key) = node_id
             .split_once(':')
             .ok_or_else(|| anyhow::anyhow!("node id must be table:key"))?;
-        let rid = RecordId::from((table, key));
+        let rid = RecordId::new(table, key);
         let old = self
             .get_record(node_id)
             .await?
@@ -1614,7 +1689,7 @@ impl Store {
         let Some((table, key)) = node_id.split_once(':') else {
             bail!("node id must look like table:key, got {node_id:?}");
         };
-        let node = RecordId::from((table, key));
+        let node = RecordId::new(table, key);
         let mut out = Vec::new();
         // (edge table, the field holding the *other* endpoint, the field to
         // filter on, and whether that direction is outgoing from `node`).
@@ -1629,7 +1704,7 @@ impl Store {
                     .with_context(|| format!("neighbors via {edge}"))?;
                 let ids: Vec<RecordId> = res.take(0)?;
                 for nid in ids {
-                    let id_str = nid.to_string();
+                    let id_str = nid.to_sql();
                     let kind = id_str.split(':').next().unwrap_or("").to_string();
                     let data = self
                         .get_record(&id_str)
@@ -1657,7 +1732,7 @@ impl Store {
         };
         let mut res = self
             .db
-            .query("SELECT * OMIT id FROM type::thing($tb, $key)")
+            .query("SELECT * OMIT id FROM type::record($tb, $key)")
             .bind(("tb", table.to_string()))
             .bind(("key", key.to_string()))
             .await
@@ -1746,7 +1821,7 @@ fn record_id(id: &str) -> Result<RecordId> {
     let (table, key) = id
         .split_once(':')
         .with_context(|| format!("record id {id:?} is not table:key"))?;
-    Ok(RecordId::from((table, key)))
+    Ok(RecordId::new(table, key))
 }
 
 /// Content-addressed id for a rule (blake3 of name+pattern), so the same rule
@@ -1885,22 +1960,29 @@ mod tests {
         store.apply_schema().await.expect("reapply schema");
 
         // A schema-defined table must accept a create and return it on select.
-        let created: Option<FileRow> = store
+        let created: Option<serde_json::Value> = store
             .db()
             .create(("file", "abc123"))
-            .content(FileRow {
-                path: "src/main.rs".into(),
-            })
+            .content(
+                to_json(&FileRow {
+                    path: "src/main.rs".into(),
+                })
+                .expect("encode row"),
+            )
             .await
             .expect("create file record");
-        assert_eq!(created.expect("created row").path, "src/main.rs");
+        let created: FileRow =
+            serde_json::from_value(created.expect("created row")).expect("decode row");
+        assert_eq!(created.path, "src/main.rs");
 
-        let fetched: Option<FileRow> = store
+        let fetched: Option<serde_json::Value> = store
             .db()
             .select(("file", "abc123"))
             .await
             .expect("select back");
-        assert_eq!(fetched.expect("fetched row").path, "src/main.rs");
+        let fetched: FileRow =
+            serde_json::from_value(fetched.expect("fetched row")).expect("decode row");
+        assert_eq!(fetched.path, "src/main.rs");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
