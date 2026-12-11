@@ -63,6 +63,10 @@ pub(super) fn gradle_lockfile(content: &str) -> Parsed {
 pub(super) fn pom_xml(content: &str) -> Parsed {
     let mut out = Parsed::default();
     let mut in_dep = false;
+    // <exclusions> hold their own groupId/artifactId that name a package to
+    // *remove*, not this dependency — skip them, or they overwrite the real
+    // coordinate.
+    let mut in_exclusions = false;
     let mut group: Option<String> = None;
     let mut artifact: Option<String> = None;
     let mut version: Option<String> = None;
@@ -72,6 +76,7 @@ pub(super) fn pom_xml(content: &str) -> Parsed {
         let ln = i as u32 + 1;
         if line.contains("<dependency>") {
             in_dep = true;
+            in_exclusions = false;
             (group, artifact, version, vline) = (None, None, None, 0);
             continue;
         }
@@ -88,7 +93,14 @@ pub(super) fn pom_xml(content: &str) -> Parsed {
             in_dep = false;
             continue;
         }
-        if !in_dep {
+        if line.contains("<exclusions>") {
+            in_exclusions = true;
+        }
+        if line.contains("</exclusions>") {
+            in_exclusions = false;
+            continue;
+        }
+        if !in_dep || in_exclusions {
             continue;
         }
         if let Some(g) = elem(line, "groupId") {
@@ -231,6 +243,34 @@ mod tests {
                 "org.springframework:spring-core@(managed)",
             ]
         );
+    }
+
+    #[test]
+    fn pom_ignores_exclusions_inside_a_dependency() {
+        // The <exclusion> groupId/artifactId must not overwrite the real
+        // dependency's coordinate.
+        let pom = r#"<project>
+  <dependencies>
+    <dependency>
+      <groupId>com.example</groupId>
+      <artifactId>widget</artifactId>
+      <version>1.2.3</version>
+      <exclusions>
+        <exclusion>
+          <groupId>commons-logging</groupId>
+          <artifactId>commons-logging</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+  </dependencies>
+</project>
+"#;
+        let p = pom_xml(pom);
+        assert_eq!(
+            pairs(&p),
+            vec![("com.example:widget".into(), "1.2.3".into(), 6)]
+        );
+        assert!(p.unparsed.is_empty(), "{:?}", p.unparsed);
     }
 
     #[test]
