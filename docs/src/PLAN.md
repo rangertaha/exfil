@@ -248,6 +248,40 @@ release.
 
 **Done:** dataset sources + catalog + pull/CRUD, IOC feeds (hash + content), ClamAV-style signatures, plugin orchestration. (SSH remote-host scanning was also built here but has since been removed.)
 
+**Gaps found in the Dealer dependency-scan session (Dec 2026):** scanning
+rez-api / sftp-service / tsd-cirro-signalr surfaced six concrete gaps.
+
+- **NuGet ecosystem (.NET)** — *in progress.* `Ecosystem::NuGet`,
+  `NuGetVersion` ordering, and a `packages.lock.json` / `packages.config` /
+  `*.csproj` lockfile parser, matched against OSV's `NuGet` feed
+  (`osv://nuget`). The Dealer repos returned no dependency findings only
+  because `.csproj` references were never parsed; OSV lists AutoMapper and
+  Newtonsoft.Json CVEs for them. (Enum + version ordering landed; lockfile
+  parser, dispatch and OSV download remain.)
+- **Maven / Gradle ecosystem (Java)** — the other large missing ecosystem:
+  parse `pom.xml`, `gradle.lockfile` and `*.gradle(.kts)` dependency blocks
+  into an `Ecosystem::Maven` (`group:artifact` coordinates, OSV `Maven` feed).
+  Noted under supply-chain below; raised here to its own item.
+- **CVE/CPE (NVD) matching for installed packages** — vulnerability matching
+  needs a package name *and* an exact version from a manifest. Packages
+  installed by name without a pinned version (yum/apt, `pkg.installed`, Qualys
+  RPMs) have neither, so their CVEs are missed — e.g. the yum-installed Salt on
+  the SFTP hosts and CVE-2026-59325 (Salt GPG-verify bypass). Add NVD CVE+CPE
+  ingestion (the `mitre.rs` "CVE/CPE later" note) and a host/image
+  package-inventory → CPE matcher so unpinned OS packages are covered.
+- **Provision dataset signing / publishing** — `exfil dataset update
+  osv://all` in published mode refuses without signing keys, so only
+  `--from-source` works. Set up the signing keypair and a signed, published
+  dataset channel so operators pull trusted datasets without `--from-source`.
+- **Built-in scheduler / watch mode** — there is no `exfil watch`/daemon;
+  continuous "update datasets → scan → diff → report" needs an external
+  cron/systemd wrapper (`exfil-audit.sh`). Add a first-class scheduled mode
+  (interval, since-last-scan diff, non-zero exit on new CRITICAL/HIGH) so
+  new-CVE alerting is built in.
+- **NuGet floating/range versions** — the NuGet parser (above) matches only an
+  exact resolved version; floating (`1.0.*`) and range (`[1.0,2.0)`) `.csproj`
+  references are reported as unparsed rather than range-matched. Prefer
+  `packages.lock.json`, or evaluate the range against advisories.
 
 - **ClamAV malware scanning** — a `clamav` scanner plugin: match files against
   ClamAV signature databases (CVD/CLD; the `clamav-rs` bindings need libclamav,
