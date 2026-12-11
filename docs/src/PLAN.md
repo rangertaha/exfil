@@ -219,9 +219,7 @@ rules = ["datasets/example.yar"]
 [[update]]
 name = "security"
 ref = "builtin://security"
-
-[Offline embedded LLM (removed)](#offline-embedded-llm-removed).
-- **M4 Ops** — `gc`, DAG-CBOR `export`, MCP server, docs, CI cross-builds.
+```
 
 ## Risks & tradeoffs
 
@@ -244,12 +242,19 @@ shipped as the `exfil tui` command. It has since been
 removed (along with the `exfil-view` crate); it may return in a future
 release.
 
-## Backlog (user-requested)
+## Backlog
 
-**Done:** dataset sources + catalog + pull/CRUD, IOC feeds (hash + content), ClamAV-style signatures, plugin orchestration. (SSH remote-host scanning was also built here but has since been removed.)
+Grouped by theme. ✅ marks shipped work, kept for context; everything else is
+open. Many OS/platform items share one dependency — **NVD CVE/CPE matching** —
+flagged where it applies. Earlier infrastructure already shipped: plugin
+orchestration (the `exfil-task` DAG), dataset sources + catalog + pull/CRUD,
+IOC feeds (hash + content), and ClamAV-style signatures. (An SSH remote-host
+scanner was built here too, then removed — see the SSH-pivot item.)
 
-**Gaps found in the Dealer dependency-scan session (Dec 2026):** scanning
-rez-api / sftp-service / tsd-cirro-signalr surfaced six concrete gaps.
+### Ecosystems & version matching
+
+The Dealer dependency-scan session (Dec 2026 — rez-api / sftp-service /
+tsd-cirro-signalr) drove the first of these:
 
 - **NuGet ecosystem (.NET)** — ✅ done. `Ecosystem::NuGet`, `NuGetVersion`
   ordering, and parsers for `packages.lock.json` / `packages.config` /
@@ -279,6 +284,22 @@ rez-api / sftp-service / tsd-cirro-signalr surfaced six concrete gaps.
     `<dependencies>` that inherit them, and keep classifier coordinates distinct.
   - Factor the shared XML element/attribute scanning out of `nuget.rs` and
     `maven.rs` into one helper used by both.
+- **NuGet floating/range versions** — the NuGet parser matches only an exact
+  resolved version; floating (`1.0.*`) and range (`[1.0,2.0)`) `.csproj`
+  references are reported as unparsed rather than range-matched. Prefer
+  `packages.lock.json`, or evaluate the range against advisories.
+- **More OSV ecosystems** — extend version-aware matching to the OSV ecosystems
+  not yet covered, notably Pub (Dart) and Hex (Erlang/Elixir).
+- **Supply-chain detection, dataset-driven** — ✅ v1 shipped: heuristics in
+  `exfil-scan::supply` (known-malware list, typosquats, install hooks, insecure
+  sources) plus version-aware matching in `exfil-scan::vuln` — lockfiles for
+  the supported ecosystems against a local OSV.dev index (`osv://`), including
+  OSV's malicious-package reports (covers `ua-parser-js`-style version hijacks).
+  Remaining ecosystem work is the two items just above; in-image OS packages are
+  the Docker item below.
+
+### OS & platform inventory (CPE-based)
+
 - **CVE/CPE (NVD) matching for installed packages** — vulnerability matching
   needs a package name *and* an exact version from a manifest. Packages
   installed by name without a pinned version (yum/apt, `pkg.installed`, Qualys
@@ -328,6 +349,8 @@ rez-api / sftp-service / tsd-cirro-signalr surfaced six concrete gaps.
   SDKs do not. iOS: parse `.ipa` (`Info.plist`, embedded `.framework`s, Mach-O
   slices). Match known-vulnerable mobile SDKs and emit a mobile SBOM; flag
   signing/entitlement and ATS misconfig.
+### Targets & remote scanning
+
 - **Docker image scanning (beyond registry pull)** — registry image pull +
   layer overlay + filesystem scan already exist (`exfil-remote/src/image/`).
   The gaps: (a) **local image sources** — the running Docker/containerd daemon's
@@ -343,62 +366,6 @@ rez-api / sftp-service / tsd-cirro-signalr surfaced six concrete gaps.
   (RDP, or WinRM/SMB for file and inventory access) so a Windows host can be
   scanned remotely the way SSH once reached Linux hosts — pairs with the SSH
   pivot item and feeds the Windows inventory/CPE matcher above.
-- **Performance metrics + instrumentation** — the engine tracks almost no
-  timing today: its `Summary` carries only `store_time`, and the only other
-  clock is the stop-after `Budget::Time`. Instrument the pipeline end to end —
-  per-stage (fetch → walk → expand → scan → report → commit), per-scanner
-  (regex / AST / taint / IOC / ClamAV / YARA / vuln), and per-source — with
-  wall-clock, file and byte throughput (files/s, MiB/s) and allocation/peak-RSS
-  where cheap. Surface it as a `--timing`/`--stats` report section and an
-  optional machine-readable export (JSON, and `tracing` spans for flame-graph
-  capture), so the slow scanners and hot directories are visible and the
-  profile can gate regressions in CI. Goal is to *find and fix* bottlenecks,
-  not just measure.
-- **MCP: full task execution + per-call performance** — the MCP server already
-  exposes ~30 tools over the CLI surface (`exfil-mcp`), but it is CLI-command
-  shaped, not task shaped. Close the gap so every unit of work is runnable over
-  MCP: (a) audit CLI-action → MCP-tool parity and add any missing mutating
-  tools, and (b) expose the plugin task/pipeline DAG (`exfil-task`
-  Artifact/FileTask/Pipeline) so an agent can enqueue and run an arbitrary
-  task/pipeline, not only the fixed top-level commands. Then (c) attach the
-  per-call performance measurements from the metrics item above to each tool's
-  structured output (stage/scanner timings, files/s, bytes scanned), so an MCP
-  client can both drive the whole system and see what each call cost.
-- **Provision dataset signing / publishing** — `exfil dataset update
-  osv://all` in published mode refuses without signing keys, so only
-  `--from-source` works. Set up the signing keypair and a signed, published
-  dataset channel so operators pull trusted datasets without `--from-source`.
-- **Built-in scheduler / watch mode** — there is no `exfil watch`/daemon;
-  continuous "update datasets → scan → diff → report" needs an external
-  cron/systemd wrapper (`exfil-audit.sh`). Add a first-class scheduled mode
-  (interval, since-last-scan diff, non-zero exit on new CRITICAL/HIGH) so
-  new-CVE alerting is built in.
-- **NuGet floating/range versions** — the NuGet parser (above) matches only an
-  exact resolved version; floating (`1.0.*`) and range (`[1.0,2.0)`) `.csproj`
-  references are reported as unparsed rather than range-matched. Prefer
-  `packages.lock.json`, or evaluate the range against advisories.
-
-- **ClamAV malware scanning** — a `clamav` scanner plugin: match files against
-  ClamAV signature databases (CVD/CLD; the `clamav-rs` bindings need libclamav,
-  so a pure-Rust signature-subset matcher may fit the single-binary goal
-  better). Findings land in the graph like any other scanner's.
-- **IOC feeds** — download indicator-of-compromise datasets (hashes, IPs,
-  domains, filenames; e.g. STIX/TAXII or MISP exports) via the source/dataset
-  pipeline, then scan for them: file-hash IOCs check the already-computed
-  blake3/sha256, content IOCs become regex/aho-corasick rules.
-- **Dataset management (CRUD)** — create, update, list, and view datasets per
-  plugin: `exfil dataset` grows `add/get/remove`, backed by the catalog
-  store, so users can maintain their own rule/IOC collections.
-- **Supply-chain detection, dataset-driven** — ✅ v1 heuristics in
-  `exfil-scan::supply` (known-malware list, typosquats, install hooks,
-  insecure sources), plus ✅ version-aware matching in `exfil-scan::vuln`:
-  lockfiles for six ecosystems against a local OSV.dev index (`osv://`
-  datasets), including OSV's malicious-package reports — which covers
-  `ua-parser-js`-style hijacks of specific versions. Next: more ecosystems
-  (Maven/Gradle, NuGet, Pub, Hex), OS packages in container images.
-- **Plugin orchestration** — evaluate a pipeline/DAG model where plugins
-  declare inputs/outputs (bytes, AST, graph records) and the engine schedules
-  them in dependency order; see discussion in session notes.
 - **Remote package targets** — scan a published package by name without
   downloading it by hand: `npm://lodash@4.17.15`, `pypi://requests==2.31.0`,
   `crates://serde@1.0.200` (and Maven, NuGet, RubyGems…). Fetch the artifact
@@ -432,11 +399,20 @@ rez-api / sftp-service / tsd-cirro-signalr surfaced six concrete gaps.
   reaches out to other machines using found secrets. Online and sensitive —
   only ever for hosts the operator is authorized to access (authorized fleet
   assessment, not third-party hosts).
-- **Ship an initial trained dataset** — exfil ships no trained model today:
-  `exfil train` fits a path model from the user's own scan history, so
-  `--budget`/`--ranked` start in walk order on a fresh install. Ship a
-  starter model (and training data) built from public repositories so
-  "find the likely leaks first" works on day one.
+
+### Performance
+
+- **Performance metrics + instrumentation** — the engine tracks almost no
+  timing today: its `Summary` carries only `store_time`, and the only other
+  clock is the stop-after `Budget::Time`. Instrument the pipeline end to end —
+  per-stage (fetch → walk → expand → scan → report → commit), per-scanner
+  (regex / AST / taint / IOC / ClamAV / YARA / vuln), and per-source — with
+  wall-clock, file and byte throughput (files/s, MiB/s) and allocation/peak-RSS
+  where cheap. Surface it as a `--timing`/`--stats` report section and an
+  optional machine-readable export (JSON, and `tracing` spans for flame-graph
+  capture), so the slow scanners and hot directories are visible and the
+  profile can gate regressions in CI. Goal is to *find and fix* bottlenecks,
+  not just measure.
 - **Overlap scanning with store writes, and batch them** — today the walk
   finishes before persisting starts, every result is held in memory until
   then, and each file is its own transaction. Drain a bounded channel while
@@ -447,15 +423,48 @@ rez-api / sftp-service / tsd-cirro-signalr surfaced six concrete gaps.
 - **Parse a package's version once in vulnerability matching** — `affects`
   re-parses it per listed version (~0.5 s worst case for 2000 packages × an
   800-version advisory).
+
+### MCP & integration
+
+- **MCP: full task execution + per-call performance** — the MCP server already
+  exposes ~30 tools over the CLI surface (`exfil-mcp`), but it is CLI-command
+  shaped, not task shaped. Close the gap so every unit of work is runnable over
+  MCP: (a) audit CLI-action → MCP-tool parity and add any missing mutating
+  tools, and (b) expose the plugin task/pipeline DAG (`exfil-task`
+  Artifact/FileTask/Pipeline) so an agent can enqueue and run an arbitrary
+  task/pipeline, not only the fixed top-level commands. Then (c) attach the
+  per-call performance measurements from the metrics item above to each tool's
+  structured output (stage/scanner timings, files/s, bytes scanned), so an MCP
+  client can both drive the whole system and see what each call cost.
+- **MCP scan parity (decision needed)** — the MCP `scan` tool skips three CLI
+  checks: that a path exists, the active-scan permission gate, and model
+  staleness/calibration warnings. Decide whether MCP should apply them.
+
+### Operations & datasets
+
+- **Provision dataset signing / publishing** — `exfil dataset update
+  osv://all` in published mode refuses without signing keys, so only
+  `--from-source` works. Set up the signing keypair and a signed, published
+  dataset channel so operators pull trusted datasets without `--from-source`.
+- **Built-in scheduler / watch mode** — there is no `exfil watch`/daemon;
+  continuous "update datasets → scan → diff → report" needs an external
+  cron/systemd wrapper (`exfil-audit.sh`). Add a first-class scheduled mode
+  (interval, since-last-scan diff, non-zero exit on new CRITICAL/HIGH) so
+  new-CVE alerting is built in.
+- **Ship an initial trained dataset** — exfil ships no trained model today:
+  `exfil train` fits a path model from the user's own scan history, so
+  `--budget`/`--ranked` start in walk order on a fresh install. Ship a
+  starter model (and training data) built from public repositories so
+  "find the likely leaks first" works on day one.
+
+### Correctness & refactors
+
 - **Refactors**: a typed `Dataset` enum in place of reference strings; one
   HTTP client builder and capped body reader shared across crates (and caps
   on the unbounded downloads in `exfil-source`); reporter metadata
   (`media()`, aliases) so `FORMATS`, `reporter_for` and MCP's format list come
   from one table; move the pre- and post-scan checks the CLI and MCP repeat
   into one place.
-- **MCP scan parity (decision needed)** — the MCP `scan` tool skips three CLI
-  checks: that a path exists, the active-scan permission gate, and model
-  staleness/calibration warnings. Decide whether MCP should apply them.
 - **Suspected, unverified** — confirm and fix:
   - tar entries over 32 MiB are silently truncated, and a `.tar.gz` stops at
     256 MiB, without marking the container as not fully examined;
@@ -467,6 +476,9 @@ rez-api / sftp-service / tsd-cirro-signalr surfaced six concrete gaps.
 - **Major dependency upgrades** — `zip` 2 → 9 and `surrealdb` 2 → 3 (the bulk
   of the remaining Dependabot advisories); the compatible updates are on
   `chore/deps`, not yet pushed.
+
+### Detection content & reporting
+
 - **IaC and config misconfiguration, the rest** — Dockerfile and Kubernetes
   checks are done (Rego, Trivy-compatible inputs; all 203 of trivy-checks'
   Docker and Kubernetes checks load and run), Terraform (conftest-style
