@@ -104,11 +104,14 @@ fn references(content: &str, tag: &str, name_attrs: &[&str]) -> Parsed {
             match attr(line, "Version") {
                 Some(version) => out.push(ECO, name, version, ln),
                 // A version may follow as a child `<Version>`, but only if the
-                // tag is left open; a self-closed `<… />` has no children, so a
+                // tag is left open past this line: a self-closed `<… />` or one
+                // already closed here (`</tag>`) has no later child, so a
                 // version-less one (a Central Package Management reference,
                 // whose version is in Directory.Packages.props) is dropped, not
                 // left pending to capture an unrelated later `<Version>`.
-                None if !line.contains("/>") => pending = Some((name.to_string(), ln)),
+                None if !line.contains("/>") && !lower.contains(&close) => {
+                    pending = Some((name.to_string(), ln))
+                }
                 None => {}
             }
             continue;
@@ -308,6 +311,24 @@ mod tests {
                 ("Newtonsoft.Json".into(), "12.0.3".into(), 4),
             ]
         );
+    }
+
+    #[test]
+    fn csproj_same_line_open_close_without_version_does_not_capture_a_later_version() {
+        // An element opened and closed on one line with no version attribute
+        // is complete here; it must not stay pending and grab a later
+        // <Version> (the project's own version, below).
+        let xml = r#"<Project>
+  <ItemGroup>
+    <PackageReference Include="Serilog"></PackageReference>
+  </ItemGroup>
+  <PropertyGroup>
+    <Version>9.9.9</Version>
+  </PropertyGroup>
+</Project>
+"#;
+        let p = csproj(xml);
+        assert!(p.packages.is_empty(), "{:?}", p.packages);
     }
 
     #[test]
