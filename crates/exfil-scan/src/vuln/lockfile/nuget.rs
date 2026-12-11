@@ -8,8 +8,11 @@
 //!   version as a child `<Version>` element). A csproj version can be a range
 //!   (`[1.0,2.0)`) or a floating version (`1.0.*`); only an exact version is
 //!   matched, the rest are listed as unparsed by [`Parsed::push`]. A
-//!   PackageReference with no version at all (Central Package Management,
-//!   whose versions live in `Directory.Packages.props`) is not recorded.
+//!   PackageReference with no version at all pins its version through Central
+//!   Package Management instead (see below), so it is not recorded here.
+//! - `Directory.Packages.props` — Central Package Management's central version
+//!   list, `<PackageVersion Include="X" Version="Y"/>`, where a CPM project's
+//!   version-less `<PackageReference>` gets its version.
 //!
 //! Unlike `Cargo.lock`, none of these records which feed a package was
 //! restored from, so a package restored from a private feed (Azure Artifacts,
@@ -69,28 +72,42 @@ pub(super) fn packages_config(content: &str) -> Parsed {
     out
 }
 
-/// `*.csproj`: `<PackageReference>` entries. The package is named by `Include`
-/// (or `Update`), and the version is a `Version` attribute or, spread over
-/// lines, a child `<Version>` element.
+/// `*.csproj`: `<PackageReference Include="X"/>` entries (the name may instead
+/// be an `Update`).
 pub(super) fn csproj(content: &str) -> Parsed {
+    references(content, "packagereference", &["Include", "Update"])
+}
+
+/// `Directory.Packages.props`: Central Package Management's central version
+/// list, `<PackageVersion Include="X" Version="Y"/>`.
+pub(super) fn package_versions(content: &str) -> Parsed {
+    references(content, "packageversion", &["Include"])
+}
+
+/// MSBuild `<Tag Include="X" .../>` dependency items whose version is a
+/// `Version` attribute or, spread over lines, a child `<Version>` element.
+/// `tag` is the lowercased element name; `name_attrs` the attributes that may
+/// carry the package name, tried in order.
+fn references(content: &str, tag: &str, name_attrs: &[&str]) -> Parsed {
     let mut out = Parsed::default();
+    let close = format!("</{tag}>");
     // An Include awaiting its version from a following `<Version>` element.
     let mut pending: Option<(String, u32)> = None;
     for (i, line) in content.lines().enumerate() {
         let ln = i as u32 + 1;
         let lower = line.to_ascii_lowercase();
         let name = lower
-            .contains("packagereference")
-            .then(|| attr(line, "Include").or_else(|| attr(line, "Update")))
+            .contains(tag)
+            .then(|| name_attrs.iter().find_map(|a| attr(line, a)))
             .flatten();
         if let Some(name) = name {
             match attr(line, "Version") {
                 Some(version) => out.push(ECO, name, version, ln),
                 // A version may follow as a child `<Version>`, but only if the
                 // tag is left open; a self-closed `<… />` has no children, so a
-                // version-less one (Central Package Management, whose version
-                // is in Directory.Packages.props) is dropped, not left pending
-                // to capture an unrelated later `<Version>` element.
+                // version-less one (a Central Package Management reference,
+                // whose version is in Directory.Packages.props) is dropped, not
+                // left pending to capture an unrelated later `<Version>`.
                 None if !line.contains("/>") => pending = Some((name.to_string(), ln)),
                 None => {}
             }
@@ -100,7 +117,7 @@ pub(super) fn csproj(content: &str) -> Parsed {
             if let Some(version) = element(line, "Version") {
                 out.push(ECO, &name, version, at);
                 pending = None;
-            } else if lower.contains("</packagereference>") {
+            } else if lower.contains(&close) {
                 pending = None; // closed without an exact version
             }
         }
@@ -268,6 +285,29 @@ mod tests {
         let p = csproj(xml);
         assert!(p.packages.is_empty(), "{:?}", p.packages);
         assert!(p.unparsed.is_empty());
+    }
+
+    #[test]
+    fn package_versions_reads_central_package_management() {
+        // The version-less PackageReference lives in a csproj; the real
+        // versions are centralized here in Directory.Packages.props.
+        let xml = r#"<Project>
+  <ItemGroup>
+    <PackageVersion Include="AutoMapper" Version="10.0.0" />
+    <PackageVersion Include="Newtonsoft.Json">
+      <Version>12.0.3</Version>
+    </PackageVersion>
+  </ItemGroup>
+</Project>
+"#;
+        let p = package_versions(xml);
+        assert_eq!(
+            pairs(&p),
+            vec![
+                ("AutoMapper".into(), "10.0.0".into(), 3),
+                ("Newtonsoft.Json".into(), "12.0.3".into(), 4),
+            ]
+        );
     }
 
     #[test]

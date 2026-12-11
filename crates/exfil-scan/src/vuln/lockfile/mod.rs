@@ -249,6 +249,12 @@ pub(crate) static LOCKFILES: &[Kind] = &[
         parse: |c| Ok(nuget::csproj(c)),
         fix: |n, v| format!("dotnet add package {n} --version {v}"),
     },
+    Kind {
+        matches: |n| n.eq_ignore_ascii_case("Directory.Packages.props"),
+        eco: Ecosystem::NuGet,
+        parse: |c| Ok(nuget::package_versions(c)),
+        fix: |n, v| format!("dotnet add package {n} --version {v}"),
+    },
 ];
 
 /// The lockfile format `path` is, by its file name.
