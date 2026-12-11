@@ -147,7 +147,7 @@ fn attr<'a>(line: &'a str, key: &str) -> Option<&'a str> {
         let boundary = line[..at]
             .chars()
             .next_back()
-            .map_or(true, |c| c.is_whitespace() || c == '<');
+            .is_none_or(|c| c.is_whitespace() || c == '<');
         let after = line[at + key.len()..].trim_start();
         if boundary {
             if let Some(rest) = after.strip_prefix('=') {

@@ -449,7 +449,7 @@ pub async fn publish(
 }
 
 /// Expand a reference into the single datasets it covers (`osv://all` is
-/// eleven ecosystems), or fail if it names nothing.
+/// every default-update ecosystem), or fail if it names nothing.
 fn resolve(reference: &str) -> Result<Vec<String>> {
     if let Some(which) = reference.strip_prefix("osv://") {
         return Ok(osv::ecosystems_for(which)?
@@ -627,10 +627,16 @@ mod tests {
     }
 
     #[test]
-    fn published_osv_all_installs_eleven_ecosystems_not_ubuntu() {
+    fn published_osv_all_installs_the_default_ecosystems_not_ubuntu() {
         let names = published_names(&resolve("osv://all").unwrap());
-        assert_eq!(names.len(), 11);
-        assert!(names.contains(&"osv/npm".to_string()));
+        // Every default-update ecosystem (13 since NuGet and Maven), not Ubuntu.
+        assert_eq!(
+            names.len(),
+            exfil_scan::vuln::Ecosystem::DEFAULT_UPDATE.len()
+        );
+        for eco in ["osv/npm", "osv/nuget", "osv/maven"] {
+            assert!(names.contains(&eco.to_string()), "missing {eco}");
+        }
         assert!(!names.iter().any(|n| n == "osv/ubuntu"));
         assert_eq!(
             published_names(&resolve("osv://ubuntu").unwrap()),
