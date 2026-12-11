@@ -55,3 +55,24 @@ jobs:
         run: |
           [ -f test.log ] || exit 0 # an earlier step failed; nothing ran
           awk -f .github/scripts/annotate-test-failures.awk test.log
+
+  # Supply-chain hygiene (platform-independent, so it runs once). Licenses,
+  # banned/duplicate crates, and source registries are enforced; the RustSec
+  # advisory check is informational until exfil's own advisory debt is cleared
+  # (see the dependency-upgrade work in docs/src/PLAN.md), then it becomes
+  # blocking by moving `advisories` into the gate below.
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: cargo-deny (licenses, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check bans licenses sources
+
+      - name: cargo-deny (advisories — informational)
+        continue-on-error: true
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories

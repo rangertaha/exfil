@@ -1,0 +1,29 @@
+version: 2
+updates:
+  # Rust dependencies for the whole Cargo workspace.
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      # One PR for routine minor/patch bumps, to cut review noise. Major
+      # upgrades (e.g. zip, surrealdb) still come as individual PRs.
+      cargo-minor-patch:
+        update-types:
+          - minor
+          - patch
+
+  # GitHub Actions used by the CI, release, docs, and dataset workflows.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
