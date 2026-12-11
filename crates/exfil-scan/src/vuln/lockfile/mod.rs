@@ -244,7 +244,8 @@ pub(crate) static LOCKFILES: &[Kind] = &[
         fix: |n, v| format!("dotnet add package {n} --version {v}"),
     },
     Kind {
-        matches: |n| n.ends_with(".csproj"),
+        // C#, VB and F# projects all use <PackageReference> the same way.
+        matches: |n| n.ends_with(".csproj") || n.ends_with(".vbproj") || n.ends_with(".fsproj"),
         eco: Ecosystem::NuGet,
         parse: |c| Ok(nuget::csproj(c)),
         fix: |n, v| format!("dotnet add package {n} --version {v}"),
@@ -346,6 +347,23 @@ mod tests {
             detect(Path::new("composer.lock")),
             Some(Ecosystem::Packagist)
         );
+        // NuGet: lockfile, legacy config, and C#/VB/F# project files.
+        assert_eq!(
+            detect(Path::new("src/App/packages.lock.json")),
+            Some(Ecosystem::NuGet)
+        );
+        assert_eq!(detect(Path::new("packages.config")), Some(Ecosystem::NuGet));
+        assert_eq!(
+            detect(Path::new("src/App/App.csproj")),
+            Some(Ecosystem::NuGet)
+        );
+        assert_eq!(detect(Path::new("App.vbproj")), Some(Ecosystem::NuGet));
+        assert_eq!(detect(Path::new("App.fsproj")), Some(Ecosystem::NuGet));
+        assert_eq!(
+            detect(Path::new("Directory.Packages.props")),
+            Some(Ecosystem::NuGet)
+        );
+        assert_eq!(detect(Path::new("Directory.Build.props")), None);
         assert_eq!(detect(Path::new("my-yarn.lock.bak")), None);
     }
 
