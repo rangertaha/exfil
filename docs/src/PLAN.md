@@ -328,12 +328,15 @@ rez-api / sftp-service / tsd-cirro-signalr surfaced six concrete gaps.
   pipeline, read-only, with credentials from the target or config, size and
   count caps, and unexamined items reported. Online, so only for stores the
   user is authorized to read.
-- **Pivot to hosts found in findings** — when a scan turns up SSH material
-  (a private key, or a username/password/host), offer to connect over SSH
-  with it and scan that remote system too, following the chain. Opt-in and
-  bounded (a host allowlist, a hop limit, no loops), since it reaches out to
-  other machines; reuses the removed SSH remote-host scanner as a starting
-  point. Online and sensitive — only hosts the user is authorized to access.
+- **SSH pivot to hosts found in findings** — when a scan turns up SSH material
+  on the scanned machine (a private key, or a username/password/host), offer to
+  connect over SSH with *those discovered credentials* and scan the remote
+  system too, following the chain. Not available today: the SSH remote-host
+  scanner was built and then removed, and this would revive it as a starting
+  point. Opt-in and bounded (a host allowlist, a hop limit, no loops), since it
+  reaches out to other machines using found secrets. Online and sensitive —
+  only ever for hosts the operator is authorized to access (authorized fleet
+  assessment, not third-party hosts).
 - **Ship an initial trained dataset** — exfil ships no trained model today:
   `exfil train` fits a path model from the user's own scan history, so
   `--budget`/`--ranked` start in walk order on a fresh install. Ship a
