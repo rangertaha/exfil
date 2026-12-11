@@ -17,6 +17,7 @@ mod cargo;
 mod composer;
 mod golang;
 mod npm;
+mod nuget;
 mod pypi;
 mod ruby;
 #[cfg(test)]
@@ -229,6 +230,24 @@ pub(crate) static LOCKFILES: &[Kind] = &[
         eco: Ecosystem::Packagist,
         parse: composer::composer_lock,
         fix: |n, v| format!("composer require {n}:{v}"),
+    },
+    Kind {
+        matches: |n| n == "packages.lock.json",
+        eco: Ecosystem::NuGet,
+        parse: nuget::packages_lock,
+        fix: |n, v| format!("dotnet add package {n} --version {v}"),
+    },
+    Kind {
+        matches: |n| n == "packages.config",
+        eco: Ecosystem::NuGet,
+        parse: |c| Ok(nuget::packages_config(c)),
+        fix: |n, v| format!("dotnet add package {n} --version {v}"),
+    },
+    Kind {
+        matches: |n| n.ends_with(".csproj"),
+        eco: Ecosystem::NuGet,
+        parse: |c| Ok(nuget::csproj(c)),
+        fix: |n, v| format!("dotnet add package {n} --version {v}"),
     },
 ];
 

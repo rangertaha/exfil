@@ -36,6 +36,8 @@ pub enum Ecosystem {
     RubyGems,
     /// PHP Composer packages.
     Packagist,
+    /// .NET packages (NuGet gallery).
+    NuGet,
     /// Debian packages (advisories keyed by source package).
     Debian,
     /// Ubuntu packages (advisories keyed by source package).
@@ -52,13 +54,14 @@ pub enum Ecosystem {
 
 impl Ecosystem {
     /// Every supported ecosystem, in a stable order.
-    pub const ALL: [Ecosystem; 12] = [
+    pub const ALL: [Ecosystem; 13] = [
         Ecosystem::Npm,
         Ecosystem::PyPI,
         Ecosystem::CratesIo,
         Ecosystem::Go,
         Ecosystem::RubyGems,
         Ecosystem::Packagist,
+        Ecosystem::NuGet,
         Ecosystem::Debian,
         Ecosystem::Ubuntu,
         Ecosystem::Alpine,
@@ -69,13 +72,14 @@ impl Ecosystem {
 
     /// What `osv://all` downloads: everything except Ubuntu, whose ~920 MB
     /// export is its own opt-in (`osv://ubuntu`).
-    pub const DEFAULT_UPDATE: [Ecosystem; 11] = [
+    pub const DEFAULT_UPDATE: [Ecosystem; 12] = [
         Ecosystem::Npm,
         Ecosystem::PyPI,
         Ecosystem::CratesIo,
         Ecosystem::Go,
         Ecosystem::RubyGems,
         Ecosystem::Packagist,
+        Ecosystem::NuGet,
         Ecosystem::Debian,
         Ecosystem::Alpine,
         Ecosystem::RockyLinux,
@@ -123,6 +127,7 @@ impl Ecosystem {
             Ecosystem::Go => "Go",
             Ecosystem::RubyGems => "RubyGems",
             Ecosystem::Packagist => "Packagist",
+            Ecosystem::NuGet => "NuGet",
             Ecosystem::Debian => "Debian",
             Ecosystem::Ubuntu => "Ubuntu",
             Ecosystem::Alpine => "Alpine",
@@ -146,6 +151,7 @@ impl Ecosystem {
             Ecosystem::Go => "go",
             Ecosystem::RubyGems => "rubygems",
             Ecosystem::Packagist => "packagist",
+            Ecosystem::NuGet => "nuget",
             Ecosystem::Debian => "debian",
             Ecosystem::Ubuntu => "ubuntu",
             Ecosystem::Alpine => "alpine",
@@ -159,8 +165,8 @@ impl Ecosystem {
     /// lockfile's spelling and an advisory's spelling meet in the index.
     ///
     /// PyPI folds case and treats runs of `-`, `_` and `.` as one `-`
-    /// (PEP 503). Packagist names are case-insensitive. Others compare
-    /// exactly.
+    /// (PEP 503). Packagist and NuGet names are case-insensitive. Others
+    /// compare exactly.
     pub fn normalize(self, name: &str) -> String {
         match self {
             Ecosystem::PyPI => {
@@ -179,7 +185,8 @@ impl Ecosystem {
                 }
                 out
             }
-            Ecosystem::Packagist => name.to_ascii_lowercase(),
+            // NuGet package IDs are compared case-insensitively.
+            Ecosystem::Packagist | Ecosystem::NuGet => name.to_ascii_lowercase(),
             _ => name.to_string(),
         }
     }

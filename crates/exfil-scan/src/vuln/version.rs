@@ -20,6 +20,7 @@ pub fn compare(eco: Ecosystem, a: &str, b: &str) -> Option<Ordering> {
         Ecosystem::PyPI => Some(pep440_of(a)?.cmp(&pep440_of(b)?)),
         Ecosystem::RubyGems => Some(compare_gem(&gem_of(a)?, &gem_of(b)?)),
         Ecosystem::Packagist => Some(composer_of(a)?.cmp(&composer_of(b)?)),
+        Ecosystem::NuGet => Some(compare_nuget(&nuget_of(a)?, &nuget_of(b)?)),
         Ecosystem::Debian | Ecosystem::Ubuntu => Some(compare_dpkg(nonempty(a)?, nonempty(b)?)),
         Ecosystem::Alpine => Some(compare_apk(nonempty(a)?, nonempty(b)?)),
         Ecosystem::RockyLinux | Ecosystem::AlmaLinux | Ecosystem::RedHat => {
@@ -465,6 +466,83 @@ fn composer_of(v: &str) -> Option<([u64; 4], u8, u64)> {
     Some((parts, rank, n))
 }
 
+/// One dot-separated identifier of a NuGet prerelease label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NuGetPre {
+    Num(u64),
+    Str(String),
+}
+
+/// A NuGet version normalized for ordering (`NuGetVersion` semantics): up to
+/// four numeric release parts (missing ones count as 0), then a prerelease
+/// label as dot-separated identifiers. Build metadata (`+sha`) carries no
+/// ordering and is dropped. Prerelease identifiers compare case-insensitively
+/// — numeric ones numerically, and a numeric identifier sorts before an
+/// alphanumeric one (the SemVer rule NuGet follows).
+fn nuget_of(v: &str) -> Option<([u64; 4], Vec<NuGetPre>)> {
+    let v = v.trim();
+    let v = v.strip_prefix(['v', 'V']).unwrap_or(v);
+    let v = v.split('+').next().unwrap_or(v); // drop build metadata
+    let (release, pre) = match v.split_once('-') {
+        Some((r, p)) => (r, Some(p)),
+        None => (v, None),
+    };
+    let mut parts = [0u64; 4];
+    let mut count = 0;
+    for (i, p) in release.split('.').enumerate() {
+        *parts.get_mut(i)? = p.parse().ok()?; // >4 parts → None
+        count = i + 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    let pre = match pre {
+        None => Vec::new(),
+        Some(p) => {
+            let mut out = Vec::new();
+            for id in p.split('.') {
+                if id.is_empty() {
+                    return None;
+                }
+                out.push(if id.bytes().all(|c| c.is_ascii_digit()) {
+                    NuGetPre::Num(id.parse().ok()?)
+                } else {
+                    NuGetPre::Str(id.to_ascii_lowercase())
+                });
+            }
+            out
+        }
+    };
+    Some((parts, pre))
+}
+
+/// `NuGetVersion` ordering: release parts first, then a version with no
+/// prerelease outranks one with a prerelease, then identifier by identifier.
+fn compare_nuget(a: &([u64; 4], Vec<NuGetPre>), b: &([u64; 4], Vec<NuGetPre>)) -> Ordering {
+    a.0.cmp(&b.0).then_with(|| compare_nuget_pre(&a.1, &b.1))
+}
+
+fn compare_nuget_pre(a: &[NuGetPre], b: &[NuGetPre]) -> Ordering {
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater, // release > prerelease
+        (false, true) => return Ordering::Less,
+        (false, false) => {}
+    }
+    for (x, y) in a.iter().zip(b) {
+        let o = match (x, y) {
+            (NuGetPre::Num(x), NuGetPre::Num(y)) => x.cmp(y),
+            (NuGetPre::Str(x), NuGetPre::Str(y)) => x.cmp(y),
+            (NuGetPre::Num(_), NuGetPre::Str(_)) => Ordering::Less,
+            (NuGetPre::Str(_), NuGetPre::Num(_)) => Ordering::Greater,
+        };
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,6 +630,32 @@ mod tests {
         );
         assert_eq!(cmp(Ecosystem::Packagist, "2.0", "2.0.0.0"), Some(Equal));
         assert_eq!(cmp(Ecosystem::Packagist, "dev-main", "2.0.0"), None);
+    }
+
+    #[test]
+    fn nuget_orders_four_parts_and_prereleases() {
+        let c = |a, b| cmp(Ecosystem::NuGet, a, b);
+        // Prerelease sorts before its release; build metadata is ignored.
+        assert_eq!(c("1.0.0-alpha", "1.0.0"), Some(Less));
+        assert_eq!(c("1.0.0+sha.abc", "1.0.0"), Some(Equal));
+        assert_eq!(c("1.0.0-beta+build", "1.0.0-beta"), Some(Equal));
+        // Missing release parts count as zero (fourth part is NuGet-only).
+        assert_eq!(c("1.0", "1.0.0.0"), Some(Equal));
+        assert_eq!(c("1.0.0.1", "1.0.0"), Some(Greater));
+        // Numeric release parts compare numerically, not lexically.
+        assert_eq!(c("1.10.0", "1.9.0"), Some(Greater));
+        // Prerelease identifiers: numeric < alphanumeric, numeric numerically,
+        // fewer identifiers sort first, and comparison is case-insensitive.
+        assert_eq!(c("1.0.0-alpha", "1.0.0-alpha.1"), Some(Less));
+        assert_eq!(c("1.0.0-alpha.1", "1.0.0-alpha.beta"), Some(Less));
+        assert_eq!(c("1.0.0-rc.2", "1.0.0-rc.10"), Some(Less));
+        assert_eq!(c("1.0.0-RC.1", "1.0.0-rc.1"), Some(Equal));
+        // AutoMapper 10.0.0 vs the first fixed 10.1.1.
+        assert_eq!(c("10.0.0", "10.1.1"), Some(Less));
+        // Floats/ranges are not versions.
+        assert_eq!(c("1.0.*", "1.0.0"), None);
+        assert_eq!(c("[1.0,2.0)", "1.0.0"), None);
+        assert!(!parses(Ecosystem::NuGet, ""));
     }
 
     #[test]
