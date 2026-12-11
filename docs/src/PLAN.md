@@ -286,6 +286,33 @@ rez-api / sftp-service / tsd-cirro-signalr surfaced six concrete gaps.
   the SFTP hosts and CVE-2026-59325 (Salt GPG-verify bypass). Add NVD CVE+CPE
   ingestion (the `mitre.rs` "CVE/CPE later" note) and a host/image
   package-inventory → CPE matcher so unpinned OS packages are covered.
+- **Windows software inventory + CPE matching** — there is no Windows OS
+  backend; `vuln/os/` is apk/dpkg/rpm/release (all Linux). Add a Windows
+  inventory source (registry `Uninstall` keys + the MSI database +
+  Add/Remove Programs, and Windows container-image layers which have no
+  apt/yum) producing `(name, version)`, plus the by-name package managers
+  (Chocolatey, winget, Scoop, and PowerShell `.psd1` `RequiredModules`).
+  None of these have an OSV ecosystem, so they match against **NVD CVE/CPE**
+  (depends on the CVE/CPE item above); this is the highest-leverage Windows
+  gap — it also unblocks the MSRC and container-image items.
+- **Windows patch / KB level (MSRC)** — map installed KBs against Microsoft
+  Security Response Center advisories to flag missing security updates
+  (`CVE-… fixed by KBxxxxxxx, not installed`). Add MSRC (CVRF / MSRC API) as
+  a new dataset source alongside OSV/CWE/KEV/EPSS; OSV carries no MSRC feed.
+- **PE / Authenticode binary analysis** — no PE parsing exists (no
+  `goblin`/`pelite`). Add version-resource (`VS_VERSIONINFO`) extraction from
+  `.exe`/`.dll`/`.sys` → CPE, Authenticode signature verification
+  (unsigned / broken chain / revoked cert), and .NET managed-PE assembly
+  metadata (AssemblyVersion, strong-name).
+- **Vulnerable-driver detection (BYOVD)** — inventory `.sys` drivers and
+  match against the **LOLDrivers** dataset and Microsoft's recommended driver
+  block list, surfacing known-exploitable drivers as findings.
+- **Windows misconfig + traversal correctness** — Windows-shaped config and
+  path handling: `web.config`/`app.config` secrets and `machineKey`, unquoted
+  service paths, weak service/task ACLs, registry-hive scanning; plus scanner
+  traversal correctness on Windows (backslash separators, case-insensitive
+  paths, alternate data streams, long `\\?\` paths, reparse points) and a
+  smoke test that the single binary builds for `x86_64-pc-windows-msvc`.
 - **Provision dataset signing / publishing** — `exfil dataset update
   osv://all` in published mode refuses without signing keys, so only
   `--from-source` works. Set up the signing keypair and a signed, published
