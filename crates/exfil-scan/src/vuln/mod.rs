@@ -38,6 +38,9 @@ pub enum Ecosystem {
     Packagist,
     /// .NET packages (NuGet gallery).
     NuGet,
+    /// Java packages (Maven Central and compatible repositories), named by
+    /// `groupId:artifactId`.
+    Maven,
     /// Debian packages (advisories keyed by source package).
     Debian,
     /// Ubuntu packages (advisories keyed by source package).
@@ -54,7 +57,7 @@ pub enum Ecosystem {
 
 impl Ecosystem {
     /// Every supported ecosystem, in a stable order.
-    pub const ALL: [Ecosystem; 13] = [
+    pub const ALL: [Ecosystem; 14] = [
         Ecosystem::Npm,
         Ecosystem::PyPI,
         Ecosystem::CratesIo,
@@ -62,6 +65,7 @@ impl Ecosystem {
         Ecosystem::RubyGems,
         Ecosystem::Packagist,
         Ecosystem::NuGet,
+        Ecosystem::Maven,
         Ecosystem::Debian,
         Ecosystem::Ubuntu,
         Ecosystem::Alpine,
@@ -72,7 +76,7 @@ impl Ecosystem {
 
     /// What `osv://all` downloads: everything except Ubuntu, whose ~920 MB
     /// export is its own opt-in (`osv://ubuntu`).
-    pub const DEFAULT_UPDATE: [Ecosystem; 12] = [
+    pub const DEFAULT_UPDATE: [Ecosystem; 13] = [
         Ecosystem::Npm,
         Ecosystem::PyPI,
         Ecosystem::CratesIo,
@@ -80,6 +84,7 @@ impl Ecosystem {
         Ecosystem::RubyGems,
         Ecosystem::Packagist,
         Ecosystem::NuGet,
+        Ecosystem::Maven,
         Ecosystem::Debian,
         Ecosystem::Alpine,
         Ecosystem::RockyLinux,
@@ -128,6 +133,7 @@ impl Ecosystem {
             Ecosystem::RubyGems => "RubyGems",
             Ecosystem::Packagist => "Packagist",
             Ecosystem::NuGet => "NuGet",
+            Ecosystem::Maven => "Maven",
             Ecosystem::Debian => "Debian",
             Ecosystem::Ubuntu => "Ubuntu",
             Ecosystem::Alpine => "Alpine",
@@ -152,6 +158,7 @@ impl Ecosystem {
             Ecosystem::RubyGems => "rubygems",
             Ecosystem::Packagist => "packagist",
             Ecosystem::NuGet => "nuget",
+            Ecosystem::Maven => "maven",
             Ecosystem::Debian => "debian",
             Ecosystem::Ubuntu => "ubuntu",
             Ecosystem::Alpine => "alpine",

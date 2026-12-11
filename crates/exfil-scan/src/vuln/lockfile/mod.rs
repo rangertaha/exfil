@@ -16,6 +16,7 @@ use super::{Ecosystem, Package};
 mod cargo;
 mod composer;
 mod golang;
+mod maven;
 mod npm;
 mod nuget;
 mod pypi;
@@ -256,6 +257,24 @@ pub(crate) static LOCKFILES: &[Kind] = &[
         parse: |c| Ok(nuget::package_versions(c)),
         fix: |n, v| format!("dotnet add package {n} --version {v}"),
     },
+    Kind {
+        matches: |n| n == "gradle.lockfile",
+        eco: Ecosystem::Maven,
+        parse: |c| Ok(maven::gradle_lockfile(c)),
+        fix: |n, v| format!("set {n} to {v}, then ./gradlew dependencies --write-locks"),
+    },
+    Kind {
+        matches: |n| n == "pom.xml",
+        eco: Ecosystem::Maven,
+        parse: |c| Ok(maven::pom_xml(c)),
+        fix: |n, v| format!("mvn versions:use-dep-version -Dincludes={n} -DdepVersion={v}"),
+    },
+    Kind {
+        matches: |n| n == "build.gradle" || n == "build.gradle.kts",
+        eco: Ecosystem::Maven,
+        parse: |c| Ok(maven::build_gradle(c)),
+        fix: |n, v| format!("set {n} to {v} in the build script"),
+    },
 ];
 
 /// The lockfile format `path` is, by its file name.
@@ -364,6 +383,14 @@ mod tests {
             Some(Ecosystem::NuGet)
         );
         assert_eq!(detect(Path::new("Directory.Build.props")), None);
+        // Java: Gradle lockfile, Maven pom, Gradle build scripts.
+        assert_eq!(detect(Path::new("gradle.lockfile")), Some(Ecosystem::Maven));
+        assert_eq!(detect(Path::new("app/pom.xml")), Some(Ecosystem::Maven));
+        assert_eq!(detect(Path::new("build.gradle")), Some(Ecosystem::Maven));
+        assert_eq!(
+            detect(Path::new("build.gradle.kts")),
+            Some(Ecosystem::Maven)
+        );
         assert_eq!(detect(Path::new("my-yarn.lock.bak")), None);
     }
 
