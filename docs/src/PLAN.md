@@ -313,6 +313,34 @@ rez-api / sftp-service / tsd-cirro-signalr surfaced six concrete gaps.
   traversal correctness on Windows (backslash separators, case-insensitive
   paths, alternate data streams, long `\\?\` paths, reparse points) and a
   smoke test that the single binary builds for `x86_64-pc-windows-msvc`.
+- **macOS software + systems** — no macOS inventory or bundle handling. Add a
+  macOS software source (`pkgutil` receipts, `/Applications` and other `.app`
+  bundles via `Info.plist` `CFBundleShortVersionString`, Homebrew, Mac App
+  Store) producing `(name, version)` → **NVD CVE/CPE** (no OSV ecosystem,
+  depends on the CVE/CPE item above); plus macOS-shaped checks — code-signing /
+  notarization / Gatekeeper state, `launchd` LaunchAgents/Daemons,
+  configuration profiles — and Mach-O binary parsing (universal/fat binaries,
+  embedded `LC_*` load commands, linked dylibs) alongside the Windows PE work.
+- **iOS + Android app scanning** — no mobile app handling. Android: parse
+  `.apk`/`.aab` (`AndroidManifest.xml`, `classes.dex`, bundled `.so` native
+  libs, embedded SDK versions) — app-level Gradle/Maven deps already match via
+  the Maven ecosystem, but the compiled artifact and its native/third-party
+  SDKs do not. iOS: parse `.ipa` (`Info.plist`, embedded `.framework`s, Mach-O
+  slices). Match known-vulnerable mobile SDKs and emit a mobile SBOM; flag
+  signing/entitlement and ATS misconfig.
+- **Docker image scanning (beyond registry pull)** — registry image pull +
+  layer overlay + filesystem scan already exist (`exfil-remote/src/image/`).
+  The gaps: (a) **local image sources** — the running Docker/containerd daemon's
+  images and `docker save` / OCI-layout tarballs, not only a remote registry;
+  and (b) **in-image OS-package inventory** for CVE matching (the "OS packages
+  in container images" note below) — read `/var/lib/dpkg`, `/lib/apk`,
+  rpmdb, and (for Windows base images) registry/MSI from the overlaid layers so
+  image contents get the same version→CVE matching as a host scan.
+- **RDP / Windows remote-host scanning** — the SSH remote-host channel was
+  removed, and there is no Windows equivalent. Add a remote Windows target
+  (RDP, or WinRM/SMB for file and inventory access) so a Windows host can be
+  scanned remotely the way SSH once reached Linux hosts — pairs with the SSH
+  pivot item and feeds the Windows inventory/CPE matcher above.
 - **Provision dataset signing / publishing** — `exfil dataset update
   osv://all` in published mode refuses without signing keys, so only
   `--from-source` works. Set up the signing keypair and a signed, published
