@@ -45,10 +45,12 @@ type Loaded = std::result::Result<Option<Arc<Index>>, String>;
 /// Matches lockfiles against the local OSV index.
 pub struct VulnScanner {
     dir: PathBuf,
-    loaded: [OnceLock<Loaded>; 12],
+    // One cache slot per ecosystem, indexed by its position in `ALL`, so the
+    // array must stay the same length as `ALL` (a new ecosystem grows both).
+    loaded: [OnceLock<Loaded>; Ecosystem::ALL.len()],
     /// CVE → severity, per ecosystem, for advisories that rate themselves:
     /// lets an unrated advisory (a DSA, an RLSA) borrow its CVE's rating.
-    rated: [OnceLock<HashMap<String, Severity>>; 12],
+    rated: [OnceLock<HashMap<String, Severity>>; Ecosystem::ALL.len()],
     ignore_unfixed: bool,
     /// Where KEV and EPSS live (`threat/` beside the OSV index).
     threat_dir: PathBuf,
