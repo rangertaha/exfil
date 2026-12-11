@@ -21,6 +21,7 @@ pub fn compare(eco: Ecosystem, a: &str, b: &str) -> Option<Ordering> {
         Ecosystem::RubyGems => Some(compare_gem(&gem_of(a)?, &gem_of(b)?)),
         Ecosystem::Packagist => Some(composer_of(a)?.cmp(&composer_of(b)?)),
         Ecosystem::NuGet => Some(compare_nuget(&nuget_of(a)?, &nuget_of(b)?)),
+        Ecosystem::Maven => Some(compare_maven(nonempty(a)?, nonempty(b)?)),
         Ecosystem::Debian | Ecosystem::Ubuntu => Some(compare_dpkg(nonempty(a)?, nonempty(b)?)),
         Ecosystem::Alpine => Some(compare_apk(nonempty(a)?, nonempty(b)?)),
         Ecosystem::RockyLinux | Ecosystem::AlmaLinux | Ecosystem::RedHat => {
@@ -543,6 +544,203 @@ fn compare_nuget_pre(a: &[NuGetPre], b: &[NuGetPre]) -> Ordering {
     a.len().cmp(&b.len())
 }
 
+/// One token of a Maven version, as Apache Maven's `ComparableVersion` models
+/// it: a non-negative integer, a qualifier string, or a nested list. `-`, and
+/// any digit↔letter transition, begins a nested list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MvnItem {
+    /// Digits, leading zeros stripped; `""` is zero.
+    Int(String),
+    /// The qualifier after alias folding; `""` is the release qualifier.
+    Str(String),
+    List(Vec<MvnItem>),
+}
+
+impl MvnItem {
+    /// Maven's `isNull`: a zero integer, the release qualifier, or an empty
+    /// list — the value a shorter version is padded with, so `1 == 1.0`.
+    fn is_null(&self) -> bool {
+        match self {
+            MvnItem::Int(d) => d.is_empty(),
+            MvnItem::Str(q) => q.is_empty(),
+            MvnItem::List(l) => l.is_empty(),
+        }
+    }
+}
+
+/// Fold Maven's qualifier aliases and short forms. A single `a`/`b`/`m` that
+/// was followed by a digit means alpha/beta/milestone; `ga`/`final`/`release`
+/// are the release qualifier (`""`); `cr` is `rc`.
+fn mvn_qualifier(value: &str, followed_by_digit: bool) -> String {
+    let value = if followed_by_digit && value.len() == 1 {
+        match value {
+            "a" => "alpha",
+            "b" => "beta",
+            "m" => "milestone",
+            other => other,
+        }
+    } else {
+        value
+    };
+    match value {
+        "ga" | "final" | "release" => "",
+        "cr" => "rc",
+        other => other,
+    }
+    .to_string()
+}
+
+/// A qualifier's sort key: its index among the known qualifiers (so
+/// `alpha < beta < milestone < rc < snapshot < release < sp`), or, for an
+/// unknown one, a key that sorts after them all and lexicographically among
+/// themselves.
+fn mvn_comparable_qualifier(q: &str) -> String {
+    const QUALIFIERS: [&str; 7] = ["alpha", "beta", "milestone", "rc", "snapshot", "", "sp"];
+    match QUALIFIERS.iter().position(|&x| x == q) {
+        Some(i) => i.to_string(),
+        None => format!("{}-{}", QUALIFIERS.len(), q),
+    }
+}
+
+/// Parse a Maven version into its (already normalized) item list.
+fn parse_maven(version: &str) -> MvnItem {
+    let v = version.trim().to_ascii_lowercase();
+    let b = v.as_bytes();
+    // A stack of open lists; a nest pushes a new one that later collapses into
+    // its parent as the parent's last item (nothing is added to a parent after
+    // it nests, so collapsing at the end reproduces the structure).
+    let mut stack: Vec<Vec<MvnItem>> = vec![Vec::new()];
+    let mut start = 0usize;
+    let mut is_digit = false;
+    for i in 0..b.len() {
+        let c = b[i];
+        if c == b'.' || c == b'-' {
+            if i == start {
+                stack.last_mut().unwrap().push(MvnItem::Int(String::new()));
+            } else {
+                stack
+                    .last_mut()
+                    .unwrap()
+                    .push(parse_maven_item(is_digit, &v[start..i]));
+            }
+            start = i + 1;
+            if c == b'-' {
+                stack.push(Vec::new());
+            }
+        } else if c.is_ascii_digit() {
+            if !is_digit && i > start {
+                // letter → digit: close the qualifier, then nest.
+                stack
+                    .last_mut()
+                    .unwrap()
+                    .push(MvnItem::Str(mvn_qualifier(&v[start..i], true)));
+                start = i;
+                stack.push(Vec::new());
+            }
+            is_digit = true;
+        } else {
+            if is_digit && i > start {
+                // digit → letter: close the integer, then nest.
+                stack
+                    .last_mut()
+                    .unwrap()
+                    .push(parse_maven_item(true, &v[start..i]));
+                start = i;
+                stack.push(Vec::new());
+            }
+            is_digit = false;
+        }
+    }
+    if b.len() > start {
+        stack
+            .last_mut()
+            .unwrap()
+            .push(parse_maven_item(is_digit, &v[start..]));
+    }
+    while stack.len() > 1 {
+        let mut child = stack.pop().unwrap();
+        mvn_normalize(&mut child);
+        stack.last_mut().unwrap().push(MvnItem::List(child));
+    }
+    let mut root = stack.pop().unwrap();
+    mvn_normalize(&mut root);
+    MvnItem::List(root)
+}
+
+fn parse_maven_item(is_digit: bool, s: &str) -> MvnItem {
+    if is_digit {
+        MvnItem::Int(s.trim_start_matches('0').to_string())
+    } else {
+        MvnItem::Str(mvn_qualifier(s, false))
+    }
+}
+
+/// Drop trailing null items (so `1.0.0` == `1`), skipping over a trailing
+/// non-null nested list (so `1.0-alpha` == `1-alpha`).
+fn mvn_normalize(items: &mut Vec<MvnItem>) {
+    let mut i = items.len();
+    while i > 0 {
+        i -= 1;
+        if items[i].is_null() {
+            items.remove(i);
+        } else if !matches!(items[i], MvnItem::List(_)) {
+            break;
+        }
+    }
+}
+
+fn compare_maven(a: &str, b: &str) -> Ordering {
+    mvn_item_cmp(&parse_maven(a), Some(&parse_maven(b)))
+}
+
+/// Compare one item to another (or to an absent item, `None`, which a shorter
+/// list is padded with). Across kinds: integer > list > string.
+fn mvn_item_cmp(a: &MvnItem, b: Option<&MvnItem>) -> Ordering {
+    match a {
+        MvnItem::Int(x) => match b {
+            None => {
+                if x.is_empty() {
+                    Ordering::Equal
+                } else {
+                    Ordering::Greater
+                }
+            }
+            Some(MvnItem::Int(y)) => mvn_int_cmp(x, y),
+            Some(_) => Ordering::Greater,
+        },
+        MvnItem::Str(x) => match b {
+            None => mvn_comparable_qualifier(x).cmp(&mvn_comparable_qualifier("")),
+            Some(MvnItem::Str(y)) => mvn_comparable_qualifier(x).cmp(&mvn_comparable_qualifier(y)),
+            Some(_) => Ordering::Less,
+        },
+        MvnItem::List(x) => match b {
+            None => x.first().map_or(Ordering::Equal, |f| mvn_item_cmp(f, None)),
+            Some(MvnItem::List(y)) => mvn_list_cmp(x, y),
+            Some(MvnItem::Int(_)) => Ordering::Less,
+            Some(MvnItem::Str(_)) => Ordering::Greater,
+        },
+    }
+}
+
+/// Compare two canonical (no leading zeros) decimal integers.
+fn mvn_int_cmp(a: &str, b: &str) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn mvn_list_cmp(a: &[MvnItem], b: &[MvnItem]) -> Ordering {
+    for i in 0..a.len().max(b.len()) {
+        let o = match a.get(i) {
+            Some(l) => mvn_item_cmp(l, b.get(i)),
+            // Left absent: compare the right item to null and invert.
+            None => mvn_item_cmp(b.get(i).unwrap(), None).reverse(),
+        };
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    Ordering::Equal
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,6 +854,39 @@ mod tests {
         assert_eq!(c("1.0.*", "1.0.0"), None);
         assert_eq!(c("[1.0,2.0)", "1.0.0"), None);
         assert!(!parses(Ecosystem::NuGet, ""));
+    }
+
+    #[test]
+    fn maven_comparable_version() {
+        let c = |a, b| cmp(Ecosystem::Maven, a, b);
+        // Trailing zeros and the release qualifier are not significant.
+        assert_eq!(c("1", "1.0"), Some(Equal));
+        assert_eq!(c("1.0", "1.0.0"), Some(Equal));
+        assert_eq!(c("1.0-ga", "1.0"), Some(Equal));
+        assert_eq!(c("1.0-final", "1.0"), Some(Equal));
+        // Ordinary numeric ordering, big-integer safe.
+        assert_eq!(c("1.0", "1.1"), Some(Less));
+        assert_eq!(c("1.9", "1.10"), Some(Less));
+        assert_eq!(c("1.0.1", "1.0"), Some(Greater));
+        // Qualifiers sort before the release, in Maven's known order.
+        assert_eq!(c("1.0-alpha-1", "1.0"), Some(Less));
+        assert_eq!(c("1.0-alpha-1", "1.0-alpha-2"), Some(Less));
+        assert_eq!(c("1.0-alpha-1", "1.0-beta-1"), Some(Less));
+        assert_eq!(c("1.0-beta-1", "1.0-milestone-1"), Some(Less));
+        assert_eq!(c("1.0-rc1", "1.0"), Some(Less));
+        assert_eq!(c("1.0-cr1", "1.0-rc1"), Some(Equal));
+        assert_eq!(c("1.0-snapshot", "1.0"), Some(Less));
+        assert_eq!(c("1.0", "1.0-sp"), Some(Less));
+        // digit/letter transitions: alpha1 == alpha-1, and numbers compare
+        // numerically, not lexically.
+        assert_eq!(c("1.0-alpha1", "1.0-alpha-1"), Some(Equal));
+        assert_eq!(c("1-alpha2", "1-alpha10"), Some(Less));
+        // A real advisory boundary: log4j-core affected < 2.17.0 fix.
+        assert_eq!(c("2.14.1", "2.17.0"), Some(Less));
+        assert_eq!(c("2.17.0", "2.17.0"), Some(Equal));
+        // An unknown qualifier sorts after every known one.
+        assert_eq!(c("1.0-sp", "1.0-foo"), Some(Less));
+        assert!(!parses(Ecosystem::Maven, ""));
     }
 
     #[test]
