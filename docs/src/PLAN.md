@@ -473,9 +473,11 @@ tsd-cirro-signalr) drove the first of these:
   - a private-registry crate (`registry+`/`sparse+`) with a public crate's
     name may be matched against crates.io advisories;
   - two concurrent pulls of one image write the same `.part` file.
-- **Major dependency upgrades** — `zip` 2 → 9 and `surrealdb` 2 → 3 (the bulk
-  of the remaining Dependabot advisories); the compatible updates are on
-  `chore/deps`, not yet pushed.
+- **Major dependency upgrades** — ✅ `zip` 2 → 9.9, `surrealdb` 2 → 4.1, and
+  `yara-x` 1.19 → 1.25 (which drops the vulnerable transitive zip 8). RustSec
+  advisories went from 55 to 13; the rest are in unrelated dependencies (see
+  **Zero out exfil's own advisories** under Professionalization). The
+  semver-compatible updates are still on `chore/deps`, not yet pushed.
 
 ### Detection content & reporting
 
@@ -522,23 +524,31 @@ priority order:
 
 ### Trust in the tool itself (highest priority)
 
-- **Zero out exfil's own advisories** — GitHub reports ~117 advisories (several
-  critical) in exfil's dependencies on `main`. A vulnerability scanner must not
-  ship with known-vulnerable dependencies. This is the **Major dependency
-  upgrades** item (zip 2→9, surrealdb 2→3); it should be treated as release-
-  blocking, not backlog.
+- **Zero out exfil's own advisories** — a vulnerability scanner must not ship
+  with known-vulnerable dependencies, so this stays release-blocking until it
+  reaches zero. ✅ Major step done: `zip` 2→9.9, `surrealdb` 2→4.1 and `yara-x`
+  1.19→1.25 took RustSec advisories from **55 to 13**, and zip is fully
+  cleared. The remaining 13 are in other dependencies: the rustls TLS family
+  (`rustls`, `rustls-webpki`, `webpki-roots`, also reachable through
+  surrealdb's ws/http protocols), `cookie` (via `webdriver`/`fantoccini`),
+  `curve25519-dalek` (via `ed25519-dalek`), `libsqlite3-sys` (via `rusqlite`),
+  `ruzstd`, `crypto-bigint`, `rustix`, and `rsa` (RUSTSEC-2023-0071, which has
+  no upstream fix). Most should clear with semver-compatible bumps (the pending
+  `chore/deps` updates); `rsa` needs an upstream fix or its dependent removed.
 - **`cargo-deny` in CI** — ✅ added (`deny.toml` + a CI job): licenses, banned/
   duplicate crates, and source registries are **enforced** (green today); the
-  RustSec advisory check runs **informational** for now (it reports ~55 RustSec
-  advisories) and flips to **blocking** once the advisory debt above is cleared.
-- **SurrealDB BUSL-1.1 license** — `cargo-deny` surfaced that `surrealdb` /
-  `surrealdb-core` 2.x are under the **Business Source License 1.1** — source-
-  available, not an OSI/FSF licence — which is a genuine compatibility question
-  for a GPL-3.0 project and for redistribution. It is allowed today as a
-  **documented, scoped exception** in `deny.toml` (not hidden). Resolve it:
-  confirm the terms are acceptable for exfil's distribution, or move the store
-  off BUSL (SurrealKV alone, or another embedded engine). Note the "surrealdb
-  2→3" upgrade does **not** change this — 3.x is BUSL-1.1 too.
+  RustSec advisory check runs **informational** for now (13 remaining, down from
+  55) and flips to **blocking** once the advisory debt above is cleared.
+- **SurrealDB BUSL-1.1 license** — `cargo-deny` surfaced that SurrealDB (now
+  4.x, which ships as 27 sub-crates) is under the **Business Source License
+  1.1**: source-available, not an OSI/FSF licence. That is a genuine
+  compatibility question for a GPL-3.0 project and for redistribution. It is
+  allowed today as a **documented, scoped exception** in `deny.toml` (not
+  hidden). Resolve it: confirm the terms are acceptable for exfil's
+  distribution, or move the store off BUSL (SurrealKV alone, or another embedded
+  engine). Upgrading does not change this, since 4.x is BUSL-1.1 too.
+  `deny.toml` pins the license file's hash, so a surrealdb upgrade that alters
+  the license text fails the gate and forces a re-review.
 - **Signed releases + provenance** — releases carry checksums but no
   **signatures (cosign/sigstore), SLSA provenance, or an attached SBOM**. Add
   all three. (Shares the keypair/signing work with the **dataset signing**

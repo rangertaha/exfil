@@ -329,9 +329,24 @@ mod tests {
         }
     }
 
+    /// Point the catalog at a temp directory for this test process, once, so no
+    /// test reads or writes the user's real catalog (several add and remove
+    /// datasets and feeds).
+    fn isolate_catalog() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let dir =
+                std::env::temp_dir().join(format!("exfil-mcp-catalog-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::env::set_var("EXFIL_CATALOG_DIR", &dir);
+        });
+    }
+
     /// A context over a fresh store seeded with one finding. The config path
-    /// points at a written file so no test touches the user's real config.
+    /// points at a written file and the catalog at a temp directory, so no
+    /// test touches the user's real config or catalog.
     async fn ctx_with_finding() -> (Ctx, std::path::PathBuf) {
+        isolate_catalog();
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let base = std::env::temp_dir().join(format!(
             "exfil-mcp-{}-{}",

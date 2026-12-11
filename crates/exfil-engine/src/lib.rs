@@ -2644,7 +2644,7 @@ rule Detect_Evil {
         let hash = file_key(&store, "handler.py").await;
         let mut res = store
             .db()
-            .query("SELECT count() AS n FROM has_ast WHERE in = type::thing('file', $h) GROUP ALL")
+            .query("SELECT count() AS n FROM has_ast WHERE in = type::record('file', $h) GROUP ALL")
             .bind(("h", hash.clone()))
             .await
             .unwrap();
@@ -2825,7 +2825,7 @@ rule Detect_Evil {
             .db()
             .query(
                 "SELECT count() AS n FROM contained_in \
-                 WHERE in = type::thing('file', $i) AND out = type::thing('file', $c) GROUP ALL",
+                 WHERE in = type::record('file', $i) AND out = type::record('file', $c) GROUP ALL",
             )
             .bind(("i", inner_hash))
             .bind(("c", container_hash))
@@ -2961,7 +2961,7 @@ rule Detect_Evil {
             .db()
             .query(
                 "SELECT count() AS n FROM contained_in \
-                 WHERE in = type::thing('file', $i) AND out = type::thing('file', $c) GROUP ALL",
+                 WHERE in = type::record('file', $i) AND out = type::record('file', $c) GROUP ALL",
             )
             .bind(("i", inner_hash))
             .bind(("c", container_hash))
