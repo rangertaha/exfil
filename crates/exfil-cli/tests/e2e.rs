@@ -1322,6 +1322,18 @@ fn mcp_scans_render_by_default_and_take_static() {
 #[cfg(unix)]
 #[test]
 fn interrupting_a_rendered_crawl_leaves_no_chrome_behind() {
+    interrupt_crawl(false);
+}
+
+/// The same, with the Ctrl-C landing while Chrome is still starting.
+#[cfg(unix)]
+#[test]
+fn interrupting_chrome_while_it_starts_leaves_nothing_behind() {
+    interrupt_crawl(true);
+}
+
+#[cfg(unix)]
+fn interrupt_crawl(during_launch: bool) {
     let chrome = std::env::var_os("EXFIL_CHROME")
         .map(PathBuf::from)
         .or_else(exfil_remote::browser::install::find_on_path);
@@ -1329,7 +1341,11 @@ fn interrupting_a_rendered_crawl_leaves_no_chrome_behind() {
         println!("skipped: no Chrome (set EXFIL_CHROME or install one on PATH)");
         return;
     };
-    let j = Journey::new("interrupt");
+    let j = Journey::new(if during_launch {
+        "interrupt-launch"
+    } else {
+        "interrupt"
+    });
     // A page that never finishes loading keeps the crawl busy: its image is
     // on a socket that accepts nothing.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1346,14 +1362,19 @@ fn interrupting_a_rendered_crawl_leaves_no_chrome_behind() {
     std::fs::create_dir_all(&tmp).unwrap();
     // A slow-starting Chrome (as on a loaded CI runner), so the interrupt
     // lands while it is still launching.
-    let slow = j.base.join("slow-chrome");
-    std::fs::write(
-        &slow,
-        format!("#!/bin/sh\nsleep 3\nexec '{}' \"$@\"\n", chrome.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&slow, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let chrome = slow;
+    let chrome = if during_launch {
+        let slow = j.base.join("slow-chrome");
+        std::fs::write(
+            &slow,
+            format!("#!/bin/sh\nsleep 3\nexec '{}' \"$@\"\n", chrome.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        slow
+    } else {
+        chrome
+    };
     let mut child = Command::new(env!("CARGO_BIN_EXE_exfil"))
         .arg("--store")
         .arg(&j.store)
@@ -1370,6 +1391,19 @@ fn interrupting_a_rendered_crawl_leaves_no_chrome_behind() {
     while std::fs::read_dir(&tmp).unwrap().next().is_none() {
         assert!(started.elapsed().as_secs() < 20, "Chrome never started");
         std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if !during_launch {
+        // And until Chrome itself runs with that profile.
+        while !Command::new("pgrep")
+            .args(["-f", tmp.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            assert!(started.elapsed().as_secs() < 30, "Chrome never ran");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
     std::thread::sleep(std::time::Duration::from_secs(1));
     let sent = Command::new("kill")

@@ -86,10 +86,10 @@ big into a GitHub issue.
 - [ ] Dependabot alert #135 (`cookie` 0.16 via `webdriver`) shows open on
       GitHub. `deny.toml` ignores it with the reason; dismiss it there too,
       and drop the ignore once `webdriver` moves to cookie 0.18
-- [ ] `interrupting_a_rendered_crawl_leaves_no_chrome_behind` is flaky on
+- [x] `interrupting_a_rendered_crawl_leaves_no_chrome_behind` is flaky on
       Linux CI: an interrupt during Chrome's launch can leave its profile
       directory behind
-- [ ] `a_page_that_never_goes_idle_is_still_recorded` asserts a crawl
+- [x] `a_page_that_never_goes_idle_is_still_recorded` asserts a crawl
       finishes in under 10 s, which a loaded machine can miss
 
 ## Performance

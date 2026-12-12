@@ -173,25 +173,23 @@ impl BrowserFs {
             .tempdir()
             .context("create a temporary Chrome profile")?;
         let mut notes = Vec::new();
-        let (mut browser, mut handler) = match launch(chrome, profile.path(), &limits, is_root())
-            .await
-        {
-            Ok(launched) => launched,
-            // Containers without user namespaces (Docker's default seccomp
-            // profile, restricted hosts) leave Chrome no sandbox to start as
-            // a normal user. Try once without one, and say so; if that fails
-            // too, the first error is the one worth reading.
-            Err(first) if !is_root() => match launch(chrome, profile.path(), &limits, true).await {
-                Ok(launched) => {
-                    notes.push(
-                        "headless Chrome could not start its sandbox here; rendering without its sandbox (--no-sandbox)"
-                            .to_string(),
-                    );
-                    launched
-                }
-                Err(_) => return Err(first),
-            },
-            Err(first) => return Err(first),
+        let launched = tokio::select! {
+            // A Ctrl-C while Chrome is starting drops the launch, which kills
+            // the half-started Chrome, so the profile can go with it.
+            biased;
+            _ = super::interrupted() => None,
+            launched = start(chrome, profile.path(), &limits, &mut notes) => Some(launched),
+        };
+        let (mut browser, mut handler) = match launched {
+            Some(Ok(launched)) => launched,
+            Some(Err(e)) => {
+                remove_profile(profile).await;
+                return Err(e);
+            }
+            None => {
+                remove_profile(profile).await;
+                return Err(anyhow::anyhow!("interrupted"));
+            }
         };
         let events = tokio::spawn(async move { while handler.next().await.is_some() {} });
 
@@ -273,6 +271,33 @@ impl RemoteFs for BrowserFs {
             .get(path)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("not captured: {path}"))
+    }
+}
+
+/// Start Chrome, falling back to no sandbox where it can't make one.
+async fn start(
+    chrome: &Path,
+    profile: &Path,
+    limits: &Limits,
+    notes: &mut Vec<String>,
+) -> Result<(Browser, chromiumoxide::Handler)> {
+    match launch(chrome, profile, limits, is_root()).await {
+        Ok(launched) => Ok(launched),
+        // Containers without user namespaces (Docker's default seccomp
+        // profile, restricted hosts) leave Chrome no sandbox to start as
+        // a normal user. Try once without one, and say so; if that fails
+        // too, the first error is the one worth reading.
+        Err(first) if !is_root() => match launch(chrome, profile, limits, true).await {
+            Ok(launched) => {
+                notes.push(
+                    "headless Chrome could not start its sandbox here; rendering without its sandbox (--no-sandbox)"
+                        .to_string(),
+                );
+                Ok(launched)
+            }
+            Err(_) => Err(first),
+        },
+        Err(first) => Err(first),
     }
 }
 
@@ -1009,12 +1034,14 @@ mod tests {
             page_timeout: Duration::from_secs(2),
             ..Limits::default()
         };
+        // Without the page timeout this never returns. The bound is loose
+        // so a busy machine doesn't fail it.
         let start = Instant::now();
         let fs = BrowserFs::crawl(&chrome, "test", &url, 1, 0, limits)
             .await
             .unwrap();
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            start.elapsed() < Duration::from_secs(60),
             "{:?}",
             start.elapsed()
         );

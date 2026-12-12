@@ -106,6 +106,12 @@ and this project adheres to
   the C# 0.24 and Go 0.25 grammars), compatible updates to `clap`, `ignore`,
   `schemars` and others, and newer GitHub Actions in CI.
 
+### Fixed
+
+- A Ctrl-C while headless Chrome was still starting could leave its
+  temporary profile behind. The launch is now dropped at once and the
+  profile removed.
+
 ### Removed
 
 - The Tauri desktop app (`app/`) and its `make app` target. It was a separate
