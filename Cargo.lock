@@ -2398,7 +2398,7 @@ dependencies = [
  "hcl-edit",
  "hex",
  "kamadak-exif",
- "md-5 0.10.6",
+ "md-5 0.11.0",
  "pep440_rs",
  "regex",
  "regorus",
