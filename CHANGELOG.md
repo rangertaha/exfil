@@ -10,6 +10,9 @@ and this project adheres to
 
 ### Added
 
+- A GitHub Action (`uses: rangertaha/exfil@main`) that installs exfil, scans,
+  uploads SARIF to code scanning and applies `--fail-on`, and a pre-commit
+  hook. The CI guide documents the exit codes.
 - `exfil sbom` writes a CycloneDX or SPDX SBOM of the packages in a
   directory's lockfiles and OS package databases.
 - Reports record what produced them: the exfil version, the ruleset

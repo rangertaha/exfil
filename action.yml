@@ -1,0 +1,109 @@
+name: exfil
+description: Scan a repository for secrets, vulnerable dependencies and other security issues
+branding:
+  icon: shield
+  color: red
+
+inputs:
+  path:
+    description: What to scan.
+    default: "."
+  fail-on:
+    description: Fail the job on findings at or above this severity (info, low, medium, high, critical). Empty never fails.
+    default: ""
+  sarif:
+    description: Where to write the SARIF report. Empty skips it.
+    default: exfil.sarif
+  upload:
+    description: Upload the SARIF report to GitHub code scanning. Needs `security-events write`.
+    default: "true"
+  version:
+    description: The exfil release to use, like `0.0.1`, or `latest`.
+    default: latest
+  args:
+    description: Extra arguments for `exfil scan`.
+    default: ""
+
+outputs:
+  exit-code:
+    description: What `exfil scan` exited with. 0 passed, 2 the gate failed, anything else an error.
+    value: ${{ steps.scan.outputs.exit-code }}
+  sarif:
+    description: The SARIF report's path, when one was written.
+    value: ${{ steps.report.outputs.sarif }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install exfil
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        case "${RUNNER_OS}-${RUNNER_ARCH}" in
+          Linux-X64) target=x86_64-unknown-linux-gnu; ext=tar.gz ;;
+          Linux-ARM64) target=aarch64-unknown-linux-gnu; ext=tar.gz ;;
+          macOS-ARM64) target=aarch64-apple-darwin; ext=tar.gz ;;
+          macOS-X64) target=x86_64-apple-darwin; ext=tar.gz ;;
+          Windows-X64) target=x86_64-pc-windows-msvc; ext=zip ;;
+          *) echo "::error::no exfil build for ${RUNNER_OS} ${RUNNER_ARCH}"; exit 1 ;;
+        esac
+        asset="exfil-${target}.${ext}"
+        if [ "$VERSION" = latest ]; then
+          base=https://github.com/rangertaha/exfil/releases/latest/download
+        else
+          base="https://github.com/rangertaha/exfil/releases/download/${VERSION}"
+        fi
+        dir="${RUNNER_TEMP}/exfil-bin"
+        mkdir -p "$dir"
+        cd "$dir"
+        curl -fsSL --retry 3 -o "$asset" "$base/$asset"
+        curl -fsSL --retry 3 -o "$asset.sha256" "$base/$asset.sha256"
+        want="$(cut -d' ' -f1 "$asset.sha256")"
+        if command -v sha256sum >/dev/null; then got="$(sha256sum "$asset" | cut -d' ' -f1)"; else got="$(shasum -a 256 "$asset" | cut -d' ' -f1)"; fi
+        if [ "$want" != "$got" ]; then
+          echo "::error::checksum mismatch for $asset"
+          exit 1
+        fi
+        if [ "$ext" = zip ]; then 7z x -y "$asset" >/dev/null; else tar xzf "$asset"; fi
+        echo "$dir" >> "$GITHUB_PATH"
+
+    - name: Scan
+      id: scan
+      shell: bash
+      env:
+        TARGET: ${{ inputs.path }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        ARGS: ${{ inputs.args }}
+      run: |
+        set +e
+        gate=()
+        if [ -n "$FAIL_ON" ]; then gate=(--fail-on "$FAIL_ON"); fi
+        # The store lives outside the checkout so it never gets scanned or committed.
+        # shellcheck disable=SC2086
+        exfil scan "$TARGET" --store "${RUNNER_TEMP}/exfil-store" "${gate[@]}" $ARGS
+        echo "exit-code=$?" >> "$GITHUB_OUTPUT"
+
+    - name: SARIF report
+      id: report
+      if: inputs.sarif != ''
+      shell: bash
+      env:
+        SARIF: ${{ inputs.sarif }}
+      run: |
+        exfil report --store "${RUNNER_TEMP}/exfil-store" --format sarif --out "$SARIF"
+        echo "sarif=$SARIF" >> "$GITHUB_OUTPUT"
+
+    - name: Upload to code scanning
+      if: inputs.sarif != '' && inputs.upload == 'true'
+      uses: github/codeql-action/upload-sarif@v4
+      with:
+        sarif_file: ${{ inputs.sarif }}
+        category: exfil
+
+    - name: Gate
+      shell: bash
+      env:
+        CODE: ${{ steps.scan.outputs.exit-code }}
+      run: exit "$CODE"

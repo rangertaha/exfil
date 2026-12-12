@@ -18,9 +18,9 @@ big into a GitHub issue.
 
 ## Integration and distribution
 
-- [ ] GitHub Action with SARIF upload to code scanning
-- [ ] pre-commit hook
-- [ ] Document the `--fail-on` exit codes
+- [x] GitHub Action with SARIF upload to code scanning
+- [x] pre-commit hook
+- [x] Document the `--fail-on` exit codes
 - [ ] `cargo install`, Homebrew tap, container image, deb/rpm, Scoop/winget
 - [ ] Published benchmarks against trivy, grype and semgrep
 - [ ] Watch mode: update datasets, scan, diff, and exit non-zero on new

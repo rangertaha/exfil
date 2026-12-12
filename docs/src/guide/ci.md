@@ -18,14 +18,26 @@ or above the given level (`info|low|medium|high|critical`):
 exfil scan --fail-on high  # exit 2 if any high/critical finding exists
 ```
 
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | The scan ran and the gate passed |
+| 1 | exfil failed: a bad argument, a missing path, an unreadable store |
+| 2 | The gate failed: findings at or above the level, or dependencies that couldn't be checked once you've downloaded vulnerability data |
+| 130 | Interrupted with Ctrl-C |
+
+A 2 always means a finding, never a crash, so a CI step can treat the two
+differently.
+
 The check runs against the whole store, so an incremental scan gates on
 everything found so far, not just what changed. Suppressed findings don't
 count, see [Suppressing Findings](suppressing.md).
 
-## GitHub code scanning (SARIF)
+## GitHub Action
 
-GitHub code scanning reads [SARIF](https://sarifweb.azurewebsites.net/) and
-uses it to annotate pull requests. Scan, render a SARIF report and upload it:
+The repository is a GitHub Action. It installs the release binary, scans,
+writes a SARIF report and uploads it to code scanning, then applies the gate:
 
 ```yaml
 name: exfil
@@ -33,44 +45,75 @@ on: [push, pull_request]
 
 permissions:
   contents: read
-  security-events: write        # required to upload SARIF
+  security-events: write        # for the SARIF upload
 
 jobs:
   scan:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: rangertaha/exfil@main
+        with:
+          fail-on: high
+```
 
+Inputs, all optional:
+
+| Input | Default | What it does |
+|---|---|---|
+| `path` | `.` | What to scan |
+| `fail-on` | empty | Fail on findings at or above this severity. Empty never fails |
+| `sarif` | `exfil.sarif` | Where to write the SARIF report. Empty skips it |
+| `upload` | `true` | Upload the SARIF report to code scanning |
+| `version` | `latest` | Which exfil release to install |
+| `args` | empty | Extra arguments for `exfil scan` |
+
+The SARIF upload runs before the gate, so findings show up in code scanning
+even when the job fails. The outputs are `exit-code` and `sarif`.
+
+## GitHub code scanning by hand
+
+Without the action, scan, render a SARIF report and upload it yourself:
+
+```yaml
       - name: Install exfil
         run: cargo install --git https://github.com/rangertaha/exfil exfil-cli
 
-      - name: Scan
-        run: exfil scan .
-
-      - name: Render SARIF
-        run: exfil report --format sarif --out exfil.sarif
-
-      - name: Upload to code scanning
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: exfil.sarif
-```
-
-Findings show up under the repository's Security → Code scanning tab and as
-annotations on the pull request. The upload step needs the
-`security-events: write` permission.
-
-To also fail the job on high-severity findings, gate the scan step and let the
-SARIF upload run anyway:
-
-```yaml
       - name: Scan
         run: exfil scan . --fail-on high
 
       - name: Render SARIF
         if: always()            # upload findings even when the gate failed
         run: exfil report --format sarif --out exfil.sarif
+
+      - name: Upload to code scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: exfil.sarif
 ```
+
+Findings show up under the repository's Security → Code scanning tab and as
+annotations on the pull request. The upload step needs the
+`security-events: write` permission. Suppressed findings are uploaded too,
+marked as suppressed.
+
+## pre-commit
+
+With [pre-commit](https://pre-commit.com) and `exfil` on your PATH, add this
+to `.pre-commit-config.yaml`:
+
+```yaml
+repos:
+  - repo: https://github.com/rangertaha/exfil
+    rev: main
+    hooks:
+      - id: exfil
+```
+
+It runs `exfil scan --fail-on high` on the repository before each commit.
+The store goes in `.exfil/`, so add that to your `.gitignore`. Only the files
+that changed since the last scan are read again, so later commits are quick.
 
 ## What a report was built from
 

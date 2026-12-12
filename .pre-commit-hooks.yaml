@@ -1,0 +1,8 @@
+# For https://pre-commit.com. Needs `exfil` on your PATH.
+- id: exfil
+  name: exfil
+  description: Scan the repository for secrets and security issues before each commit
+  entry: exfil scan --fail-on high
+  language: system
+  pass_filenames: false
+  always_run: true

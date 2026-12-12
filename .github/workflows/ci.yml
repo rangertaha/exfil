@@ -67,3 +67,26 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories bans licenses sources
+
+  # The repo's own GitHub Action, against the latest release.
+  action:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run the action
+        id: exfil
+        uses: ./
+        with:
+          path: docs
+          upload: "false"
+
+      - name: Check its outputs
+        shell: bash
+        run: |
+          test "${{ steps.exfil.outputs.exit-code }}" = 0
+          test -s "${{ steps.exfil.outputs.sarif }}"
