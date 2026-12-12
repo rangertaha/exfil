@@ -332,6 +332,13 @@ fn collect_facts(
     if depth > MAX_DEPTH {
         return;
     }
+    // `check=True`: the keyword's name isn't data, only its value is.
+    if node.kind() == "keyword_argument" {
+        if let Some(value) = node.child_by_field_name("value") {
+            collect_facts(value, src, call_kinds, fn_field, idents, calls, depth + 1);
+        }
+        return;
+    }
     match node.kind() {
         "identifier" => {
             if let Ok(t) = node.utf8_text(src) {
@@ -691,6 +698,19 @@ impl FileTask for DangerousCallScanner {
                 continue;
             }
             if let Some(sink) = sink_for(&sym.name) {
+                // A subprocess call whose arguments are all literals runs a
+                // fixed command: nothing to inject. `shell=True` with a
+                // literal string is still fixed.
+                if sink.rule == "ast-subprocess"
+                    && ast.calls.iter().any(|c| {
+                        c.callee == sym.name
+                            && c.line == sym.line
+                            && c.arg_idents.is_empty()
+                            && c.arg_calls.is_empty()
+                    })
+                {
+                    continue;
+                }
                 matches.push(Match {
                     rule: sink.rule.into(),
                     path: path_str.clone(),
@@ -813,6 +833,20 @@ mod tests {
         let m = findings("m.py", "subprocess.run(cmd)\nsubprocess.call(cmd)\n");
         let n = m.iter().filter(|x| x.rule == "ast-subprocess").count();
         assert_eq!(n, 2, "{m:?}");
+    }
+
+    #[test]
+    fn a_subprocess_call_with_only_literals_is_not_flagged() {
+        let m = findings(
+            "m.py",
+            "subprocess.run([\"ls\", \"-l\"], check=True)\nsubprocess.run([\"ls\", path], check=True)\n",
+        );
+        let lines: Vec<u32> = m
+            .iter()
+            .filter(|x| x.rule == "ast-subprocess")
+            .map(|x| x.line)
+            .collect();
+        assert_eq!(lines, [2], "{m:?}");
     }
 
     #[test]

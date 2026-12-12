@@ -95,7 +95,10 @@ impl PiiScanner {
             Pattern {
                 rule: "pii-iban",
                 label: "IBAN",
-                re: Regex::new(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b").unwrap(),
+                // Unbroken, or in the printed form with a space every four
+                // characters (`GB82 WEST 1234 …`).
+                re: Regex::new(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b")
+                    .unwrap(),
                 validate: Some(iban_valid),
                 window: None,
                 severity: Severity::Medium,
@@ -131,6 +134,9 @@ impl Scanner for PiiScanner {
                         hit.text = &hit.text[from..to];
                     }
                 }
+                if p.rule == "pii-email" && in_url_credentials(&hit) {
+                    continue;
+                }
                 matches.push(Match {
                     rule: p.rule.into(),
                     path: path_str.clone(),
@@ -153,6 +159,18 @@ impl Scanner for PiiScanner {
         matches.sort_by_key(|m| (m.line, m.col));
         Ok(matches)
     }
+}
+
+/// Whether an email-shaped hit is really the `password@host` end of a URL
+/// with credentials (`postgres://admin:hunter2@db`). The credentials rule
+/// reports those.
+fn in_url_credentials(hit: &crate::text::Hit) -> bool {
+    let start = hit.text.as_ptr() as usize - hit.line_text.as_ptr() as usize;
+    let before = &hit.line_text[..start];
+    let token = before
+        .rfind(|c: char| c.is_whitespace() || "\"'`<>(".contains(c))
+        .map_or(before, |i| &before[i + 1..]);
+    token.contains("://")
 }
 
 /// Mask a card-like value PCI-style (last four digits), or `None` when `raw`
@@ -249,6 +267,7 @@ fn ssn_valid(raw: &str) -> bool {
 /// IBAN mod-97 check (ISO 7064): move the first four chars to the end, map
 /// A=10..Z=35, and check the number mod 97 == 1.
 fn iban_valid(raw: &str) -> bool {
+    let raw: String = raw.chars().filter(|c| *c != ' ').collect();
     // `\d` admits any Unicode digit; non-ASCII can't be split at a fixed byte.
     if !raw.is_ascii() || raw.len() < 15 || raw.len() > 34 {
         return false;
@@ -360,6 +379,21 @@ mod tests {
         // A bare 10-digit id must not match as a phone.
         let id = scan("order 4155550132 shipped\n");
         assert!(!rules(&id).contains(&"pii-phone"), "{id:?}");
+    }
+
+    #[test]
+    fn a_printed_iban_with_spaces_is_found() {
+        let m = scan("IBAN GB82 WEST 1234 5698 7654 32\n");
+        assert!(rules(&m).contains(&"pii-iban"), "{:?}", rules(&m));
+        assert!(!rules(&scan("IBAN GB82 WEST 1234 5698 7654 33\n")).contains(&"pii-iban"));
+    }
+
+    #[test]
+    fn a_password_in_a_url_is_not_an_email() {
+        let m = scan("url: postgres://admin:hunter2@db.internal:5432/app\n");
+        assert!(!rules(&m).contains(&"pii-email"), "{:?}", rules(&m));
+        let m = scan("contact: admin@example.com\n");
+        assert!(rules(&m).contains(&"pii-email"), "{:?}", rules(&m));
     }
 
     #[test]

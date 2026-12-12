@@ -584,6 +584,9 @@ async fn fingerprint_entries(config: Option<&Path>, ignore_unfixed: bool) -> Vec
         ignore_unfixed || vuln_ignore_unfixed(config)
     ));
     entries.push(FINDING_SCHEMA.to_string());
+    // Scanners change between releases too, so a new exfil rereads files its
+    // predecessor already scanned.
+    entries.push(format!("exfil={}", env!("CARGO_PKG_VERSION")));
     entries
 }
 

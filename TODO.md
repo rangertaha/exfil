@@ -7,7 +7,9 @@ big into a GitHub issue.
 
 - [x] Suppression and baseline: `.exfilignore`, inline `exfil:ignore` with a
       reason, a baseline file, and suppressed findings kept for the audit trail
-- [ ] Accuracy regression corpus, precision and recall measured in CI
+- [x] Accuracy regression corpus, precision and recall measured in CI
+- [ ] Grow the corpus: more languages, IaC, images, and real-world false
+      positives as they're reported
 - [x] Record the dataset versions and OSV snapshot in every report
 - [ ] Pin a dataset snapshot so a scan can be rerun against the same data
 - [ ] Signed releases: cosign signatures, SLSA provenance and an SBOM per release
@@ -71,6 +73,8 @@ big into a GitHub issue.
 - [ ] `interrupting_a_rendered_crawl_leaves_no_chrome_behind` is flaky on
       Linux CI: an interrupt during Chrome's launch can leave its profile
       directory behind
+- [ ] `a_page_that_never_goes_idle_is_still_recorded` asserts a crawl
+      finishes in under 10 s, which a loaded machine can miss
 
 ## Performance
 

@@ -10,6 +10,8 @@ and this project adheres to
 
 ### Added
 
+- An accuracy regression corpus in the test suite: files with known answers,
+  scored for precision and recall on every CI run.
 - A rules reference in the docs with what each finding means and how to fix
   it. SARIF reports link each rule to it (`helpUri`), so code scanning
   alerts do too.
@@ -874,6 +876,11 @@ First tagged release.
 
 ### Fixed
 
+- The first scan after upgrading exfil rereads unchanged files, so they get
+  the new version's findings instead of keeping the old ones.
+- `subprocess` calls with only literal arguments are no longer flagged, a
+  password in a URL is no longer reported as an email address, and IBANs
+  written with spaces are found.
 - Dataset and feed downloads have size caps, so a broken or hostile server
   can't fill memory or the disk.
 - Archives, disc images and SQLite files that were only partly read now say
