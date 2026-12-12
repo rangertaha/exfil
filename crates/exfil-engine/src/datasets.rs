@@ -56,6 +56,67 @@ pub fn is_builtin_dataset(reference: &str) -> bool {
         .any(|scheme| reference.starts_with(scheme))
 }
 
+/// One dataset exfil builds or installs itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dataset {
+    /// One ecosystem's OSV advisories.
+    Osv(exfil_scan::vuln::Ecosystem),
+    /// MITRE's CWE catalog.
+    Cwe,
+    /// CISA's Known Exploited Vulnerabilities.
+    Kev,
+    /// FIRST's exploit prediction scores.
+    Epss,
+}
+
+impl Dataset {
+    /// The datasets a reference covers (`osv://all` is every default-update
+    /// ecosystem), or an error naming the ones that exist.
+    pub fn resolve(reference: &str) -> Result<Vec<Self>> {
+        if let Some(which) = reference.strip_prefix("osv://") {
+            return Ok(osv::ecosystems_for(which)?
+                .into_iter()
+                .map(Dataset::Osv)
+                .collect());
+        }
+        Ok(vec![match reference {
+            "mitre://cwe" => Dataset::Cwe,
+            "cisa://kev" => Dataset::Kev,
+            "first://epss" => Dataset::Epss,
+            _ if reference.starts_with("mitre://") => {
+                anyhow::bail!("unknown MITRE catalog {reference:?} (known: mitre://cwe)")
+            }
+            _ if reference.starts_with("cisa://") => {
+                anyhow::bail!("unknown CISA dataset {reference:?} (known: cisa://kev)")
+            }
+            _ if reference.starts_with("first://") => {
+                anyhow::bail!("unknown FIRST dataset {reference:?} (known: first://epss)")
+            }
+            _ => anyhow::bail!("{reference:?} is not a dataset exfil builds"),
+        }])
+    }
+
+    /// The reference that updates just this dataset.
+    pub fn reference(self) -> String {
+        match self {
+            Dataset::Osv(eco) => eco.update_ref(),
+            Dataset::Cwe => "mitre://cwe".into(),
+            Dataset::Kev => "cisa://kev".into(),
+            Dataset::Epss => "first://epss".into(),
+        }
+    }
+
+    /// Its name in a published manifest: `osv/npm`, `cwe`, `kev`, `epss`.
+    pub fn published_name(self) -> String {
+        match self {
+            Dataset::Osv(eco) => format!("osv/{}", eco.file_stem()),
+            Dataset::Cwe => "cwe".into(),
+            Dataset::Kev => "kev".into(),
+            Dataset::Epss => "epss".into(),
+        }
+    }
+}
+
 /// The upstream sources `--from-source` builds from.
 #[derive(Debug, Clone)]
 pub struct SourceUrls {
@@ -174,16 +235,16 @@ pub(crate) async fn update_with(
     catalog: &Store,
     env: &Env,
 ) -> Result<Vec<Outcome>> {
-    let wanted = resolve(reference)?;
+    let wanted = Dataset::resolve(reference)?;
     if origin == Origin::Published {
         return Ok(from_published(&wanted, catalog, env).await.0);
     }
     let mut out = Vec::new();
     for one in wanted {
-        let result = from_source(&one, catalog, &env.catalog_dir, &env.urls).await;
+        let result = from_source(one, catalog, &env.catalog_dir, &env.urls).await;
         out.push(match result {
-            Ok(line) => Outcome::ok(&one, line),
-            Err(e) => Outcome::failed(&one, &e),
+            Ok(line) => Outcome::ok(&one.reference(), line),
+            Err(e) => Outcome::failed(&one.reference(), &e),
         });
     }
     Ok(out)
@@ -201,12 +262,12 @@ pub struct InitOpts {
 /// The last outcome says when the data was built.
 pub async fn init(opts: InitOpts, catalog: &Store, config: Option<&Path>) -> Result<Vec<Outcome>> {
     let env = Env::from_config(config)?;
-    let mut refs = resolve("osv://all")?;
+    let mut sets = Dataset::resolve("osv://all")?;
     if opts.ubuntu {
-        refs.extend(resolve("osv://ubuntu")?);
+        sets.extend(Dataset::resolve("osv://ubuntu")?);
     }
-    refs.extend(["mitre://cwe", "cisa://kev", "first://epss"].map(String::from));
-    let (mut out, manifest) = from_published(&refs, catalog, &env).await;
+    sets.extend([Dataset::Cwe, Dataset::Kev, Dataset::Epss]);
+    let (mut out, manifest) = from_published(&sets, catalog, &env).await;
     if let Some(m) = manifest {
         let day = m.built.get(..10).unwrap_or(&m.built);
         out.push(Outcome::ok(
@@ -217,35 +278,18 @@ pub async fn init(opts: InitOpts, catalog: &Store, config: Option<&Path>) -> Res
     Ok(out)
 }
 
-/// Published dataset name for a single reference: `osv://npm` -> `osv/npm`,
-/// `mitre://cwe` -> `cwe`, `cisa://kev` -> `kev`, `first://epss` -> `epss`.
-fn published_name(one: &str) -> String {
-    match one {
-        "mitre://cwe" => "cwe".into(),
-        "cisa://kev" => "kev".into(),
-        "first://epss" => "epss".into(),
-        osv_ref => {
-            let which = osv_ref.strip_prefix("osv://").unwrap_or(osv_ref);
-            let stem = osv::ecosystems_for(which)
-                .ok()
-                .and_then(|e| e.first().map(|e| e.file_stem()))
-                .unwrap_or(which);
-            format!("osv/{stem}")
-        }
-    }
-}
-
 #[cfg(test)]
-fn published_names(refs: &[String]) -> Vec<String> {
-    refs.iter().map(|r| published_name(r)).collect()
+fn published_names(sets: &[Dataset]) -> Vec<String> {
+    sets.iter().map(|d| d.published_name()).collect()
 }
 
-/// Install `refs` (single references) from the published, signed build.
+/// Install `sets` from the published, signed build.
 async fn from_published(
-    refs: &[String],
+    sets: &[Dataset],
     catalog: &Store,
     env: &Env,
 ) -> (Vec<Outcome>, Option<published::Manifest>) {
+    let refs: Vec<String> = sets.iter().map(|d| d.reference()).collect();
     let hint =
         |r: &str| format!(" (to build it here instead: exfil dataset update --from-source {r})");
     let keys: Vec<&str> = env.keys.iter().map(String::as_str).collect();
@@ -267,7 +311,7 @@ async fn from_published(
             return (out, None);
         }
     };
-    let names: Vec<String> = refs.iter().map(|r| published_name(r)).collect();
+    let names: Vec<String> = sets.iter().map(|d| d.published_name()).collect();
     let installed = published::install(&env.base, &manifest, &names, &env.catalog_dir).await;
     let mut out = Vec::new();
     for (r, got) in refs.iter().zip(installed) {
@@ -447,48 +491,22 @@ pub async fn publish(
     Ok(manifest)
 }
 
-/// Expand a reference into the single datasets it covers (`osv://all` is
-/// every default-update ecosystem), or fail if it names nothing.
-fn resolve(reference: &str) -> Result<Vec<String>> {
-    if let Some(which) = reference.strip_prefix("osv://") {
-        return Ok(osv::ecosystems_for(which)?
-            .into_iter()
-            .map(|eco| eco.update_ref())
-            .collect());
-    }
-    let known = match reference {
-        "mitre://cwe" | "cisa://kev" | "first://epss" => true,
-        _ if reference.starts_with("mitre://") => {
-            anyhow::bail!("unknown MITRE catalog {reference:?} (known: mitre://cwe)")
-        }
-        _ if reference.starts_with("cisa://") => {
-            anyhow::bail!("unknown CISA dataset {reference:?} (known: cisa://kev)")
-        }
-        _ if reference.starts_with("first://") => {
-            anyhow::bail!("unknown FIRST dataset {reference:?} (known: first://epss)")
-        }
-        _ => false,
-    };
-    anyhow::ensure!(known, "{reference:?} is not a dataset exfil builds");
-    Ok(vec![reference.to_string()])
-}
-
 /// Build one dataset from its upstream source.
 async fn from_source(
-    one: &str,
+    one: Dataset,
     catalog: &Store,
     catalog_dir: &Path,
     urls: &SourceUrls,
 ) -> Result<String> {
     let threat = exfil_scan::vuln::threat::threat_dir(catalog_dir);
     match one {
-        "mitre://cwe" => {
+        Dataset::Cwe => {
             eprintln!("downloading CWE catalog from {}\u{2026}", urls.cwe);
             let entries = mitre::fetch_cwe(&urls.cwe).await?;
             let n = catalog.upsert_cwe(&entries).await?;
             Ok(format!("updated MITRE CWE catalog ({n} weaknesses)"))
         }
-        "cisa://kev" => {
+        Dataset::Kev => {
             eprintln!("downloading CISA KEV from {}\u{2026}", urls.kev);
             let meta = exploit::update_kev_from(&urls.kev, &threat).await?;
             Ok(format!(
@@ -496,7 +514,7 @@ async fn from_source(
                 meta.version, meta.records
             ))
         }
-        "first://epss" => {
+        Dataset::Epss => {
             eprintln!("downloading FIRST EPSS from {}\u{2026}", urls.epss);
             let meta = exploit::update_epss_from(&urls.epss, &threat).await?;
             Ok(format!(
@@ -504,9 +522,7 @@ async fn from_source(
                 meta.version, meta.records
             ))
         }
-        osv_ref => {
-            let which = osv_ref.strip_prefix("osv://").unwrap_or(osv_ref);
-            let eco = osv::ecosystems_for(which)?[0];
+        Dataset::Osv(eco) => {
             eprintln!("downloading OSV {} advisories\u{2026}", eco.osv_name());
             let meta = osv::update_from(&urls.osv_base, eco, &catalog_dir.join("osv")).await?;
             Ok(format!(
@@ -627,7 +643,7 @@ mod tests {
 
     #[test]
     fn published_osv_all_installs_the_default_ecosystems_not_ubuntu() {
-        let names = published_names(&resolve("osv://all").unwrap());
+        let names = published_names(&Dataset::resolve("osv://all").unwrap());
         // Every default-update ecosystem (13), not Ubuntu.
         assert_eq!(
             names.len(),
@@ -638,12 +654,21 @@ mod tests {
         }
         assert!(!names.iter().any(|n| n == "osv/ubuntu"));
         assert_eq!(
-            published_names(&resolve("osv://ubuntu").unwrap()),
+            published_names(&Dataset::resolve("osv://ubuntu").unwrap()),
             ["osv/ubuntu"]
         );
-        assert_eq!(published_names(&resolve("mitre://cwe").unwrap()), ["cwe"]);
-        assert_eq!(published_names(&resolve("cisa://kev").unwrap()), ["kev"]);
-        assert_eq!(published_names(&resolve("first://epss").unwrap()), ["epss"]);
+        assert_eq!(
+            published_names(&Dataset::resolve("mitre://cwe").unwrap()),
+            ["cwe"]
+        );
+        assert_eq!(
+            published_names(&Dataset::resolve("cisa://kev").unwrap()),
+            ["kev"]
+        );
+        assert_eq!(
+            published_names(&Dataset::resolve("first://epss").unwrap()),
+            ["epss"]
+        );
     }
 
     /// A signed `file://` site publishing only `cwe`; returns (base, public key).
