@@ -309,6 +309,9 @@ impl Scanner for RegexScanner {
         let mut matches = Vec::new();
 
         let mut push = |c: &Compiled, hit: crate::text::Hit<'_>| {
+            if is_documented_example(hit.text) {
+                return;
+            }
             matches.push(Match {
                 rule: c.rule.name.clone(),
                 path: path_str.clone(),
@@ -351,8 +354,29 @@ impl Scanner for RegexScanner {
     }
 }
 
+/// Whether a matched value is a placeholder vendors print in their docs:
+/// AWS's keys all end in `EXAMPLE` (`AKIAIOSFODNN7EXAMPLE`,
+/// `wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY`). Nobody issues those.
+fn is_documented_example(value: &str) -> bool {
+    let v = value.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    v.ends_with("EXAMPLE") || v.ends_with("EXAMPLEKEY")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn documented_example_keys_are_not_findings() {
+        let s = super::RegexScanner::new(super::builtin_rules()).unwrap();
+        let found = super::Scanner::scan(
+            &s,
+            std::path::Path::new("docs/aws.md"),
+            b"key AKIAIOSFODNN7EXAMPLE\nreal AKIA0123456789ABCDEF\n",
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].line, 2);
+    }
+
     /// The prefilter gives the same findings, in the same order, as running
     /// every rule on every line.
     #[test]

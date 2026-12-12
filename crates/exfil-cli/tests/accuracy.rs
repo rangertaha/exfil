@@ -119,7 +119,61 @@ fn corpus() -> Vec<Case> {
             r#"{"lockfileVersion":3,"packages":{"":{"name":"web"},"node_modules/lodash":{"version":"4.17.15"}}}"#,
             &["vulnerable-dependency"],
         ),
+        // A valid IBAN followed by a word.
+        case(
+            "pii/invoice.txt",
+            "Pay to IBAN ES91 2100 0418 4502 0005 1332 EUR by Friday\n",
+            &["pii-iban"],
+        ),
+        // More languages for the parse-tree checks.
+        case(
+            "code/exec.go",
+            "package main\n\nimport \"os/exec\"\n\nfunc Run(name string) {\n\texec.Command(\"sh\", \"-c\", name).Run()\n}\n",
+            &["ast-exec-command"],
+        ),
+        case(
+            "code/Shell.java",
+            "class Shell {\n  void run(String cmd) throws Exception {\n    Runtime.getRuntime().exec(cmd);\n  }\n}\n",
+            &["ast-exec"],
+        ),
+        case(
+            "code/deploy.rb",
+            "def deploy(host)\n  system(\"ssh #{host} restart\")\nend\n",
+            &["ast-os-command"],
+        ),
+        // Infrastructure as code.
+        case(
+            "iac/pod.yaml",
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\nspec:\n  containers:\n  - name: app\n    image: nginx:1.27\n    securityContext:\n      privileged: true\n      allowPrivilegeEscalation: false\n",
+            &["misconfig:KSV-0017"],
+        ),
+        case(
+            "iac/Dockerfile",
+            "FROM ubuntu:latest\nRUN apt-get update && apt-get install -y curl\nUSER root\nCMD [\"/bin/sh\"]\n",
+            &["misconfig:DS-0001", "misconfig:DS-0002"],
+        ),
+        case(
+            "iac/main.tf",
+            "resource \"aws_s3_bucket_public_access_block\" \"b\" {\n  bucket = \"logs\"\n  block_public_acls = false\n}\n",
+            &["misconfig:TF-0002"],
+        ),
+        // No securityContext, so the process can raise its privileges.
+        case(
+            "iac/deployment.yaml",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\nspec:\n  template:\n    spec:\n      containers:\n      - name: api\n        image: registry.example/api@sha256:0000000000000000000000000000000000000000000000000000000000000000\n",
+            &["misconfig:KSV-0001"],
+        ),
         // Clean look-alikes: these must stay quiet.
+        case(
+            "clean/docs/aws.md",
+            "Example: `aws configure` then paste a key like AKIAIOSFODNN7EXAMPLE.\n",
+            &[],
+        ),
+        case(
+            "clean/uuid.go",
+            "package ids\n\nconst Root = \"123e4567-e89b-12d3-a456-426614174000\"\n",
+            &[],
+        ),
         case(
             "clean/fixed-lock/package-lock.json",
             r#"{"lockfileVersion":3,"packages":{"":{"name":"web"},"node_modules/lodash":{"version":"4.17.21"}}}"#,

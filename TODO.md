@@ -8,8 +8,10 @@ big into a GitHub issue.
 - [x] Suppression and baseline: `.exfilignore`, inline `exfil:ignore` with a
       reason, a baseline file, and suppressed findings kept for the audit trail
 - [x] Accuracy regression corpus, precision and recall measured in CI
-- [ ] Grow the corpus: more languages, IaC, images, and real-world false
-      positives as they're reported
+- [x] Grow the corpus: Go, Java and Ruby calls, Kubernetes, Dockerfile and
+      Terraform checks, and AWS's documentation keys as a clean case
+- [ ] Keep growing it: images, and real-world false positives as they're
+      reported
 - [x] Record the dataset versions and OSV snapshot in every report
 - [x] Pin a dataset snapshot so a scan can be rerun against the same data
 - [ ] Signed releases: cosign signatures, SLSA provenance and an SBOM per release

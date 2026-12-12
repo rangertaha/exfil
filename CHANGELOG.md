@@ -214,6 +214,8 @@ and this project adheres to
   policies weren't part of the ruleset fingerprint.
 - SARIF runs say `columnKind: unicodeCodePoints`. Columns count
   characters, and SARIF's default is UTF-16 code units.
+- AWS's documentation keys (`AKIAIOSFODNN7EXAMPLE` and the like) are no
+  longer reported as secrets.
 - Clearing a file's findings read every finding edge in the store, so
   scans slowed down as the store grew. The `dst` edge index now covers
   `src`, and SQLite uses it.
