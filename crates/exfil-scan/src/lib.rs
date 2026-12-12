@@ -225,6 +225,7 @@ impl RegexScanner {
         let mut compiled = Vec::with_capacity(rules.len());
         for rule in rules {
             if ioc::is_hash_ioc(&rule.pattern).is_some()
+                || ioc::is_fuzzy_ioc(&rule.pattern).is_some()
                 || netioc::is_network_ioc(&rule.pattern).is_some()
                 || leak::is_breach_ioc(&rule.pattern).is_some()
                 || yara::is_yara_source(&rule.pattern).is_some()
@@ -261,6 +262,7 @@ impl RegexScanner {
             // Hash and network IOCs are handled by the IOC scanners, not as
             // content regexes.
             if ioc::is_hash_ioc(&rule.pattern).is_some()
+                || ioc::is_fuzzy_ioc(&rule.pattern).is_some()
                 || netioc::is_network_ioc(&rule.pattern).is_some()
                 || leak::is_breach_ioc(&rule.pattern).is_some()
                 || yara::is_yara_source(&rule.pattern).is_some()

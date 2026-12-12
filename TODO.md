@@ -93,7 +93,7 @@ big into a GitHub issue.
 - [ ] Fetch trivy-checks with `exfil update`
 - [ ] Sigma, Nuclei, capa, Semgrep and Suricata/Snort rules
 - [ ] Neo23x0 signature-base and abuse.ch feeds as dataset sources
-- [ ] Fuzzy hashing (TLSH or ssdeep)
+- [x] Fuzzy hashing (TLSH)
 - [x] XMP photo metadata
 - [ ] A starter path model so ranked scans work on a fresh install
 

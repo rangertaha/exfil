@@ -678,9 +678,16 @@ fn parse_delimited(text: &str, delim: char, feed: &str) -> Result<Vec<Rule>> {
     Ok(rules)
 }
 
+/// Whether `s` is a TLSH digest as feeds print it: `T1` and 70 hex digits.
+fn is_tlsh(s: &str) -> bool {
+    s.len() == 72
+        && s[..2].eq_ignore_ascii_case("T1")
+        && s[2..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Parse newline-delimited indicators into IOC rules. Each line is classified
-/// as a sha256 hash, an IP, or a domain and emitted as a `sha256:`/`ip:`/
-/// `domain:` pattern; blank lines, `#` comments, and unclassifiable lines are
+/// as a sha256 hash, a TLSH digest, an IP, or a domain and emitted as a
+/// `sha256:`/`tlsh:`/`ip:`/`domain:` pattern; blank lines, `#` comments, and unclassifiable lines are
 /// skipped.
 fn parse_iocs(text: &str, feed: &str) -> Vec<Rule> {
     let mut rules = Vec::new();
@@ -691,6 +698,8 @@ fn parse_iocs(text: &str, feed: &str) -> Vec<Rule> {
         }
         let pattern = if is_sha256(value) {
             format!("sha256:{}", value.to_ascii_lowercase())
+        } else if is_tlsh(value) {
+            format!("tlsh:{}", value.to_ascii_uppercase())
         } else if value.parse::<std::net::IpAddr>().is_ok() {
             format!("ip:{value}")
         } else if is_domain(value) {
@@ -848,6 +857,14 @@ mod tests {
     fn tsv_requires_name_and_pattern_columns() {
         let tsv = "foo\tbar\nx\ty";
         assert!(parse("feed", FeedFormat::Tsv, tsv.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn tlsh_lines_become_fuzzy_iocs() {
+        let tlsh = format!("t1{}", "a".repeat(70));
+        let rules = parse_iocs(&format!("{tlsh}\nT1short\n"), "mb");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].pattern, format!("tlsh:T1{}", "A".repeat(70)));
     }
 
     #[test]

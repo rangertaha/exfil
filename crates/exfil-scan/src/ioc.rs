@@ -7,6 +7,10 @@
 //! - File-hash indicators have pattern `"<algo>:<hex>"` and are matched by
 //!   [`HashIocScanner`] against each file's digest. The regex scanner skips
 //!   them via [`is_hash_ioc`].
+//! - Fuzzy-hash indicators have pattern `"tlsh:T1…"`. The same scanner
+//!   computes each file's TLSH and reports files within
+//!   [`FUZZY_MAX_DISTANCE`] of one, so a rebuilt or lightly patched sample
+//!   still matches when its exact hash doesn't.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -49,6 +53,22 @@ pub fn is_hash_ioc(pattern: &str) -> Option<(Algo, String)> {
     }
 }
 
+/// The largest TLSH distance reported as a match. Trend Micro's evaluation
+/// puts the false-positive rate near zero at 30 and below.
+pub const FUZZY_MAX_DISTANCE: i32 = 30;
+
+/// TLSH needs this many bytes to say anything.
+const TLSH_MIN_BYTES: usize = 50;
+
+/// Parse a fuzzy-hash IOC pattern `"tlsh:T1<hex>"`. `None` for anything else.
+pub fn is_fuzzy_ioc(pattern: &str) -> Option<tlsh2::TlshDefault> {
+    let (algo, hash) = pattern.split_once(':')?;
+    if !algo.eq_ignore_ascii_case("tlsh") {
+        return None;
+    }
+    hash.trim().to_ascii_uppercase().parse().ok()
+}
+
 /// Classification carried onto a hash-IOC match.
 struct IocMeta {
     name: String,
@@ -62,6 +82,8 @@ pub struct HashIocScanner {
     algos: HashSet<Algo>,
     /// (algo, lowercase hex) -> the IOC's metadata.
     sigs: HashMap<(Algo, String), IocMeta>,
+    /// TLSH indicators, compared one by one.
+    fuzzy: Vec<(tlsh2::TlshDefault, IocMeta)>,
 }
 
 impl HashIocScanner {
@@ -69,7 +91,19 @@ impl HashIocScanner {
     pub fn new(rules: &[Rule]) -> Self {
         let mut algos = HashSet::new();
         let mut sigs = HashMap::new();
+        let mut fuzzy = Vec::new();
         for rule in rules {
+            if let Some(tlsh) = is_fuzzy_ioc(&rule.pattern) {
+                fuzzy.push((
+                    tlsh,
+                    IocMeta {
+                        name: rule.name.clone(),
+                        severity: rule.severity,
+                        cwe: rule.cwe.clone(),
+                    },
+                ));
+                continue;
+            }
             if let Some((algo, hash)) = is_hash_ioc(&rule.pattern) {
                 algos.insert(algo);
                 sigs.insert(
@@ -82,17 +116,17 @@ impl HashIocScanner {
                 );
             }
         }
-        Self { algos, sigs }
+        Self { algos, sigs, fuzzy }
     }
 
-    /// Number of hash IOCs loaded.
+    /// Number of hash IOCs loaded, exact and fuzzy.
     pub fn len(&self) -> usize {
-        self.sigs.len()
+        self.sigs.len() + self.fuzzy.len()
     }
 
     /// Whether any hash IOCs are loaded.
     pub fn is_empty(&self) -> bool {
-        self.sigs.is_empty()
+        self.len() == 0
     }
 
     /// Hex digest of `content` under `algo`.
@@ -120,7 +154,7 @@ impl Scanner for HashIocScanner {
 
     fn applies(&self, _path: &Path) -> bool {
         // Skip hashing entirely when no hash IOCs are loaded.
-        !self.algos.is_empty()
+        !self.algos.is_empty() || !self.fuzzy.is_empty()
     }
 
     fn scan(&self, path: &Path, content: &[u8]) -> Result<Vec<Match>> {
@@ -143,6 +177,32 @@ impl Scanner for HashIocScanner {
                     known_exploited: None,
                     epss: None,
                 });
+            }
+        }
+        if !self.fuzzy.is_empty() && content.len() >= TLSH_MIN_BYTES {
+            if let Some(tlsh) = tlsh2::TlshDefaultBuilder::build_from(content) {
+                for (known, meta) in &self.fuzzy {
+                    let distance = tlsh.diff(known, true);
+                    if distance > FUZZY_MAX_DISTANCE {
+                        continue;
+                    }
+                    matches.push(Match {
+                        rule: meta.name.clone(),
+                        path: path.to_string_lossy().into_owned(),
+                        line: 1,
+                        col: 1,
+                        snippet: Snippet::describe(format!(
+                            "file is similar to IOC {:?} (TLSH distance {distance})",
+                            meta.name
+                        )),
+                        // Similar isn't identical: a notch below an exact hit.
+                        severity: meta.severity.or(Some(Severity::High)),
+                        cwe: meta.cwe.clone().or_else(|| Some("CWE-506".into())),
+                        cve: None,
+                        known_exploited: None,
+                        epss: None,
+                    });
+                }
             }
         }
         Ok(matches)
@@ -182,6 +242,46 @@ mod tests {
             "{:?}",
             out.matches
         );
+    }
+
+    /// Some text with enough variety for TLSH, then a few changed bytes.
+    fn sample(tweak: &[u8]) -> Vec<u8> {
+        let mut v: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
+        v[100..100 + tweak.len()].copy_from_slice(tweak);
+        v
+    }
+
+    #[test]
+    fn a_near_copy_matches_a_fuzzy_ioc_and_a_stranger_does_not() {
+        let known = tlsh2::TlshDefaultBuilder::build_from(&sample(b"")).unwrap();
+        let hash = String::from_utf8(known.hash().to_vec()).unwrap();
+        let rules = vec![hash_rule("loader-family", &format!("tlsh:{hash}"))];
+        let s = HashIocScanner::new(&rules);
+        assert_eq!(s.len(), 1);
+        assert!(s.applies(Path::new("x")));
+
+        let near = s.scan(Path::new("a.bin"), &sample(b"patched!")).unwrap();
+        assert_eq!(near.len(), 1, "{near:?}");
+        assert!(near[0].snippet.contains("TLSH distance"));
+
+        let other: Vec<u8> = (0..4096u32).map(|i| (i % 7) as u8 * 31).collect();
+        assert!(s.scan(Path::new("b.bin"), &other).unwrap().is_empty());
+        // Too small to hash is not a match.
+        assert!(s.scan(Path::new("c.bin"), b"tiny").unwrap().is_empty());
+    }
+
+    #[test]
+    fn fuzzy_patterns_are_recognized_and_kept_from_the_regex_scanner() {
+        let known = tlsh2::TlshDefaultBuilder::build_from(&sample(b"")).unwrap();
+        let hash = String::from_utf8(known.hash().to_vec()).unwrap();
+        assert!(is_fuzzy_ioc(&format!("tlsh:{hash}")).is_some());
+        assert!(is_fuzzy_ioc(&format!("TLSH:{}", hash.to_lowercase())).is_some());
+        assert!(is_fuzzy_ioc("tlsh:T1nothex").is_none());
+        assert!(is_fuzzy_ioc(&format!("sha256:{hash}")).is_none());
+        // A pattern the regex engine would reject must not reach it.
+        crate::RegexScanner::new(vec![hash_rule("f", &format!("tlsh:{hash}"))]).unwrap();
     }
 
     #[test]

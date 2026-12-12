@@ -1886,6 +1886,7 @@ dependencies = [
  "sha2 0.10.9",
  "tar",
  "tempfile",
+ "tlsh2",
  "toml",
  "tree-sitter",
  "tree-sitter-bash",
@@ -5754,6 +5755,12 @@ name = "tinyzip"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6847a2bf223d67c916a25d5fb8d197fc1c7c3205421e05d50f3373e092034146"
+
+[[package]]
+name = "tlsh2"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7184dfffa0d05e10284df327c6cb52f0d62c5aa6c9a8b9236fa151d4361882f1"
 
 [[package]]
 name = "tokio"

@@ -10,6 +10,8 @@ and this project adheres to
 
 ### Added
 
+- Fuzzy hashing: `tlsh:T1…` IOCs match files within TLSH distance 30, and
+  plain indicator feeds recognize TLSH digests.
 - Photo and document metadata now reads XMP too, in images and PDFs: author
   names, GPS, serials, and two new info-level rules for the editing software
   (`xmp-editing-software`) and document IDs (`xmp-document-id`).

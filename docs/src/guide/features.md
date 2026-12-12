@@ -133,7 +133,9 @@
   `exfil dataset update` re-fetches everything configured under `[[update]]`,
   and `exfil dataset` list/get/remove manages what's there. IOCs use the same
   pipeline: content indicators are regex rules, file-hash indicators
-  (`sha256:…`) match digests.
+  (`sha256:…`) match digests, and fuzzy-hash indicators (`tlsh:T1…`) match
+  files within TLSH distance 30, so a rebuilt or patched sample is still
+  caught when its exact hash changed.
 - **Malware signatures**: a pure-Rust ClamAV-signature scanner matches files
   against `.hdb`/`.hsb` hash signatures and literal `.ndb` body signatures
   (configured under `[plugins.clamav]`). No libclamav needed.
