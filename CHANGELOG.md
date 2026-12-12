@@ -10,6 +10,9 @@ and this project adheres to
 
 ### Added
 
+- A rules reference in the docs with what each finding means and how to fix
+  it. SARIF reports link each rule to it (`helpUri`), so code scanning
+  alerts do too.
 - A versioning and stability policy (docs: Versioning and Stability), and
   `report_version` in the JSON report.
 - Fuzzy hashing: `tlsh:T1…` IOCs match files within TLSH distance 30, and

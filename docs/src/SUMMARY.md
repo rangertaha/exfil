@@ -12,6 +12,7 @@
 - [Versioning and Stability](guide/stability.md)
 - [Configuration](guide/configuration.md)
 - [What exfil Analyzes](guide/surfaces.md)
+- [Rules](guide/rules.md)
 - [Features](guide/features.md)
 
 # Architecture

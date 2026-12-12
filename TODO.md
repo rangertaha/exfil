@@ -14,7 +14,7 @@ big into a GitHub issue.
 - [ ] Signed, published datasets so `exfil dataset update` works without
       `--from-source`
 - [x] Versioning and deprecation policy, and frozen JSON and SARIF schemas
-- [ ] Per-finding docs with remediation, linked from findings by rule id
+- [x] Per-finding docs with remediation, linked from findings by rule id
 
 ## Integration and distribution
 

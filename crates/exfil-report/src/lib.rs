@@ -290,6 +290,63 @@ pub trait Reporter {
     fn report(&self, w: &mut dyn Write, analysis: &Analysis) -> Result<()>;
 }
 
+/// The rules reference in the docs.
+pub const RULES_DOC: &str = "https://rangertaha.github.io/exfil/guide/rules.html";
+
+/// Rule ids with their own section in the rules reference.
+const DOCUMENTED: &[&str] = &[
+    "aws-access-key-id",
+    "github-token",
+    "slack-token",
+    "private-key-block",
+    "generic-api-key",
+    "password-in-url",
+    "vulnerable-dependency",
+    "vulnerability-data-missing",
+    "dependency-check-incomplete",
+    "os-packages-not-checked",
+    "supply-chain-known-malware",
+    "supply-chain-typosquat",
+    "supply-chain-install-hook",
+    "supply-chain-insecure-source",
+    "breach-email",
+    "exif-gps-location",
+    "exif-camera-owner",
+    "exif-device-serial",
+    "xmp-editing-software",
+    "xmp-document-id",
+    "typosquat-domain",
+    "brand-subdomain",
+    "dns-private-resolution",
+    "whois-newly-registered",
+];
+
+/// Rule id prefixes documented together, and their section.
+const FAMILIES: &[(&str, &str)] = &[
+    ("ast-", "ast"),
+    ("taint-", "taint"),
+    ("pii-", "pii"),
+    ("log-", "logs"),
+    ("misconfig:", "misconfig"),
+    ("yara:", "yara"),
+    ("clamav:", "clamav"),
+];
+
+/// The link to `rule`'s entry in the rules reference, when it has one.
+/// Rules from datasets you add are documented by their source instead.
+pub fn rule_doc(rule: &str) -> Option<String> {
+    let anchor = if DOCUMENTED.contains(&rule) {
+        rule
+    } else if let Some((_, section)) = FAMILIES.iter().find(|(p, _)| rule.starts_with(p)) {
+        section
+    } else if rule.ends_with("-ioc") {
+        "ioc"
+    } else {
+        return None;
+    };
+    Some(format!("{RULES_DOC}#{anchor}"))
+}
+
 /// The JSON report's shape. Adding a field doesn't change it; renaming or
 /// removing one, or changing what one means, does.
 pub const JSON_REPORT_VERSION: u32 = 1;
@@ -809,6 +866,9 @@ impl Reporter for SarifReporter {
                     "name": m.rule,
                     "shortDescription": { "text": m.rule },
                 });
+                if let Some(url) = rule_doc(&m.rule) {
+                    rule["helpUri"] = serde_json::json!(url);
+                }
                 if let Some(cwe) = &m.cwe {
                     rule["properties"] = serde_json::json!({ "cwe": cwe, "tags": [cwe] });
                 }
@@ -1057,6 +1117,38 @@ mod tests {
             ["col", "line", "path", "rule", "severity", "snippet"]
         );
         assert_eq!(keys(&v["provenance"]), ["datasets", "exfil"]);
+    }
+
+    #[test]
+    fn rule_links_point_at_sections_that_exist() {
+        let page = include_str!("../../../docs/src/guide/rules.md");
+        let has = |anchor: &str| {
+            page.contains(&format!("### {anchor}\n")) || page.contains(&format!("{{#{anchor}}}"))
+        };
+        for id in DOCUMENTED {
+            assert!(has(id), "no section for {id}");
+        }
+        for (_, section) in FAMILIES {
+            assert!(has(section), "no section for {section}");
+        }
+        assert!(has("ioc"));
+        assert_eq!(
+            rule_doc("ast-eval").as_deref(),
+            Some("https://rangertaha.github.io/exfil/guide/rules.html#ast")
+        );
+        assert!(rule_doc("urlhaus-ioc").unwrap().ends_with("#ioc"));
+        assert_eq!(rule_doc("some-dataset-rule"), None);
+
+        let a = Analysis {
+            findings: vec![finding("aws-access-key-id", Severity::Critical)],
+            ..Default::default()
+        };
+        let v: serde_json::Value = serde_json::from_str(&render(&SarifReporter, &a)).unwrap();
+        let rule = &v["runs"][0]["tool"]["driver"]["rules"][0];
+        assert!(rule["helpUri"]
+            .as_str()
+            .unwrap()
+            .ends_with("#aws-access-key-id"));
     }
 
     #[test]
