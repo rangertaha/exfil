@@ -31,7 +31,7 @@ clap = { version = "4", features = ["derive", "wrap_help"] }
 clap_complete = "4"
 ratatui = "0.30"
 ciborium = "0.2"
-inquire = "0.7"
+inquire = "0.9"
 blake3 = "1"
 
 [dev-dependencies]
