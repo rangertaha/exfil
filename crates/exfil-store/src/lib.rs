@@ -327,9 +327,11 @@ pub struct FileWrite<'a> {
     pub meta: &'a FileMeta,
     /// Findings in it; replaces any stored before.
     pub matches: &'a [Match],
-    /// Its parsed AST's language and symbols, when there are symbols.
+    /// Its parsed AST's language and symbols, when there are symbols. None
+    /// removes any stored before.
     pub ast: Option<(&'a str, serde_json::Value)>,
-    /// Its extracted indicators, when there are any.
+    /// Its extracted indicators, when there are any. None removes any stored
+    /// before.
     pub indicators: Option<serde_json::Value>,
     /// The record id of the archive it was expanded from.
     pub contained_in: Option<&'a str>,
@@ -833,12 +835,24 @@ impl Store {
                 };
                 insert_finding(&tx, to_json(&row)?, hash).await?;
             }
-            if let Some((lang, symbols)) = &w.ast {
-                let data = to_json(&serde_json::json!({ "lang": lang, "symbols": symbols }))?;
-                attach(&tx, "has_ast", "ast", hash, data).await?;
+            // None drops what an earlier scan of this file stored; the delete
+            // trigger takes the edge with it.
+            match &w.ast {
+                Some((lang, symbols)) => {
+                    let data = to_json(&serde_json::json!({ "lang": lang, "symbols": symbols }))?;
+                    attach(&tx, "has_ast", "ast", hash, data).await?;
+                }
+                None => {
+                    del(&tx, "ast", hash).await?;
+                }
             }
-            if let Some(ind) = &w.indicators {
-                attach(&tx, "has_indicators", "indicators", hash, to_json(ind)?).await?;
+            match &w.indicators {
+                Some(ind) => {
+                    attach(&tx, "has_indicators", "indicators", hash, to_json(ind)?).await?;
+                }
+                None => {
+                    del(&tx, "indicators", hash).await?;
+                }
             }
             if let Some(container) = w.contained_in {
                 relate(
@@ -2052,6 +2066,41 @@ mod tests {
         assert_eq!(count("has_ast").await, 1);
         assert_eq!(count("has_indicators").await, 1);
         assert_eq!(count("contained_in").await, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_without_an_ast_or_indicators_drops_the_old_ones() {
+        let (store, dir) = filled_store("write-file-stale", 0, 0).await;
+        let meta = sample_meta("h", "x.py");
+        let mut w = FileWrite {
+            meta: &meta,
+            matches: &[],
+            ast: Some(("py", serde_json::json!([{"name": "f"}]))),
+            indicators: Some(serde_json::json!({"urls": ["http://x"]})),
+            contained_in: None,
+            redacted: true,
+            ruleset: "",
+        };
+        store.write_file(&w).await.unwrap();
+        w.ast = None;
+        w.indicators = None;
+        store.write_file(&w).await.unwrap();
+        for tb in ["ast", "indicators"] {
+            let n = store
+                .sql_count("SELECT count(*) FROM record WHERE tb = ?", &[tb])
+                .await
+                .unwrap();
+            assert_eq!(n, 0, "stale {tb} record");
+        }
+        let edges = store
+            .sql_count(
+                "SELECT count(*) FROM edge WHERE rel IN ('has_ast', 'has_indicators')",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(edges, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
