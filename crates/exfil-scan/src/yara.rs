@@ -20,23 +20,80 @@ pub fn is_yara_source(pattern: &str) -> Option<&str> {
     pattern.strip_prefix("yara:")
 }
 
+/// Separates pieces of YARA source that compile on their own (each feed
+/// rule, the config's rule files), so one that doesn't compile is skipped
+/// instead of failing the rest.
+pub const SOURCE_SEPARATOR: &str = "\n//\u{1}exfil-yara-source\n";
+
+/// The external variables LOKI and THOR rules use (Neo23x0's
+/// signature-base among them), set for each file scanned.
+const EXTERNALS: [&str; 5] = ["filename", "filepath", "extension", "filetype", "owner"];
+
 /// Matches file contents against a compiled set of YARA rules.
 pub struct YaraScanner {
     rules: Option<yara_x::Rules>,
+    skipped: Vec<String>,
 }
 
 impl YaraScanner {
     /// Compile YARA rules from concatenated source. Errors carry the
     /// compiler's diagnostics. Empty source gives an inert scanner.
+    ///
+    /// Pieces split by [`SOURCE_SEPARATOR`] compile on their own: one that
+    /// fails is listed in [`skipped`](Self::skipped) and the rest still load.
+    /// It's an error only when nothing compiles.
     pub fn from_sources(source: &str) -> Result<Self> {
-        if source.trim().is_empty() {
-            return Ok(Self { rules: None });
+        let pieces: Vec<&str> = source
+            .split(SOURCE_SEPARATOR)
+            .filter(|p| !p.trim().is_empty())
+            .collect();
+        if pieces.is_empty() {
+            return Ok(Self {
+                rules: None,
+                skipped: Vec::new(),
+            });
         }
         let mut compiler = yara_x::Compiler::new();
-        compiler.add_source(source).context("compile YARA rules")?;
+        // Rules written for libyara use regexes yara-x is stricter about.
+        compiler.relaxed_re_syntax(true);
+        for name in EXTERNALS {
+            compiler
+                .define_global(name, "")
+                .context("define YARA externals")?;
+        }
+        let mut skipped = Vec::new();
+        let mut first_error = None;
+        let mut compiled = 0;
+        for piece in &pieces {
+            match compiler.add_source(*piece) {
+                Ok(_) => compiled += 1,
+                Err(e) => {
+                    let name = piece
+                        .split_whitespace()
+                        .skip_while(|w| *w != "rule")
+                        .nth(1)
+                        .unwrap_or("?")
+                        .trim_end_matches('{')
+                        .to_string();
+                    skipped.push(format!("yara:{name}: {}", first_line(&e.to_string())));
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        if compiled == 0 {
+            if let Some(e) = first_error {
+                return Err(anyhow::Error::new(e)).context("compile YARA rules");
+            }
+        }
         Ok(Self {
             rules: Some(compiler.build()),
+            skipped,
         })
+    }
+
+    /// Pieces of source that didn't compile, one line each.
+    pub fn skipped(&self) -> &[String] {
+        &self.skipped
     }
 
     /// Whether any rules are loaded.
@@ -75,6 +132,23 @@ impl Scanner for YaraScanner {
             return Ok(Vec::new());
         };
         let mut scanner = yara_x::Scanner::new(rules);
+        let full = path.to_string_lossy();
+        let real = full.rsplit('!').next().unwrap_or(&full);
+        let name = real.rsplit(['/', '\\']).next().unwrap_or(real);
+        let extension = name
+            .rsplit_once('.')
+            .map(|(_, e)| format!(".{}", e.to_ascii_lowercase()))
+            .unwrap_or_default();
+        let dir = real.strip_suffix(name).unwrap_or("");
+        for (key, value) in [
+            ("filename", name),
+            ("filepath", dir.trim_end_matches(['/', '\\'])),
+            ("extension", extension.as_str()),
+        ] {
+            scanner
+                .set_global(key, value)
+                .context("set YARA externals")?;
+        }
         let results = scanner.scan(content).context("YARA scan")?;
 
         let path_str = path.to_string_lossy().into_owned();
@@ -107,6 +181,13 @@ impl Scanner for YaraScanner {
         }
         Ok(matches)
     }
+}
+
+fn first_line(s: &str) -> &str {
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -212,5 +293,33 @@ rule R {
         let m = scan(rules, "f", b"MARK here");
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].severity, Some(Severity::Low));
+    }
+
+    #[test]
+    fn a_piece_that_does_not_compile_is_skipped() {
+        let source = format!(
+            "{RULES}{SOURCE_SEPARATOR}rule Broken {{ condition: nosuch }}{SOURCE_SEPARATOR}\
+             rule Loki_Style {{ strings: $a = \"x\" condition: $a and extension == \".exe\" }}"
+        );
+        let s = YaraScanner::from_sources(&source).unwrap();
+        assert_eq!(s.skipped().len(), 1, "{:?}", s.skipped());
+        assert!(
+            s.skipped()[0].starts_with("yara:Broken:"),
+            "{:?}",
+            s.skipped()
+        );
+        let hit = |path: &str| {
+            s.scan(Path::new(path), b"x EVILMARKER")
+                .unwrap()
+                .into_iter()
+                .map(|m| m.rule)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(hit("bin/tool.exe"), ["yara:Detect_Evil", "yara:Loki_Style"]);
+        assert_eq!(
+            hit("a.zip!inner/tool.EXE"),
+            ["yara:Detect_Evil", "yara:Loki_Style"]
+        );
+        assert_eq!(hit("notes.txt"), ["yara:Detect_Evil"]);
     }
 }

@@ -70,8 +70,8 @@ pub async fn build_pipeline(
     if let Ok(catalog) = open_catalog(config).await {
         for rule in catalog.all_rules().await.unwrap_or_default() {
             if let Some(src) = exfil_scan::yara::is_yara_source(&rule.pattern) {
+                yara_from_feeds.push_str(exfil_scan::yara::SOURCE_SEPARATOR);
                 yara_from_feeds.push_str(src);
-                yara_from_feeds.push('\n');
             } else {
                 rules.push(rule);
             }
@@ -596,6 +596,18 @@ async fn fingerprint_entries(config: Option<&Path>, ignore_unfixed: bool) -> Vec
             ));
         }
     }
+    // Rego policies too, so a new or edited check re-reads what it applies to.
+    let rego = load_rego_policies(config);
+    if !rego.is_empty() {
+        let mut h = blake3::Hasher::new();
+        for p in &rego {
+            h.update(p.path.as_bytes());
+            h.update(&[0]);
+            h.update(p.source.as_bytes());
+            h.update(&[0]);
+        }
+        entries.push(format!("rego:{}", h.finalize().to_hex()));
+    }
     // Turning matching on (or off) changes what a lockfile's findings should
     // be, so unchanged lockfiles must be re-read either way.
     entries.push(format!("vuln:enabled={}", vuln_enabled(config)));
@@ -663,6 +675,13 @@ pub fn load_rego_policies(config: Option<&Path>) -> Vec<exfil_scan::rego::Policy
     let mut out = Vec::new();
     for entry in cfg.plugin_strings("rego", "policies") {
         collect_rego(Path::new(&entry), &mut out);
+    }
+    // What `exfil dataset update trivy://checks` installed.
+    if let Ok(catalog) = exfil_config::catalog_dir() {
+        let trivy = exfil_source::known::trivy_checks_dir(&catalog);
+        if trivy.is_dir() {
+            collect_rego(&trivy, &mut out);
+        }
     }
     out
 }

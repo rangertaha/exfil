@@ -131,10 +131,12 @@ big into a GitHub issue.
       modules, CloudFormation nested stacks and `Fn::ImportValue`
 - [ ] Per-field line numbers in manifests
 - [x] Helm charts inside archives, and subcharts
-- [ ] Fetch trivy-checks with `exfil update`
+- [x] Fetch trivy-checks with `exfil dataset update trivy://checks`
 - [ ] Sigma, Nuclei, capa, Semgrep and Suricata/Snort rules
-- [ ] Neo23x0 signature-base and abuse.ch feeds as dataset sources
-      (MalwareBazaar also carries the TLSH hashes fuzzy matching needs)
+- [x] Neo23x0 signature-base and abuse.ch Feodo Tracker as dataset sources
+- [ ] URLhaus, ThreatFox and MalwareBazaar, which now need an abuse.ch
+      Auth-Key (MalwareBazaar also carries the TLSH hashes fuzzy matching
+      needs)
 - [x] Fuzzy hashing (TLSH)
 - [x] XMP photo metadata
 - [ ] A starter path model so ranked scans work on a fresh install

@@ -261,6 +261,9 @@ exfil dataset update osv://ubuntu       # Ubuntu (large; not part of osv://all)
 exfil dataset update cisa://kev         # CISA Known Exploited Vulnerabilities
 exfil dataset update first://epss       # FIRST EPSS exploitation scores
 exfil dataset update --from-source osv://all   # build it here from OSV.dev instead
+exfil dataset update trivy://checks     # Trivy's Rego checks, for [plugins.rego]
+exfil dataset update sigbase://yara     # Neo23x0 signature-base YARA rules
+exfil dataset update abusech://feodo    # abuse.ch Feodo Tracker botnet C2 IPs
 exfil dataset update browser://chrome   # the headless Chrome rendered crawls use
 exfil dataset prune-browser             # …and delete it again
 ```
@@ -282,6 +285,15 @@ treated as a source reference when no entry matches. That way a name and a URL
 can share one argument. A configured entry is stored under its own name, so the
 config decides what a dataset is called. If one fetch fails it's reported and
 the rest still run, so a feed being down only costs you that dataset.
+
+`trivy://checks` puts Trivy's checks and their library under the catalog's
+`rego/trivy-checks/`, and every scan loads them alongside `[plugins.rego]
+policies`. `sigbase://yara` stores each signature-base `.yar` file whole; a
+file that doesn't compile is skipped and named, the rest still load, and the
+LOKI variables those rules use (`filename`, `filepath`, `extension`) are set
+for each file scanned. abuse.ch's URLhaus, ThreatFox and MalwareBazaar exports
+need a free Auth-Key, so download those yourself and add them as a file or URL
+feed.
 
 Feed management is still an MCP tool set (`feeds`, `feed_add`, `feed_rm`,
 `pull`).

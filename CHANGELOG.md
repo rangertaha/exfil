@@ -91,6 +91,12 @@ and this project adheres to
   unpacks it. The global `--catalog <dir>` flag scans against it, so a scan
   can be rerun on the same data.
 
+- New dataset references: `trivy://checks` installs Trivy's Rego checks,
+  which scans then load; `sigbase://yara` imports Neo23x0's signature-base
+  YARA rules; `abusech://feodo` imports the Feodo Tracker botnet C2 list.
+- YARA rules that don't compile are skipped and listed, instead of failing
+  the scan, and LOKI's `filename`, `filepath` and `extension` variables are
+  set for each file.
 - Packaged Helm charts (`web-1.0.0.tgz`), on disk or inside another
   archive, are rendered with `helm template` and checked, reported against
   `web-1.0.0.tgz!web/templates/<file>`. Their raw templates aren't checked
@@ -193,6 +199,8 @@ and this project adheres to
 - RPM epochs go in a purl `epoch` qualifier.
 - The MCP server and scans could overflow the stack on Windows, whose main
   thread gets 1 MiB. exfil now runs on a thread with a 16 MiB stack.
+- Editing a Rego policy now makes the next scan re-read files it applies to;
+  policies weren't part of the ruleset fingerprint.
 - Clearing a file's findings read every finding edge in the store, so
   scans slowed down as the store grew. The `dst` edge index now covers
   `src`, and SQLite uses it.

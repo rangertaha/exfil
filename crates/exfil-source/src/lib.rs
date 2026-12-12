@@ -9,6 +9,7 @@
 pub mod exploit;
 pub mod feed;
 pub mod http;
+pub mod known;
 pub mod mitre;
 pub mod osv;
 pub mod published;
@@ -139,13 +140,16 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// The default lineup: builtin, file, and http(s).
+    /// The default lineup: builtin, file, http(s), signature-base and
+    /// abuse.ch.
     pub fn new() -> Self {
         Self {
             sources: vec![
                 Box::new(BuiltinSource),
                 Box::new(FileSource),
                 Box::new(HttpSource::default()),
+                Box::new(known::SigbaseSource::default()),
+                Box::new(known::AbuseChSource::default()),
             ],
         }
     }
@@ -250,7 +254,10 @@ mod tests {
 
     #[test]
     fn registry_lists_sources() {
-        assert_eq!(Registry::new().names(), vec!["builtin", "file", "http"]);
+        assert_eq!(
+            Registry::new().names(),
+            vec!["builtin", "file", "http", "sigbase", "abusech"]
+        );
     }
 
     #[tokio::test]

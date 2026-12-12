@@ -1687,6 +1687,16 @@ async fn cmd_datasets_update(
             }
             continue;
         }
+        // Trivy's checks are files the Rego plugin reads, not rules.
+        if reference == "trivy://checks" {
+            let catalog_dir = exfil_config::catalog_dir()?;
+            let n = exfil_source::known::install_trivy_checks(&catalog_dir, None).await?;
+            println!(
+                "installed {n} Trivy checks in {}",
+                exfil_source::known::trivy_checks_dir(&catalog_dir).display()
+            );
+            continue;
+        }
         // The browser for rendered crawls lives beside the catalog, as files.
         if let Some(which) = reference.strip_prefix("browser://") {
             let got = exfil_remote::browser::install_named(which).await?;

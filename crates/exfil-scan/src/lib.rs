@@ -168,9 +168,11 @@ pub fn pipeline_with_rules(
     let leak = LeakScanner::new(&rules);
     let (clamav, _clamav_skipped) = ClamavScanner::from_signatures(clamav_signatures);
     let yara = YaraScanner::from_sources(yara_rules)?;
+    let yara_skipped = yara.skipped().to_vec();
     let (rego, rego_skipped) = rego::RegoScanner::new_lenient(rego_policies)?;
     let (mut regex, mut skipped) = RegexScanner::new_lenient(rules);
     skipped.extend(rego_skipped);
+    skipped.extend(yara_skipped);
     if policy == exfil_core::SnippetPolicy::ShowSecrets {
         regex = regex.showing_secrets();
     }
