@@ -79,6 +79,8 @@ impl Stanza {
             source,
             source_version,
             line: self.line,
+            // dpkg keeps licenses in /usr/share/doc/<pkg>/copyright instead.
+            license: None,
         });
     }
 }

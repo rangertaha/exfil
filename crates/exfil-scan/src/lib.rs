@@ -34,6 +34,7 @@ pub mod indicator;
 pub mod ioc;
 pub mod iso;
 pub mod leak;
+pub mod license;
 pub mod log;
 pub mod nearmiss;
 pub mod netioc;

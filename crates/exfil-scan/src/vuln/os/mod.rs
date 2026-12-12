@@ -39,6 +39,8 @@ pub struct OsPackage {
     pub source_version: String,
     /// 1-based line in the database where the entry starts (0: binary db).
     pub line: u32,
+    /// The license the database records, when it records one (apk, rpm).
+    pub license: Option<String>,
 }
 
 /// Which package database a file is.

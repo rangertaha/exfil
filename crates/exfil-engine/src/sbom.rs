@@ -4,7 +4,7 @@
 //! the vulnerability scanner uses, so the SBOM lists exactly what exfil
 //! checks. Nothing is downloaded.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -30,6 +30,8 @@ pub struct Component {
     pub version: String,
     /// The manifest it came from, relative to the root.
     pub path: String,
+    /// The license its source records, when it records one.
+    pub license: Option<String>,
 }
 
 /// Every package in the lockfiles and OS package databases under `root`,
@@ -66,10 +68,17 @@ pub fn collect(root: &Path) -> Result<Vec<Component>> {
         };
         if let Some(eco) = eco {
             let text = String::from_utf8_lossy(&bytes);
+            let licenses: HashMap<(String, String), String> =
+                exfil_scan::license::read(&rel, &bytes)
+                    .into_iter()
+                    .map(|l| ((l.name, l.version), l.license))
+                    .collect();
             match lockfile::parse(eco, path, &text) {
                 Ok(parsed) => {
                     for p in parsed.packages {
-                        add(library(eco, &p.name, &p.version, &rel));
+                        let mut c = library(eco, &p.name, &p.version, &rel);
+                        c.license = licenses.get(&(p.name, p.version)).cloned();
+                        add(c);
                     }
                 }
                 Err(e) => eprintln!("skipped {rel}: {e:#}"),
@@ -78,7 +87,9 @@ pub fn collect(root: &Path) -> Result<Vec<Component>> {
             match os::parse(kind, &bytes) {
                 Ok(pkgs) => {
                     for p in pkgs {
-                        add(os_package(kind, &distro, &p.name, &p.version, &rel));
+                        let mut c = os_package(kind, &distro, &p.name, &p.version, &rel);
+                        c.license = p.license.or_else(|| debian_license(path, kind, &p.name));
+                        add(c);
                     }
                 }
                 Err(e) => eprintln!("skipped {rel}: {e:#}"),
@@ -86,6 +97,57 @@ pub fn collect(root: &Path) -> Result<Vec<Component>> {
         }
     }
     Ok(found.into_values().collect())
+}
+
+/// For a dpkg package, the licenses in its `usr/share/doc/<pkg>/copyright`
+/// under the root the database sits in.
+fn debian_license(db: &Path, kind: DbKind, name: &str) -> Option<String> {
+    // var/lib/dpkg/status, or var/lib/dpkg/status.d/<pkg>
+    let up = match kind {
+        DbKind::Dpkg => 4,
+        DbKind::DpkgStatusD => 5,
+        _ => return None,
+    };
+    let root = db.ancestors().nth(up)?;
+    if name.contains(['/', '\\']) || name.starts_with('.') {
+        return None;
+    }
+    let file = root.join("usr/share/doc").join(name).join("copyright");
+    let meta = std::fs::metadata(&file).ok()?;
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return None;
+    }
+    exfil_scan::license::dep5(&std::fs::read_to_string(file).ok()?)
+}
+
+/// Whether `s` reads as an SPDX license expression: ids joined by `AND`,
+/// `OR` and `WITH`, with parentheses. SPDX documents may carry nothing else.
+fn is_spdx_expression(s: &str) -> bool {
+    let spaced = s.replace('(', " ( ").replace(')', " ) ");
+    let is_id = |w: &str| {
+        !matches!(w, "AND" | "OR" | "WITH" | "(" | ")")
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-+:".contains(c))
+    };
+    // Expecting an operand (true) or an operator (false).
+    let mut operand = true;
+    let mut depth = 0usize;
+    let mut words = spaced.split_whitespace();
+    while let Some(w) = words.next() {
+        match (operand, w) {
+            (true, "(") => depth += 1,
+            (true, id) if is_id(id) => operand = false,
+            (false, ")") if depth > 0 => depth -= 1,
+            (false, "AND" | "OR") => operand = true,
+            // `WITH` takes one exception id.
+            (false, "WITH") => match words.next() {
+                Some(e) if is_id(e) => {}
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    !operand && depth == 0
 }
 
 /// Render `components` found under a tree named `name` as `format`.
@@ -127,6 +189,13 @@ fn cyclonedx(name: &str, components: &[Component]) -> serde_json::Value {
             if let Some(g) = &c.group {
                 v["group"] = serde_json::json!(g);
             }
+            if let Some(l) = &c.license {
+                v["licenses"] = if is_spdx_expression(l) {
+                    serde_json::json!([{ "expression": l }])
+                } else {
+                    serde_json::json!([{ "license": { "name": l } }])
+                };
+            }
             v
         }).collect::<Vec<_>>(),
     })
@@ -143,6 +212,11 @@ fn spdx(name: &str, components: &[Component]) -> serde_json::Value {
                 Some(g) => format!("{g}:{}", c.name),
                 None => c.name.clone(),
             };
+            let declared = c
+                .license
+                .as_deref()
+                .filter(|l| is_spdx_expression(l))
+                .unwrap_or("NOASSERTION");
             serde_json::json!({
                 "SPDXID": format!("SPDXRef-Package-{i}"),
                 "name": full,
@@ -150,7 +224,7 @@ fn spdx(name: &str, components: &[Component]) -> serde_json::Value {
                 "downloadLocation": "NOASSERTION",
                 "filesAnalyzed": false,
                 "licenseConcluded": "NOASSERTION",
-                "licenseDeclared": "NOASSERTION",
+                "licenseDeclared": declared,
                 "copyrightText": "NOASSERTION",
                 "sourceInfo": format!("from {}", c.path),
                 "externalRefs": [ {
@@ -248,6 +322,7 @@ fn library(eco: Ecosystem, name: &str, version: &str, path: &str) -> Component {
         group,
         version: version.to_string(),
         path: path.to_string(),
+        license: None,
     }
 }
 
@@ -283,6 +358,7 @@ fn os_package(
         group: None,
         version: version.to_string(),
         path: path.to_string(),
+        license: None,
     }
 }
 
@@ -357,7 +433,7 @@ mod tests {
             t.path().join("package-lock.json"),
             r#"{"name":"app","lockfileVersion":3,"packages":{
                 "":{"name":"app"},
-                "node_modules/lodash":{"version":"4.17.15"},
+                "node_modules/lodash":{"version":"4.17.15","license":"MIT"},
                 "node_modules/@babel/core":{"version":"7.0.0"}}}"#,
         )
         .unwrap();
@@ -365,6 +441,13 @@ mod tests {
         std::fs::write(
             t.path().join("var/lib/dpkg/status"),
             "Package: curl\nStatus: install ok installed\nVersion: 7.88.1-10\n\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(t.path().join("usr/share/doc/curl")).unwrap();
+        std::fs::write(
+            t.path().join("usr/share/doc/curl/copyright"),
+            "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n\n\
+             Files: *\nLicense: curl\n",
         )
         .unwrap();
         std::fs::create_dir_all(t.path().join("etc")).unwrap();
@@ -392,6 +475,48 @@ mod tests {
                 "pkg:npm/lodash@4.17.15",
             ]
         );
+    }
+
+    #[test]
+    fn licenses_come_from_lockfiles_and_package_docs() {
+        let t = tree();
+        let c = collect(t.path()).unwrap();
+        let by = |purl: &str| c.iter().find(|c| c.purl == purl).unwrap().license.clone();
+        assert_eq!(by("pkg:npm/lodash@4.17.15").as_deref(), Some("MIT"));
+        assert_eq!(by("pkg:deb/debian/curl@7.88.1-10").as_deref(), Some("curl"));
+        assert_eq!(by("pkg:npm/%40babel/core@7.0.0"), None);
+        let cdx: serde_json::Value =
+            serde_json::from_str(&render("cyclonedx", "app", &c).unwrap()).unwrap();
+        let lodash = cdx["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "lodash")
+            .unwrap();
+        assert_eq!(lodash["licenses"][0]["expression"], "MIT");
+        let spdx: serde_json::Value =
+            serde_json::from_str(&render("spdx", "app", &c).unwrap()).unwrap();
+        let declared: Vec<&str> = spdx["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["licenseDeclared"].as_str().unwrap())
+            .collect();
+        assert!(declared.contains(&"MIT"), "{declared:?}");
+        assert!(declared.contains(&"NOASSERTION"), "{declared:?}");
+    }
+
+    #[test]
+    fn spdx_expressions_are_told_apart() {
+        assert!(is_spdx_expression("MIT"));
+        assert!(is_spdx_expression("(MIT OR Apache-2.0) AND BSD-3-Clause"));
+        assert!(is_spdx_expression(
+            "GPL-2.0-only WITH Classpath-exception-2.0"
+        ));
+        assert!(!is_spdx_expression(
+            "GPLv2+ or MIT and the Artistic license"
+        ));
+        assert!(!is_spdx_expression(""));
     }
 
     #[test]

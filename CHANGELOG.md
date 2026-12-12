@@ -91,6 +91,11 @@ and this project adheres to
   unpacks it. The global `--catalog <dir>` flag scans against it, so a scan
   can be rerun on the same data.
 
+- License checks: set `[plugins.license] deny` and/or `allow` and scans
+  report `license-denied` and `license-not-allowed` for packages in
+  `package-lock.json`, `composer.lock`, Alpine and RPM databases and Debian
+  `copyright` files. `OR` in an expression counts as a choice. `exfil sbom`
+  includes the same licenses (CycloneDX `licenses`, SPDX `licenseDeclared`).
 - `exfil scan git+https://URL`, `git+ssh://URL` and `git+file://PATH` scan a
   git repository's history: every file at HEAD, and every other version any
   commit on a branch or tag held, at the commit that added it. Findings that

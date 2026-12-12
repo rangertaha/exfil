@@ -1313,6 +1313,7 @@ mod tests {
             source: "openssl".into(),
             source_version: "1:3.0.7-24.el9".into(),
             line: 0,
+            license: None,
         }];
         let m = s.match_os(DB, &rel, &pkgs);
         assert_eq!(m.len(), 1, "{m:?}");
@@ -1372,6 +1373,7 @@ mod tests {
             source: "bzip2".into(),
             source_version: "1.0.8-8.el9".into(),
             line: 0,
+            license: None,
         }];
         let mut m = s.match_os(DB, &rel, &pkgs);
         m.sort_by(|a, b| a.cve.cmp(&b.cve));
@@ -1416,6 +1418,7 @@ mod tests {
             source: "curl".into(),
             source_version: "7.76.1-26.el9_3.2.0.1".into(),
             line: 0,
+            license: None,
         }];
         let mut cves: Vec<String> = s
             .match_os(DB, &rel, &pkgs)

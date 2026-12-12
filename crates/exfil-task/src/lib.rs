@@ -266,6 +266,13 @@ impl Pipeline {
         })
     }
 
+    /// This pipeline plus `task`, ordered again.
+    pub fn with_task(self, task: Box<dyn FileTask>) -> Result<Self> {
+        let mut tasks = self.tasks;
+        tasks.push(task);
+        Ok(Self::new(tasks)?.with_policy(self.policy))
+    }
+
     /// Record the snippet policy this pipeline's scanners were built with.
     pub fn with_policy(mut self, policy: exfil_core::SnippetPolicy) -> Self {
         self.policy = policy;

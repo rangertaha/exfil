@@ -102,6 +102,18 @@ turned off (`npm ci --ignore-scripts`).
 A dependency comes from an unencrypted (`http://`) or otherwise untrusted
 source, where anyone on the path can swap it. Point it at an HTTPS registry.
 
+### license-denied
+
+A package's license is on your `[plugins.license] deny` list, and no choice
+in its license expression avoids it. Replace the package, or get the use
+cleared and suppress the finding with the reason.
+
+### license-not-allowed
+
+You set `[plugins.license] allow`, and no choice in this package's license
+expression is all on it. Either the license is fine and belongs on the list,
+or the package needs replacing.
+
 ## Code {#code}
 
 ### ast {#ast}

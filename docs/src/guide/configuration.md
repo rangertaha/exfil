@@ -74,6 +74,25 @@ ref = "osv://ubuntu"
 Scans never download anything; the data lives under the catalog directory in
 `osv/` and survives `exfil store clean`.
 
+## Licenses (`[plugins.license]`)
+
+Off until you set a list. Then every package whose license is recorded is
+checked: `package-lock.json`, `npm-shrinkwrap.json` and `composer.lock`
+entries, Alpine and RPM databases, and Debian's
+`usr/share/doc/<pkg>/copyright` files.
+
+```toml
+[plugins.license]
+deny = ["GPL-*", "AGPL-*", "SSPL-*"]           # license-denied, high
+allow = ["MIT", "Apache-2.0", "BSD-*", "ISC"]  # anything else: license-not-allowed
+```
+
+Patterns match license ids case-blind, and `*` matches any run of
+characters. In an expression, `OR` is a choice: `MIT OR GPL-3.0-only` passes
+a `GPL-*` deny list, since you can take it under MIT. `AND` means both apply.
+A package with no recorded license isn't reported, since there's nothing to
+check. `exfil sbom` writes the same licenses into CycloneDX and SPDX.
+
 ## Published datasets (`[datasets]`)
 
 `exfil init` and `exfil dataset update` install exfil's published, signed

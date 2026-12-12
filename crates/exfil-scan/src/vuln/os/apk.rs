@@ -31,6 +31,7 @@ pub fn parse(text: &str) -> Vec<OsPackage> {
             source: String::new(),
             source_version: String::new(),
             line: i as u32 + 1,
+            license: None,
         });
         match key {
             "P" => {
@@ -39,6 +40,7 @@ pub fn parse(text: &str) -> Vec<OsPackage> {
             }
             "V" => p.version = value.to_string(),
             "o" => p.source = value.to_string(),
+            "L" if !value.trim().is_empty() => p.license = Some(value.trim().to_string()),
             _ => {}
         }
     }

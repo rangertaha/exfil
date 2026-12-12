@@ -86,7 +86,7 @@ pub async fn build_pipeline(
     // scan never downloads anything.
     let vuln = vuln_scanner(config, ignore_unfixed);
     let rego = load_rego_policies(config);
-    let (pipeline, skipped) = exfil_scan::pipeline_with_rules(
+    let (mut pipeline, skipped) = exfil_scan::pipeline_with_rules(
         rules,
         &clamav_signatures,
         &yara_rules,
@@ -94,7 +94,27 @@ pub async fn build_pipeline(
         policy,
         vuln,
     )?;
+    let licenses = license_policy(config);
+    if !licenses.is_empty() {
+        pipeline = pipeline.with_task(Box::new(exfil_scan::ScanTask(
+            exfil_scan::license::LicenseScanner::new(licenses),
+        )))?;
+    }
     Ok(BuiltPipeline { pipeline, skipped })
+}
+
+/// `[plugins.license] allow` and `deny` from config.
+pub fn license_policy(config: Option<&Path>) -> exfil_scan::license::Policy {
+    let cfg = exfil_config::load(config).ok();
+    let list = |key: &str| {
+        cfg.as_ref()
+            .map(|c| c.plugin_strings("license", key))
+            .unwrap_or_default()
+    };
+    exfil_scan::license::Policy {
+        allow: list("allow"),
+        deny: list("deny"),
+    }
 }
 
 /// A vulnerability matcher over the local OSV indexes, as configured; `None`
@@ -579,6 +599,14 @@ async fn fingerprint_entries(config: Option<&Path>, ignore_unfixed: bool) -> Vec
     // Turning matching on (or off) changes what a lockfile's findings should
     // be, so unchanged lockfiles must be re-read either way.
     entries.push(format!("vuln:enabled={}", vuln_enabled(config)));
+    let licenses = license_policy(config);
+    if !licenses.is_empty() {
+        entries.push(format!(
+            "license:allow={};deny={}",
+            licenses.allow.join(","),
+            licenses.deny.join(",")
+        ));
+    }
     entries.push(format!(
         "vuln:ignore-unfixed={}",
         ignore_unfixed || vuln_ignore_unfixed(config)

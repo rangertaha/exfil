@@ -43,6 +43,7 @@ const TAG_NAME: u32 = 1000;
 const TAG_VERSION: u32 = 1001;
 const TAG_RELEASE: u32 = 1002;
 const TAG_EPOCH: u32 = 1003;
+const TAG_LICENSE: u32 = 1014;
 const TAG_SOURCERPM: u32 = 1044;
 const TYPE_INT32: u32 = 4;
 const TYPE_STRING: u32 = 6;
@@ -103,6 +104,7 @@ fn decode(blob: &[u8]) -> Option<Option<OsPackage>> {
         source,
         source_version: evr,
         line: 0,
+        license: string(TAG_LICENSE).filter(|l| !l.trim().is_empty()),
     }))
 }
 

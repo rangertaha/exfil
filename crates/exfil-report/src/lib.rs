@@ -309,6 +309,8 @@ const DOCUMENTED: &[&str] = &[
     "supply-chain-typosquat",
     "supply-chain-install-hook",
     "supply-chain-insecure-source",
+    "license-denied",
+    "license-not-allowed",
     "breach-email",
     "exif-gps-location",
     "exif-camera-owner",

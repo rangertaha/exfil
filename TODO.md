@@ -31,8 +31,11 @@ big into a GitHub issue.
 - [x] Watch mode: update datasets, scan, diff, and exit non-zero on new
       critical or high findings
 - [x] SBOM output, CycloneDX and SPDX
-- [ ] SBOM for image targets, and licenses in the SBOM
-- [ ] License detection with an allow/deny policy
+- [x] Licenses in the SBOM
+- [ ] SBOM for image targets
+- [x] License detection with an allow/deny policy
+- [ ] Licenses for Cargo, Go, Python and Ruby packages, which their
+      lockfiles don't record
 
 ## Ecosystems
 
