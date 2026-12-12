@@ -396,8 +396,8 @@ async fn scan_streaming(
     });
     drop(tx);
 
-        // recv() on a std channel is fine here: the senders are walker
-        // threads, not async tasks.
+    // recv() on a std channel is fine here: the senders are walker
+    // threads, not async tasks.
     let mut summary = Summary {
         ruleset_changed,
         ..Summary::default()
@@ -1768,7 +1768,7 @@ mod tests {
         paths.sort();
         assert_eq!(paths.len(), 2, "{paths:?}");
         assert!(
-            paths[0].ends_with("a/x.env") && paths[1].ends_with("b/x.env"),
+            Path::new(&paths[0]).ends_with("a/x.env") && Path::new(&paths[1]).ends_with("b/x.env"),
             "{paths:?}"
         );
 

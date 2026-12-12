@@ -209,9 +209,7 @@ fn to_json<T: Serialize>(value: &T) -> Result<String> {
 
 /// Bind a list as one JSON array param; SQL reads it with `json_each`.
 fn json_list(items: &[String]) -> Result<Value> {
-    Ok(serde_json::to_string(items)
-        .context("encode list")?
-        .into())
+    Ok(serde_json::to_string(items).context("encode list")?.into())
 }
 
 fn node(tb: &str, key: &str) -> String {
@@ -293,7 +291,13 @@ async fn clear_file_findings<C: ConnectionTrait>(c: &C, file_hash: &str) -> Resu
 async fn insert_finding<C: ConnectionTrait>(c: &C, data: String, file_hash: &str) -> Result<()> {
     let key = random_key()?;
     put(c, "finding", &key, data).await?;
-    relate(c, "in_file", &node("finding", &key), &node("file", file_hash)).await
+    relate(
+        c,
+        "in_file",
+        &node("finding", &key),
+        &node("file", file_hash),
+    )
+    .await
 }
 
 /// Store a node under the file's hash (its AST or indicators) and point the
@@ -712,15 +716,19 @@ impl Store {
     /// Path -> (size, mtime, hash) for every stored file. Lets the engine skip
     /// files whose size and mtime haven't changed.
     pub async fn file_index(&self) -> Result<HashMap<String, FileStat>> {
-        rows(&self.db, "SELECT data FROM record WHERE tb = 'file'", vec![])
-            .await
-            .context("load file index")?
-            .iter()
-            .map(|row| {
-                let f: FileStat = decode(row, 0)?;
-                Ok((f.abs.clone(), f))
-            })
-            .collect()
+        rows(
+            &self.db,
+            "SELECT data FROM record WHERE tb = 'file'",
+            vec![],
+        )
+        .await
+        .context("load file index")?
+        .iter()
+        .map(|row| {
+            let f: FileStat = decode(row, 0)?;
+            Ok((f.abs.clone(), f))
+        })
+        .collect()
     }
 
     /// Container hash -> hashes of the files extracted from it.
@@ -783,9 +791,15 @@ impl Store {
         indicators: &serde_json::Value,
     ) -> Result<()> {
         let tx = self.db.begin().await.context("begin")?;
-        attach(&tx, "has_indicators", "indicators", file_hash, to_json(indicators)?)
-            .await
-            .context("upsert indicators")?;
+        attach(
+            &tx,
+            "has_indicators",
+            "indicators",
+            file_hash,
+            to_json(indicators)?,
+        )
+        .await
+        .context("upsert indicators")?;
         tx.commit().await.context("commit")?;
         Ok(())
     }
@@ -827,8 +841,13 @@ impl Store {
                 attach(&tx, "has_indicators", "indicators", hash, to_json(ind)?).await?;
             }
             if let Some(container) = w.contained_in {
-                relate(&tx, "contained_in", &node("file", hash), &node("file", container))
-                    .await?;
+                relate(
+                    &tx,
+                    "contained_in",
+                    &node("file", hash),
+                    &node("file", container),
+                )
+                .await?;
             }
             Ok(())
         }
@@ -1412,9 +1431,13 @@ impl Store {
     pub async fn remove_plugin_setting(&self, plugin: &str, key: Option<&str>) -> Result<usize> {
         let n = match key {
             Some(k) => usize::from(
-                del(&self.db, "plugin_setting", &Self::plugin_setting_key(plugin, k)?)
-                    .await
-                    .context("remove plugin setting")?,
+                del(
+                    &self.db,
+                    "plugin_setting",
+                    &Self::plugin_setting_key(plugin, k)?,
+                )
+                .await
+                .context("remove plugin setting")?,
             ),
             None => exec(
                 &self.db,
@@ -1628,8 +1651,14 @@ impl Store {
         let mut out = Vec::new();
         for edge in EDGE_TABLES {
             for (sql, outgoing) in [
-                ("SELECT dst FROM edge WHERE rel = ? AND src = ? ORDER BY rowid", true),
-                ("SELECT src FROM edge WHERE rel = ? AND dst = ? ORDER BY rowid", false),
+                (
+                    "SELECT dst FROM edge WHERE rel = ? AND src = ? ORDER BY rowid",
+                    true,
+                ),
+                (
+                    "SELECT src FROM edge WHERE rel = ? AND dst = ? ORDER BY rowid",
+                    false,
+                ),
             ] {
                 let ids: Vec<String> = rows(&self.db, sql, vec![(*edge).into(), node_id.into()])
                     .await
@@ -1975,7 +2004,10 @@ mod tests {
         assert!(b < a * 5, "small store {a:?}/write, big store {b:?}/write");
         // Rewriting keeps one edge per file, not one per write.
         let edges = small
-            .sql_count("SELECT count(*) FROM edge WHERE rel = 'has_indicators'", &[])
+            .sql_count(
+                "SELECT count(*) FROM edge WHERE rel = 'has_indicators'",
+                &[],
+            )
             .await
             .unwrap();
         assert_eq!(edges, 20);
@@ -2764,7 +2796,10 @@ mod tests {
         let path = ep.strip_prefix("sqlite://").expect("sqlite scheme");
         assert!(Path::new(path).is_absolute(), "{ep}");
         #[cfg(unix)]
-        assert_eq!(sqlite_endpoint(Path::new("/abs/store")), "sqlite:///abs/store");
+        assert_eq!(
+            sqlite_endpoint(Path::new("/abs/store")),
+            "sqlite:///abs/store"
+        );
     }
 
     #[tokio::test]
@@ -2773,7 +2808,10 @@ mod tests {
             let cfg = DbConfig {
                 endpoint: endpoint.into(),
             };
-            let err = Store::connect(&cfg, DB_FINDINGS).await.err().expect(endpoint);
+            let err = Store::connect(&cfg, DB_FINDINGS)
+                .await
+                .err()
+                .expect(endpoint);
             assert!(err.to_string().contains("sqlite://"), "{endpoint}: {err}");
         }
     }
@@ -2800,8 +2838,14 @@ mod tests {
         )
         .await
         .unwrap();
-        store.upsert_file(&sample_meta("box", "a.zip")).await.unwrap();
-        store.upsert_file(&sample_meta("in", "a.zip!x")).await.unwrap();
+        store
+            .upsert_file(&sample_meta("box", "a.zip"))
+            .await
+            .unwrap();
+        store
+            .upsert_file(&sample_meta("in", "a.zip!x"))
+            .await
+            .unwrap();
         store.relate_contained_in("in", "box").await.unwrap();
         store
             .add_finding(&sample_match("aws-key", "a.zip!x"), "in")
@@ -2811,7 +2855,13 @@ mod tests {
         // Container, extracted file, finding and edges all gone.
         assert_eq!(store.counts().await.unwrap().0, 0);
         assert!(store.search_findings("").await.unwrap().is_empty());
-        assert_eq!(store.sql_count("SELECT count(*) FROM edge", &[]).await.unwrap(), 0);
+        assert_eq!(
+            store
+                .sql_count("SELECT count(*) FROM edge", &[])
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[tokio::test]
