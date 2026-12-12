@@ -1,14 +1,12 @@
 //! TCP banner grabbing as a [`RemoteFs`] source.
 //!
-//! [`TcpFs`] connects to one or more `host:port` targets, reads the service
-//! banner (and, if the service stays silent, sends a minimal HTTP probe to
-//! elicit one), and returns those bytes — so the normal pipeline scans service
-//! banners for secrets, version strings, bad indicators, and the like.
+//! [`TcpFs`] connects to `host:port` targets, reads the service banner
+//! (sending a minimal HTTP probe if the service stays silent), and returns
+//! those bytes for the normal pipeline to scan. The port/range sweep in
+//! [`netscan`](crate::netscan) builds on it.
 //!
-//! This is active network reconnaissance; use it only against hosts you are
-//! authorized to test. It reuses [`exfil_engine::scan_remote`]: a socket is
-//! just another place bytes come from. It is the building block the port/range
-//! scanner extends.
+//! Active network reconnaissance: use it only against hosts you are
+//! authorized to test.
 
 use std::time::Duration;
 
@@ -56,7 +54,7 @@ impl RemoteFs for TcpFs {
     }
 }
 
-/// Connect to `host:port`, read a banner, and — if the service is silent —
+/// Connect to `host:port`, read a banner, and if the service is silent,
 /// send a minimal HTTP probe and read again. Returns the banner text.
 pub async fn grab_banner(target: &str) -> Result<String> {
     let mut stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(target))

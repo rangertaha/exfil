@@ -79,7 +79,7 @@ fn config_files() -> Vec<PathBuf> {
     out
 }
 
-/// `base64(user:pass)` → `(user, pass)`.
+/// `base64(user:pass)` -> `(user, pass)`.
 fn decode_auth(auth: &str) -> Option<Credentials> {
     use base64::Engine;
     let raw = base64::engine::general_purpose::STANDARD

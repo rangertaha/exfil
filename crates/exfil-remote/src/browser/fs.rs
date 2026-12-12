@@ -387,7 +387,7 @@ impl Crawl {
             let Some(final_host) = host_of(&final_url) else {
                 continue;
             };
-            // `http://site` → `https://www.site` is how many sites start:
+            // `http://site` -> `https://www.site` is how many sites start:
             // follow the seed to where it lands, and say so.
             if visited == 1 && depth == 0 && final_host != self.origin {
                 self.notes.push(format!(

@@ -1,4 +1,4 @@
-# exfil — developer task runner.
+# exfil developer task runner.
 # Run `make` (or `make help`) to list targets.
 
 CARGO ?= cargo

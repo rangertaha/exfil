@@ -5,10 +5,9 @@
 //! scan of a tree without lockfiles never touches an index.
 //!
 //! When an index is missing or unreadable, the lockfile gets one Info finding
-//! saying so instead of silence. It is an ordinary stored finding on purpose:
-//! it survives incremental rescans of an unchanged lockfile, shows in every
-//! report, and lets the `--fail-on` gate refuse to call unchecked
-//! dependencies clean.
+//! saying so. It is an ordinary stored finding so it survives incremental
+//! rescans, shows in every report, and lets `--fail-on` refuse to call
+//! unchecked dependencies clean.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -114,8 +113,8 @@ impl VulnScanner {
         (kev, epss)
     }
 
-    /// ` — known exploited (…) — EPSS …` for what [`exploit`](Self::exploit)
-    /// found, or nothing when KEV and EPSS know none of the group's CVEs.
+    /// Snippet suffix for what [`exploit`](Self::exploit) found (KEV listing,
+    /// EPSS score), or empty when KEV and EPSS know none of the group's CVEs.
     fn exploit_note(kev: Option<&KnownExploited>, epss: Option<&EpssScore>) -> String {
         let mut note = String::new();
         if let Some(kev) = kev {

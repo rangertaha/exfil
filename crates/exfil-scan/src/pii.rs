@@ -1,20 +1,12 @@
 //! PII detection: find personally identifiable information in file content.
 //!
-//! A [`PiiScanner`] flags emails, US Social Security numbers, credit-card
-//! numbers, phone numbers, and IBANs. It is fully **offline** — plain pattern
-//! matching plus structural validation, no network, no feeds. It plugs into the
-//! same [`Scanner`](crate::Scanner) trait as the regex and IOC scanners
-//! (`Bytes → Matches`).
+//! [`PiiScanner`] flags emails, US SSNs, card numbers, phone numbers, and
+//! IBANs, offline.
 //!
-//! Two design choices keep it useful rather than noisy:
-//!
-//! - **Validation, not just patterns.** Credit-card candidates must pass the
-//!   Luhn checksum; SSNs must satisfy the SSA's structural rules (no `000`/`666`
-//!   area, etc.). A bare regex for "16 digits" would flag every order number;
-//!   the checksum cuts almost all of that.
-//! - **Masked snippets.** The finding's snippet shows a *masked* form of the
-//!   match (`j••••@••••.com`, `••••••••••••1234`), never the raw PII — so the
-//!   findings store and reports don't themselves become a PII leak.
+//! - Candidates are validated: cards by Luhn, SSNs by SSA structure rules,
+//!   IBANs by mod-97. Otherwise every 16-digit order number would match.
+//! - Snippets are masked (`j••••@••••.com`, `••••••••••••1234`) so the
+//!   findings store doesn't leak PII itself.
 
 use std::path::Path;
 
@@ -36,8 +28,8 @@ struct Pattern {
     label: &'static str,
     /// The compiled detector.
     re: Regex,
-    /// Extra structural check on the raw match (Luhn, SSA rules). `None` = the
-    /// pattern alone is sufficient.
+    /// Extra check on the raw match (Luhn, SSA rules). `None` if the pattern
+    /// is enough.
     validate: Option<fn(&str) -> bool>,
     severity: Severity,
     cwe: &'static str,
@@ -60,8 +52,7 @@ impl Default for PiiScanner {
 impl PiiScanner {
     /// Build the scanner with its built-in PII patterns.
     pub fn new() -> Self {
-        // These patterns are deliberately simple; the false-positive control is
-        // the `validate` checksum/structure pass, not regex cleverness.
+        // Simple patterns; `validate` does the false-positive filtering.
         let patterns = vec![
             Pattern {
                 rule: "pii-email",
@@ -84,7 +75,7 @@ impl PiiScanner {
             Pattern {
                 rule: "pii-credit-card",
                 label: "credit card number",
-                // 13–19 digits, optionally single-space/dash separated.
+                // 13-19 digits, optionally single-space/dash separated.
                 re: Regex::new(r"\b\d(?:[ \-]?\d){12,18}\b").unwrap(),
                 validate: Some(luhn_valid),
                 window: Some(card_window),
@@ -145,10 +136,8 @@ impl Scanner for PiiScanner {
                     path: path_str.clone(),
                     line: hit.line,
                     col: hit.col,
-                    // Masked so the finding never stores the raw PII. Card
-                    // numbers keep their own PCI-shaped rule; everything else
-                    // goes through the shared mask, so PII and credential
-                    // findings are redacted the same way.
+                    // Never store raw PII. Cards keep PCI last-four; the rest
+                    // use the shared mask.
                     snippet: match mask_card(hit.text) {
                         Some(masked) => Snippet::verbatim(format!("{}: {masked}", p.label)),
                         None => Snippet::mask_value(p.label, hit.text),
@@ -166,13 +155,9 @@ impl Scanner for PiiScanner {
     }
 }
 
-/// Mask a card-like value PCI-style — last four digits only — or `None` when
-/// `raw` is not a bare run of digits and separators.
-///
-/// This is the one masking rule PII keeps for itself: "last four" is a payments
-/// convention about card numbers, not a general property of secrets. Everything
-/// else uses [`Snippet::mask_value`], so a leaked password and a leaked email
-/// are redacted the same way.
+/// Mask a card-like value PCI-style (last four digits), or `None` when `raw`
+/// isn't just digits and separators. Everything else uses
+/// [`Snippet::mask_value`].
 fn mask_card(raw: &str) -> Option<String> {
     let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.len() < 13
@@ -185,12 +170,9 @@ fn mask_card(raw: &str) -> Option<String> {
     Some(format!("{}{}", "•".repeat(12), &digits[digits.len() - 4..]))
 }
 
-/// Luhn checksum over the digits of `raw` (ignoring spaces/dashes). Valid card
-/// numbers are 13–19 digits and satisfy Luhn.
-/// The longest run of whole digit groups inside `raw` that is a Luhn-valid
-/// card number, as a byte range: the regex is greedy, so a CVV or expiry after
-/// the card, or a reference number before it, joins the match and fails Luhn
-/// as a whole. Earliest wins among runs of equal length.
+/// Byte range of the longest run of whole digit groups in `raw` that is a
+/// Luhn-valid card number. The regex is greedy, so a CVV, expiry or reference
+/// number next to the card ends up in the match. Earliest wins on ties.
 fn card_window(raw: &str) -> Option<(usize, usize)> {
     let mut groups: Vec<(usize, usize)> = Vec::new();
     let mut start = None;
@@ -247,9 +229,8 @@ fn luhn_valid(raw: &str) -> bool {
     sum.is_multiple_of(10)
 }
 
-/// US SSA structural rules: area is not `000`/`666`/`900–999`, group is not
-/// `00`, serial is not `0000`. Cuts obvious placeholders like `123-45-6789`'s
-/// invalid cousins and sequential test data.
+/// US SSA structural rules: area not `000`/`666`/`900-999`, group not `00`,
+/// serial not `0000`.
 fn ssn_valid(raw: &str) -> bool {
     let parts: Vec<&str> = raw.split('-').collect();
     if parts.len() != 3 {
@@ -265,11 +246,10 @@ fn ssn_valid(raw: &str) -> bool {
     area != 0 && area != 666 && area < 900 && group != 0 && serial != 0
 }
 
-/// IBAN mod-97 validation (ISO 7064): move the first four chars to the end,
-/// convert letters to numbers (A=10…Z=35), and check the big number ≡ 1 mod 97.
+/// IBAN mod-97 check (ISO 7064): move the first four chars to the end, map
+/// A=10..Z=35, and check the number mod 97 == 1.
 fn iban_valid(raw: &str) -> bool {
-    // The pattern's `\d` admits any Unicode digit; an IBAN is ASCII, and only
-    // ASCII can be split at a fixed byte.
+    // `\d` admits any Unicode digit; non-ASCII can't be split at a fixed byte.
     if !raw.is_ascii() || raw.len() < 15 || raw.len() > 34 {
         return false;
     }
@@ -307,9 +287,8 @@ mod tests {
         m.iter().map(|x| x.rule.as_str()).collect()
     }
 
-    /// A card number is found when other digits sit next to it: a CVV or an
-    /// expiry after it, a reference number before it. Its column is the
-    /// card's own.
+    /// A card is found with a CVV, expiry or reference number next to it, at
+    /// the card's own column.
     #[test]
     fn a_card_next_to_other_digits_is_found() {
         for (src, col) in [
@@ -327,8 +306,7 @@ mod tests {
         }
     }
 
-    /// `\d` matches any Unicode digit; a 3-byte one across the IBAN's fourth
-    /// byte used to panic the slice that rearranges it.
+    /// A 3-byte Unicode digit across the IBAN's fourth byte used to panic.
     #[test]
     fn a_unicode_digit_in_an_iban_does_not_panic() {
         let m = scan("x GB\u{0966}1WEST12345698765432 y\n");
@@ -408,9 +386,7 @@ mod tests {
 
     #[test]
     fn validator_edge_cases() {
-        // mask_card: only a bare run of digits and separators is card-shaped,
-        // and it keeps the last four PCI-style. Everything else returns None
-        // and falls through to the shared redaction.
+        // mask_card: only digits and separators, keeps the last four.
         assert_eq!(
             mask_card("4111 1111 1111 1111").as_deref(),
             Some("••••••••••••1111")

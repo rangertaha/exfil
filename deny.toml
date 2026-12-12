@@ -1,13 +1,10 @@
-# cargo-deny configuration — supply-chain hygiene for exfil.
-# Run locally with: cargo deny check
+# cargo-deny configuration. Run locally with: cargo deny check
 # See https://embarkstudios.github.io/cargo-deny/
 
 [graph]
 all-features = true
-# Check the dependency graph exfil actually ships: the release targets in
-# .github/workflows/release.yml. Without this cargo-deny also counts crates only
-# built for other platforms (e.g. WebAssembly-only backends), which no exfil
-# binary compiles.
+# Only check the release targets in .github/workflows/release.yml, not crates
+# built for other platforms (e.g. WebAssembly-only backends).
 targets = [
   "x86_64-unknown-linux-gnu",
   "aarch64-unknown-linux-gnu",
@@ -18,9 +15,9 @@ targets = [
 
 [advisories]
 version = 2
-# RustSec advisory DB (the default source). A blocking gate in CI: a new
-# advisory fails the build until the dependency is upgraded or, when exfil is
-# provably unaffected, it is listed below with the reason.
+# RustSec advisory DB. Blocking in CI: a new advisory fails the build until
+# the dependency is upgraded or, if exfil is unaffected, listed below with the
+# reason.
 yanked = "warn"
 ignore = [
   # cookie 0.16 (via fantoccini -> webdriver 0.54, the latest) repeats private
@@ -34,9 +31,8 @@ ignore = [
 [licenses]
 version = 2
 confidence-threshold = 0.9
-# exfil is GPL-3.0-or-later, which can incorporate permissive and weak-copyleft
-# dependencies. This allow-list is the common permissive set; it is verified
-# against the actual dependency tree with `cargo deny check licenses`.
+# exfil is GPL-3.0-or-later, so permissive and weak-copyleft dependencies are
+# fine. Checked with `cargo deny check licenses`.
 allow = [
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
@@ -57,8 +53,7 @@ allow = [
 ]
 
 [bans]
-# Duplicate versions are noise, not an error, on a large tree — warn so they
-# are visible without blocking.
+# Duplicate versions are common on a large tree: warn, don't fail.
 multiple-versions = "warn"
 wildcards = "allow"
 

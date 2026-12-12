@@ -1,14 +1,10 @@
-//! Common Information Model (CIM): normalize heterogeneous findings onto one
-//! small set of standard fields, the way Splunk's CIM lets diverse sources be
-//! queried with shared field names.
+//! Common Information Model: map findings onto a few shared fields, like
+//! Splunk's CIM.
 //!
-//! Every scanner in exfil emits a [`Match`] with its own rule vocabulary
-//! (`log-auth-failure`, `taint-command-injection`, `pii-ssn`, `ioc-net`…).
-//! [`normalize`] maps each onto a [`CimEvent`] with a common **category** and
-//! **action**, plus a source address extracted from the snippet where present.
-//! Persisted as `event` nodes, these let you ask cross-source questions like
-//! "every authentication failure" or "every data exposure" regardless of which
-//! plugin produced them.
+//! [`normalize`] maps a [`Match`]'s rule id (`log-auth-failure`, `pii-ssn`,
+//! ...) to a [`CimEvent`] with a category, an action, and a source address
+//! from the snippet if there is one. Stored as `event` nodes, so queries like
+//! "every authentication failure" work across scanners.
 
 use std::sync::OnceLock;
 
@@ -136,7 +132,7 @@ mod tests {
             "Failed password for admin from 203.0.113.9 port 22",
         ));
         assert_eq!(e.src, "203.0.113.9");
-        // No IP in the snippet → empty src.
+        // No IP in the snippet -> empty src.
         assert!(normalize(&m("pii-ssn", "US SSN: •••••1234")).src.is_empty());
     }
 

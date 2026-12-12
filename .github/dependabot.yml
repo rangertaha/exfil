@@ -9,8 +9,7 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     groups:
-      # One PR for routine minor/patch bumps, to cut review noise. Major
-      # upgrades (e.g. zip, surrealdb) still come as individual PRs.
+      # Group minor/patch bumps into one PR. Major upgrades stay separate.
       cargo-minor-patch:
         update-types:
           - minor

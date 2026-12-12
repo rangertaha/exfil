@@ -1,14 +1,10 @@
 //! Photo metadata: what a picture says about who took it and where.
 //!
-//! A phone photo carries EXIF fields the person sharing it rarely means to
-//! share: GPS coordinates precise enough to find a house, the camera owner's
-//! name, and serial numbers that tie every photo from one camera together.
-//! The text scanners never see any of it, because an image is binary, so this
-//! scanner reads the EXIF block itself (JPEG, TIFF, HEIF/HEIC, PNG, WebP).
+//! Reports GPS coordinates, owner names and camera/lens serials from EXIF in
+//! JPEG, TIFF, HEIF/HEIC, PNG and WebP.
 //!
-//! Values are always masked, like the other PII findings: a location shows
-//! only to about 11 km (one decimal place), names and serials only their
-//! ends. The finding says the data is there; the file is where it is.
+//! Values are masked like other PII: locations to one decimal place (about
+//! 11 km), names and serials to their ends.
 
 use std::path::Path;
 
@@ -51,8 +47,7 @@ impl Scanner for ExifScanner {
     }
 
     fn scan(&self, path: &Path, content: &[u8]) -> Result<Vec<Match>> {
-        // A file with no EXIF block, or one that is not the image it is named
-        // as, has nothing to report: that is not a scan failure.
+        // No EXIF, or not really an image: nothing to report, not an error.
         let Ok(meta) = exif::Reader::new().read_from_container(&mut std::io::Cursor::new(content))
         else {
             return Ok(Vec::new());
@@ -129,8 +124,7 @@ fn text(meta: &exif::Exif, tag: exif::Tag) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// The photo's coordinates in signed decimal degrees, when it has a usable
-/// latitude and longitude.
+/// The photo's coordinates in signed decimal degrees, if usable.
 fn location(meta: &exif::Exif) -> Option<(f64, f64)> {
     let lat = degrees(meta, exif::Tag::GPSLatitude, exif::Tag::GPSLatitudeRef, 'S')?;
     let lon = degrees(
@@ -291,8 +285,7 @@ mod tests {
         }
     }
 
-    /// Photos are binary, so only binary-safe tasks see them: the default
-    /// pipeline must still report a located photo.
+    /// Photos are binary; the default pipeline must still report one.
     #[test]
     fn the_default_pipeline_reports_a_located_photo() {
         let out = crate::default_pipeline()

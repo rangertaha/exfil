@@ -1,12 +1,11 @@
 //! MITRE reference catalogs (enrichment data, not detection rules).
 //!
-//! These catalogs — CWE today, CVE/CPE later — are *taxonomies* used to enrich
-//! findings (annotate a bare `CWE-798` with its authoritative name and
-//! description). They never enter the scan pipeline; a downloaded copy is
+//! The CWE catalog is used to annotate a bare `CWE-798` with its name and
+//! description. It never enters the scan pipeline; a downloaded copy is
 //! stored in the catalog database and looked up offline.
 //!
-//! The parsing ([`parse_cwe`]) is a pure function over bytes so it is testable
-//! without the network; [`fetch_cwe`] is the thin download+unzip layer.
+//! [`parse_cwe`] is pure so it's testable offline; [`fetch_cwe`] downloads
+//! and unzips.
 
 use std::io::Read;
 
@@ -67,7 +66,7 @@ fn normalize_ws(s: &str) -> String {
 }
 
 /// Download the CWE catalog zip from `url`, unzip the single XML entry, and
-/// parse it. Online — this is the "pull" step; lookups afterward are offline.
+/// parse it. Lookups afterwards are offline.
 pub async fn fetch_cwe(url: &str) -> Result<Vec<CweEntry>> {
     let bytes = crate::http_client()
         .get(url)

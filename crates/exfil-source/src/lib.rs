@@ -1,16 +1,10 @@
-//! Dataset sources: where rule/IOC datasets come from. A [`Source`] fetches a
-//! [`Dataset`] for a reference (`builtin://security`, a file path, or an
-//! `https://…` URL); [`fetch`] dispatches to the source that handles the
-//! reference's scheme.
+//! Dataset sources. A [`Source`] fetches a [`Dataset`] for a reference
+//! (`builtin://security`, a file path, or an `https://…` URL); [`fetch`] picks
+//! the source by the reference's scheme.
 //!
 //! Datasets are JSON in the native [`Dataset`] shape (`{ "name", "rules": [...]
-//! }`) — the same format `datasets/*.json` and gitleaks exports already use.
-//!
-//! # Rust notes
-//!
-//! `Source::fetch` is `async` behind `#[async_trait]` (network I/O), so the
-//! trait is object-safe as `Box<dyn Source>`. The registry tries each source's
-//! [`handles`](Source::handles) in turn — the first match wins.
+//! }`), the format `datasets/*.json` and gitleaks exports use. The registry
+//! tries each source's [`handles`](Source::handles) in order; first match wins.
 
 pub mod exploit;
 pub mod feed;
@@ -96,9 +90,9 @@ impl Source for FileSource {
     }
 }
 
-/// The HTTP client every download here uses: a stalled server ends the
-/// request after a minute without a byte, rather than hanging `exfil update`
-/// forever, while a slow but live download of a large file is not cut off.
+/// The HTTP client every download here uses. A server that sends nothing for
+/// a minute fails the request instead of hanging `exfil update`; a slow but
+/// live download isn't cut off.
 pub(crate) fn http_client() -> reqwest::Client {
     client_with(std::time::Duration::from_secs(60))
 }
@@ -123,9 +117,8 @@ impl Default for HttpSource {
 }
 
 impl HttpSource {
-    /// A source whose requests fail after `read` without a byte, so a
-    /// stalled server ends the fetch instead of hanging it. A slow but live
-    /// download of a large dataset is not cut off.
+    /// A source whose requests fail after `read` with no bytes received. Slow
+    /// but live downloads aren't cut off.
     fn with_read_timeout(read: std::time::Duration) -> Self {
         Self {
             client: client_with(read),
@@ -206,8 +199,8 @@ pub async fn fetch(reference: &str) -> Result<Dataset> {
 mod tests {
     use super::*;
 
-    /// A server that accepts and then says nothing fails the fetch; it does
-    /// not hang `exfil update` forever.
+    /// A server that accepts and then says nothing fails the fetch instead of
+    /// hanging `exfil update`.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_silent_server_times_out() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

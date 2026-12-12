@@ -1,23 +1,14 @@
-//! Scan-target dispatch: turn a target *spec* — the one string a user or an
-//! agent types — into the right scan.
+//! Scan-target dispatch: turn a target spec (the string a user or an agent
+//! types) into the right scan.
 //!
-//! `exfil scan <spec>` and the MCP `scan` tool accept the same shapes, and they
-//! must resolve them identically: a spec that crawls a site from the shell has
-//! to crawl the same site for an agent. That shared resolution lives here,
-//! above the individual [`RemoteFs`](exfil_engine::RemoteFs) implementations
-//! and below both front ends.
+//! `exfil scan <spec>` and the MCP `scan` tool must resolve a spec the same
+//! way, so that lives here, above the individual
+//! [`RemoteFs`](exfil_engine::RemoteFs) implementations and below both front
+//! ends.
 //!
-//! Front ends keep their own presentation: [`run`] returns an [`Outcome`]
-//! carrying the engine [`Summary`](exfil_engine::Summary) and which kind of
-//! target produced it, so the CLI can print "crawled 12 page(s)" where the MCP
-//! server returns the same facts as tool text.
-//!
-//! # Rust notes
-//!
-//! [`Target`] is an enum with data in its variants — Rust's way of saying "one
-//! of these shapes, and the compiler will make you handle each". Parsing
-//! returns one, and [`run`] matches on it exhaustively; adding a new target
-//! kind stops both from compiling until they're updated.
+//! [`run`] returns an [`Outcome`] with the engine
+//! [`Summary`](exfil_engine::Summary) and the kind of target that produced it;
+//! each front end words its own output.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -109,9 +100,7 @@ impl Target {
     ///
     /// Only a local tree walk can be ranked or cut short: the remote sources
     /// enumerate a bounded set they have already fetched. Callers must check
-    /// this and say so, rather than accepting a `--budget` and quietly
-    /// ignoring it — a user who asked for a 10% scan and got a full one has
-    /// been misled about both the cost and the coverage.
+    /// this and say so rather than quietly ignore a `--budget`.
     pub fn honors_plan(&self) -> bool {
         matches!(self, Target::Path(_))
     }
@@ -264,10 +253,9 @@ fn pick_browser(env: Option<std::ffi::OsString>, config: Option<String>) -> Opti
 /// excluded from a local walk (so the store never scans itself) and is unused
 /// for remote targets. Progress streams over `events` when provided.
 ///
-/// `plan` (ranking model + budget) applies only to a local tree walk. The
-/// remote sources enumerate a bounded set they have already fetched — a crawl's
-/// pages, a sweep's banners — so there is nothing to rank or cut short; their
-/// equivalent knobs are the `web` plugin's `max-pages` setting and `--ports`.
+/// `plan` (ranking model + budget) applies only to a local tree walk. Remote
+/// sources have nothing to rank (a crawl's pages, a sweep's banners); their
+/// knobs are the `web` plugin's `max-pages` setting and `--ports`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     target: Target,
@@ -496,7 +484,7 @@ mod tests {
     fn only_a_local_walk_honors_a_plan() {
         assert!(Target::Path(".".into()).honors_plan());
         // Everything else enumerates a set it already fetched, so a budget or
-        // a ranking has nothing to act on — callers must report that.
+        // a ranking has nothing to act on; callers must report that.
         assert!(!Target::Processes.honors_plan());
         assert!(!Target::Tcp(vec!["h:22".into()]).honors_plan());
         assert!(!Target::Web {

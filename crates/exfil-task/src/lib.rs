@@ -1,25 +1,10 @@
-//! Task orchestration: the plugin DAG that turns one file's bytes into
-//! findings, AST, expanded archive entries, and whatever future plugins add.
+//! The per-file plugin DAG that turns a file's bytes into findings, an AST,
+//! expanded archive entries and indicators.
 //!
-//! Instead of a fixed "read then scan" sequence, plugins are [`FileTask`]s that
-//! declare the [`ArtifactKind`] they consume and the one they produce. A
-//! [`Pipeline`] topologically sorts them so every task runs after its inputs
-//! exist — the dependency edges are the orchestration, and no task ever calls
-//! another directly. Adding the tree-sitter AST scanner later is then just
-//! registering a `Bytes → Ast` task and a `Ast → Matches` task; the scheduler
-//! wires them in automatically.
-//!
-//! # Rust notes
-//!
-//! - [`Artifact`] is an `enum`: one value that is *exactly one* of several
-//!   shapes (bytes, an AST, a list of matches…). Pattern-matching on it is
-//!   exhaustive, so a new variant forces every handler to consider it.
-//! - Tasks are trait objects (`Box<dyn FileTask>`) for the same reason
-//!   scanners were — a heterogeneous, runtime-built plugin list.
-//! - The topological sort is Kahn's algorithm: repeatedly emit a task whose
-//!   inputs are all already available, until none remain. If some never
-//!   become available, that's a cycle or a missing producer — caught once at
-//!   build time, never mid-scan.
+//! Each [`FileTask`] declares the [`ArtifactKind`] it consumes and the one it
+//! produces. [`Pipeline`] sorts them so every task runs after its input
+//! exists; tasks never call each other. Cycles and missing producers are
+//! caught when the pipeline is built, not mid-scan.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -44,8 +29,8 @@ pub enum ArtifactKind {
     Matches,
 }
 
-/// A call site: the callee plus the flat facts a taint pass needs — the
-/// identifier arguments and the callees of any calls nested in the arguments.
+/// A call site: the callee, its identifier arguments, and the callees of
+/// calls nested in the arguments.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Call {
     /// Full callee text, e.g. `os.system` or `child_process.exec`.
@@ -54,8 +39,7 @@ pub struct Call {
     pub line: u32,
     /// Identifier arguments (variable names passed to the call).
     pub arg_idents: Vec<String>,
-    /// Callees of any calls nested inside the arguments (for direct-nesting,
-    /// e.g. `os.system(input())`).
+    /// Callees of calls nested in the arguments, e.g. `os.system(input())`.
     pub arg_calls: Vec<String>,
 }
 
@@ -164,20 +148,15 @@ pub trait FileTask: Send + Sync {
     /// The artifact kind this task produces.
     fn provides(&self) -> ArtifactKind;
 
-    /// Whether this task should run for `path`. Defaults to always; scanners
-    /// override to skip files they don't handle by name/extension. The engine
-    /// only ever offers actual files (real or expanded from an archive), so
-    /// tasks never need to re-check that.
+    /// Whether this task should run for `path`. Defaults to always. The
+    /// engine only offers real files (or archive entries).
     fn applies(&self, _path: &Path) -> bool {
         true
     }
 
-    /// Whether this task can meaningfully process binary (non-text) content.
-    /// Defaults to false: most tasks look for textual patterns and would
-    /// produce noise matching compression/binary artifacts. Binary-signature
-    /// scanners (YARA, ClamAV) override this to true — that's exactly the
-    /// content they're built to match. The engine only runs
-    /// non-`binary_safe` tasks on content it can confirm is text.
+    /// Whether this task handles binary content. Defaults to false, since
+    /// text-pattern tasks only produce noise on binary data. YARA and ClamAV
+    /// return true. Other tasks only run on content confirmed to be text.
     fn binary_safe(&self) -> bool {
         false
     }
@@ -194,10 +173,10 @@ pub trait FileTask: Send + Sync {
 pub struct Pipeline {
     tasks: Vec<Box<dyn FileTask>>,
     /// Per task (same order as `tasks`): time spent in `run` and calls.
-    /// Atomics, because files are processed on several threads at once.
+    /// Atomic because files are scanned on several threads.
     stats: Vec<TaskStat>,
-    /// The snippet policy the pipeline's scanners were built with, so what
-    /// persists their findings can record whether snippets were redacted.
+    /// The snippet policy the scanners were built with, recorded with their
+    /// findings.
     policy: exfil_core::SnippetPolicy,
 }
 
@@ -237,18 +216,15 @@ pub struct FileArtifacts {
     pub ast: Option<Ast>,
     /// Observables extracted from this file, if an extractor produced any.
     pub indicators: Option<Indicators>,
-    /// The tasks that failed on this file, each naming the task and the file.
-    /// A failed task contributes nothing; every other task still ran, so what
-    /// they found is kept.
+    /// Tasks that failed on this file. Other tasks' results are kept.
     pub errors: Vec<anyhow::Error>,
 }
 
 impl Pipeline {
     /// Order `tasks` so each runs after the task(s) producing what it needs.
     ///
-    /// `Bytes` is always available (the engine seeds it). A task whose input is
-    /// never produced, or a set of tasks that depend on each other cyclically,
-    /// is a configuration error and returns `Err` here — before any scanning.
+    /// `Bytes` is always available. A task whose input is never produced, or
+    /// a cycle, is an `Err` here, before any scanning.
     pub fn new(tasks: Vec<Box<dyn FileTask>>) -> Result<Self> {
         let ordered = toposort(tasks)?;
         let stats = ordered.iter().map(|_| TaskStat::default()).collect();
@@ -299,9 +275,8 @@ impl Pipeline {
         self.run_file_inner(path, bytes, false)
     }
 
-    /// Like [`run_file`](Self::run_file), but only runs tasks that declare
-    /// themselves [`FileTask::binary_safe`] — for content already known to be
-    /// binary, where a text-oriented task would just produce noise.
+    /// Like [`run_file`](Self::run_file), but only runs
+    /// [`FileTask::binary_safe`] tasks, for content known to be binary.
     pub fn run_file_binary_only(&self, path: &Path, bytes: Vec<u8>) -> Result<FileArtifacts> {
         self.run_file_inner(path, bytes, true)
     }
@@ -360,18 +335,16 @@ impl Pipeline {
                 Artifact::Matches(mut m) => out.matches.append(&mut m),
                 Artifact::Files(mut f) => {
                     out.expanded.append(&mut f);
-                    // Keep it available too, in case a later task consumes Files.
                     available.insert(ArtifactKind::Files, Artifact::Files(Vec::new()));
                 }
                 Artifact::Ast(ast) => {
-                    // Surface the AST for persistence, and keep it available for
-                    // downstream Ast → Matches tasks.
+                    // Persisted, and also an input for Ast -> Matches tasks.
                     out.ast = Some(ast.clone());
                     available.insert(ArtifactKind::Ast, Artifact::Ast(ast));
                 }
                 Artifact::Indicators(ind) => {
-                    // Surface for persistence, and keep available for downstream
-                    // Indicators → Matches checkers (DNS/whois/IOC/leak).
+                    // Persisted, and also an input for the DNS/whois/IOC/leak
+                    // checkers.
                     out.indicators = Some(ind.clone());
                     available.insert(ArtifactKind::Indicators, Artifact::Indicators(ind));
                 }
@@ -384,16 +357,14 @@ impl Pipeline {
     }
 }
 
-/// Kahn's-algorithm topological sort of tasks by their `needs → provides`
-/// edges. Returns tasks in an order where every task's input kind is either
-/// `Bytes` or produced by an earlier task.
+/// Kahn's algorithm over `needs -> provides`: every task's input is `Bytes`
+/// or produced by an earlier task.
 fn toposort(mut tasks: Vec<Box<dyn FileTask>>) -> Result<Vec<Box<dyn FileTask>>> {
-    // Kinds available to consume: Bytes is seeded; others appear as tasks emit.
+    // Bytes is seeded; other kinds appear as tasks are placed.
     let mut available = vec![ArtifactKind::Bytes];
     let mut ordered: Vec<Box<dyn FileTask>> = Vec::with_capacity(tasks.len());
 
     while !tasks.is_empty() {
-        // Find a task whose input is already available.
         let ready = tasks.iter().position(|t| available.contains(&t.needs()));
         let Some(idx) = ready else {
             let stuck: Vec<&str> = tasks.iter().map(|t| t.name()).collect();
@@ -576,7 +547,7 @@ mod tests {
         ])
         .unwrap();
         let out = pipeline.run_file(Path::new("f"), b"data".to_vec()).unwrap();
-        // Two match-producing tasks (regex + taint) → two matches.
+        // Two match-producing tasks (regex + taint), two matches.
         assert_eq!(out.matches.len(), 2);
         let rules: Vec<&str> = out.matches.iter().map(|m| m.rule.as_str()).collect();
         assert!(

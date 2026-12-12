@@ -1,17 +1,12 @@
 //! ClamAV-style malware signature matching, pure Rust.
 //!
-//! Parses a practical subset of ClamAV's signature formats and matches files
-//! against them — no libclamav, no C, so the single-binary story holds:
+//! Supports a subset of ClamAV's formats, without libclamav:
 //!
-//! - **Hash signatures** (`.hdb` MD5, `.hsb` SHA) — one per line as
-//!   `hash:size:name`. A file matches when its digest equals `hash` and its
-//!   size equals `size` (or `size` is `*`).
-//! - **Body signatures** (`.ndb`) — `name:target:offset:hexsig`. Only literal
-//!   hex signatures are supported; ones using ClamAV wildcards (`*`, `?`,
-//!   `{n}`, `(a|b)`) are skipped and counted, because faithfully evaluating the
-//!   ClamAV pattern language is out of scope. Literal signatures are matched as
-//!   raw bytes with Aho–Corasick (so they work on binary files, unlike a text
-//!   regex).
+//! - Hash signatures (`.hdb` MD5, `.hsb` SHA): `hash:size:name`. Matches when
+//!   the digest equals `hash` and the size equals `size` (or `size` is `*`).
+//! - Body signatures (`.ndb`): `name:target:offset:hexsig`. Literal hex only,
+//!   matched as raw bytes with Aho-Corasick. Signatures with ClamAV wildcards
+//!   (`*`, `?`, `{n}`, `(a|b)`) are skipped and counted.
 //!
 //! Signatures are loaded from files listed under `[plugins.clamav]` in config.
 
@@ -37,14 +32,14 @@ enum HashKind {
 
 /// Matches files against ClamAV hash and literal-body signatures.
 pub struct ClamavScanner {
-    /// (kind, lowercase hex) → signature.
+    /// (kind, lowercase hex) -> signature.
     hashes: HashMap<(HashKind, String), HashSig>,
     /// Which hash kinds are present (compute only those digests).
     kinds: Vec<HashKind>,
-    /// Every size a hash signature names, or `None` when one matches any
-    /// size: a file of another size cannot match, so it is not hashed.
+    /// Sizes named by hash signatures, or `None` if one matches any size.
+    /// Files of other sizes are not hashed.
     sizes: Option<std::collections::HashSet<u64>>,
-    /// Aho–Corasick automaton over literal body signatures, if any.
+    /// Aho-Corasick automaton over literal body signatures, if any.
     body: Option<AhoCorasick>,
     /// Malware names parallel to the body automaton's patterns.
     body_names: Vec<String>,
@@ -114,8 +109,7 @@ impl ClamavScanner {
         self.len() == 0
     }
 
-    /// Whether a file of `len` bytes could match a hash signature, and so is
-    /// worth hashing at all.
+    /// Whether a file of `len` bytes could match a hash signature.
     fn needs_digest(&self, len: u64) -> bool {
         !self.kinds.is_empty() && self.sizes.as_ref().is_none_or(|s| s.contains(&len))
     }
@@ -177,8 +171,8 @@ impl crate::Scanner for ClamavScanner {
         // Literal body signatures.
         if let Some(ac) = &self.body {
             let mut seen = std::collections::HashSet::new();
-            // Overlapping: a short signature must not hide a longer one that
-            // shares its bytes (a bare `MZ` and a specific PE stub).
+            // Overlapping, so a short sig (`MZ`) can't hide a longer one
+            // (a specific PE stub).
             for m in ac.find_overlapping_iter(content) {
                 if seen.insert(m.pattern().as_usize()) {
                     matches.push(finding(&self.body_names[m.pattern()], "body"));
@@ -204,9 +198,8 @@ enum Parsed {
 
 /// Parse one signature line's colon-split fields.
 fn parse_line(fields: &[&str]) -> Option<Parsed> {
-    // Hash: `hash:size:name`, optionally followed by a functionality level
-    // (`hash:*:name:73`); field0 is md5/sha256 hex. A body signature's field0
-    // is a name, so the hex test is what tells them apart.
+    // Hash: `hash:size:name[:flevel]`, field0 is hex. A body signature's
+    // field0 is a name, so the hex test tells them apart.
     if fields.len() >= 3 && matches!(fields[0].len(), 32 | 64) && is_hex(fields[0]) {
         let hex = fields[0].to_ascii_lowercase();
         let kind = match hex.len() {
@@ -237,7 +230,7 @@ fn parse_body(fields: &[&str]) -> Option<Parsed> {
     }
     let name = fields[0].to_string();
     let hexsig = fields[3];
-    // Wildcarded signatures use ClamAV's pattern language — skip them.
+    // Wildcarded signatures use ClamAV's pattern language: skip them.
     if hexsig.contains(['*', '?', '{', '}', '(', ')', '[', ']', '!']) {
         return None;
     }
@@ -262,9 +255,8 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    /// Hash signatures carry the file size, so a file of a size none of them
-    /// has is never hashed; a signature with a wildcard size (`*`) needs
-    /// every file hashed.
+    /// Files of a size no signature names are not hashed, unless some
+    /// signature has size `*`.
     #[test]
     fn only_files_of_a_signature_size_are_hashed() {
         let md5 = "44d88612fea8a8f36de82e1278abb02f";
@@ -295,9 +287,8 @@ mod tests {
     }
     use crate::Scanner;
 
-    /// Real hash databases add a fourth "functionality level" field
-    /// (`hash:*:name:73`). It must parse as a hash signature, not as a body
-    /// signature whose hex `73` matches every file holding an `s`.
+    /// `hash:*:name:73` (with a functionality level) is a hash signature, not
+    /// a body signature whose hex `73` matches every `s`.
     #[test]
     fn a_hash_line_with_a_functionality_level_is_a_hash() {
         let content = b"totally malicious";
@@ -330,7 +321,7 @@ mod tests {
     fn hash_signature_respects_size_gate() {
         let content = b"payload";
         let md5 = ClamavScanner::digest(HashKind::Md5, content);
-        // Wrong size → no match even though the hash matches.
+        // Wrong size: no match even though the hash matches.
         let (scanner, _) = ClamavScanner::from_signatures(&format!("{md5}:999:Bad"));
         assert!(scanner.scan(Path::new("f"), content).unwrap().is_empty());
         // Size `*` matches any size.

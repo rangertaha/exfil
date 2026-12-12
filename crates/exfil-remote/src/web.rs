@@ -1,14 +1,11 @@
 //! Web crawling as a [`RemoteFs`] source.
 //!
-//! [`WebFs`] crawls a website starting from a seed URL — following same-origin
-//! links breadth-first up to a page and depth cap — and caches each page body.
-//! Presented as a [`RemoteFs`], the crawled pages flow through the normal
-//! pipeline: the secret scanner finds leaked keys in HTML/JS, the PII scanner
-//! finds exposed data, and the indicator/IOC checkers find bad domains and IPs.
+//! [`WebFs`] crawls a site breadth-first from a seed URL, following
+//! same-origin links up to a page and depth cap, and caches each page body
+//! for the normal pipeline to scan.
 //!
-//! Crawling is bounded (page count, depth, same host only) and best-effort:
-//! fetch failures skip a page rather than abort. It is online; only crawl sites
-//! you are authorized to. `robots.txt` is not yet honored (a documented gap).
+//! Best-effort: a fetch failure skips the page. Online; only crawl sites you
+//! are authorized to. `robots.txt` is not honored yet.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
@@ -19,13 +16,8 @@ use async_trait::async_trait;
 use exfil_engine::RemoteFs;
 use regex::Regex;
 
-/// The crawl's bounds, published as settings rather than carried as flags on
-/// `scan`.
-///
-/// They only ever applied to an `http(s)://` target, so as flags they cluttered
-/// every other kind of scan with options that could not affect it. As settings
-/// they live with the plugin they configure and are discoverable through
-/// `exfil plugin get web`.
+/// The crawl's bounds, published as plugin settings (`exfil plugin get web`)
+/// rather than `scan` flags, since they only apply to `http(s)://` targets.
 pub const PLUGIN_SCHEMA: exfil_config::PluginSchema = exfil_config::PluginSchema {
     name: "web",
     fields: &[
@@ -66,7 +58,7 @@ const MAX_PAGE_BYTES: u64 = 8 << 20;
 /// Default cap on pages fetched in one crawl.
 const DEFAULT_MAX_PAGES: usize = 64;
 
-/// A crawled site: a map of URL → page body, plus the origin host tag.
+/// A crawled site: a map of URL -> page body, plus the origin host tag.
 pub struct WebFs {
     host: String,
     pages: HashMap<String, Vec<u8>>,
@@ -101,7 +93,7 @@ impl WebFs {
             let Ok(Some((url, body))) = fetch(&client, &url).await else {
                 continue; // skip unreachable and oversized pages
             };
-            // A seed that redirects (http → https, apex → www) names the site
+            // A seed that redirects (http -> https, apex -> www) names the site
             // by where it landed; any other page that lands off the site is
             // not the site's.
             let landed = host_of(&url);

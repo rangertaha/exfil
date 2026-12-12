@@ -1,30 +1,20 @@
-//! How a fitted scorer is written down, so more than one kind can be.
+//! How a fitted scorer is stored.
 //!
-//! A model in the catalog used to be a bare [`PathModel`] — the JSON *was* the
-//! struct, which works exactly as long as there is one kind of model. Now that
-//! [`PathScorer`] has two implementations, a stored model has to say which one
-//! it is, or loading it is a guess.
-//!
-//! So the stored form is tagged:
+//! The stored form is tagged with the kind of scorer:
 //!
 //! ```json
 //! { "kind": "path-hmm",  "vocab": {…}, "positive": {…}, … }
 //! { "kind": "dir-prior", "rate": {…}, "base": 0.11, … }
 //! ```
 //!
-//! The tag is the same string [`PathScorer::name`] returns, so what a model
-//! calls itself and what it is stored as cannot drift apart.
+//! The tag is the string [`PathScorer::name`] returns, so the two can't drift.
 //!
-//! # Reading what was written before the tag existed
+//! # Untagged models
 //!
-//! Deserialization accepts an untagged document and reads it as a `path-hmm`,
-//! because that is what every model written before this change is. A user's
-//! trained model keeps working across the upgrade with no migration step, and
-//! is re-written in tagged form the next time they train.
-//!
-//! That fallback is declarative — a `#[serde(untagged)]` shim that tries the
-//! tagged form first — so this crate describes the *format* without depending
-//! on any particular encoding of it. Whoever persists a model chooses that.
+//! Older models were a bare [`PathModel`](crate::PathModel) with no tag. Those are still read
+//! as `path-hmm` (via a `#[serde(untagged)]` shim that tries the tagged form
+//! first) and get rewritten tagged on the next train. This crate defines the
+//! format, not the encoding; whoever persists a model picks that.
 
 use serde::{Deserialize, Serialize};
 
@@ -90,14 +80,8 @@ impl std::fmt::Display for ScorerKind {
 
 /// A fitted scorer in the shape it is stored and loaded in.
 ///
-/// # Rust notes
-///
-/// `#[serde(tag = "kind")]` is an *internally tagged* enum: the discriminant
-/// becomes one more field alongside the variant's own, rather than wrapping it
-/// in another object. That keeps the stored document flat — and keeps an old
-/// untagged document one missing field away from a valid new one, which is
-/// what makes the fallback in [`from_value`](Self::from_value) a two-line
-/// affair instead of a migration.
+/// Internally tagged (`#[serde(tag = "kind")]`), so the document stays flat
+/// and an old untagged one is just missing the `kind` field.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum StoredScorer {
@@ -108,11 +92,8 @@ pub enum StoredScorer {
 }
 
 impl StoredScorer {
-    /// Fit `kind` to `(path, produced_a_finding)` pairs.
-    ///
-    /// Both kinds take the same corpus and record the same ruleset fingerprint,
-    /// because both are labelled by what the rules happened to fire on — a
-    /// model of either kind stops describing the tree the moment that changes.
+    /// Fit `kind` to `(path, produced_a_finding)` pairs. Both kinds record the
+    /// ruleset fingerprint, since both are labelled by what the rules fired on.
     pub fn fit(kind: ScorerKind, samples: &[(String, bool)], cfg: &TrainConfig) -> Self {
         match kind {
             ScorerKind::PathHmm => StoredScorer::PathHmm(train(samples, cfg)),
@@ -159,15 +140,9 @@ impl<'de> Deserialize<'de> for StoredScorer {
     /// Accepts the tagged form, or an untagged document as the one kind that
     /// existed before the tag did.
     ///
-    /// # Rust notes
-    ///
-    /// `#[serde(untagged)]` buffers the input and tries each variant in order,
-    /// which is what lets the fallback be a declaration rather than a
-    /// hand-written retry — and keeps it working for any self-describing
-    /// format, not just JSON. `Tagged` mirrors [`StoredScorer`]'s variants
-    /// because a type cannot both derive `Deserialize` and hand-write it; the
-    /// mirror is the price of the custom impl, and the `From` below is what
-    /// keeps the two from drifting silently.
+    /// `Tagged` mirrors [`StoredScorer`]'s variants because a type can't both
+    /// derive `Deserialize` and implement it by hand; the `From` below keeps them
+    /// in sync.
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(tag = "kind", rename_all = "kebab-case")]
@@ -230,7 +205,7 @@ mod tests {
 
     #[test]
     fn an_untagged_document_still_loads_as_the_kind_it_was() {
-        // Exactly what a pre-tag catalog holds: a bare PathModel.
+        // What a pre-tag catalog holds: a bare PathModel.
         let model = train(&corpus(), &TrainConfig::default());
         let legacy = serde_json::to_value(&model).unwrap();
         assert!(legacy.get("kind").is_none(), "the old form has no tag");

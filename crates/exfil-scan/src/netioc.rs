@@ -1,14 +1,12 @@
 //! Network IOC matching: flag files that reference known-bad domains, IPs, or
 //! URLs from a threat feed.
 //!
-//! Where [`HashIocScanner`](crate::ioc) matches a *file's* hash, this checker
-//! matches the *observables inside* a file — so it is an `Indicators → Matches`
-//! task consuming the [`IndicatorExtractor`](crate::indicator)'s output. Feeds
-//! provide indicators as [`Rule`]s whose pattern is `domain:<host>`,
-//! `ip:<addr>`, or `url:<url>`; everything else is left to the other scanners.
+//! An `Indicators -> Matches` task over the
+//! [`IndicatorExtractor`](crate::indicator)'s output. Feed entries are
+//! [`Rule`]s with pattern `domain:<host>`, `ip:<addr>`, or `url:<url>`.
 //!
-//! Offline once a feed is pulled: matching is a set lookup. Domain IOCs also
-//! match subdomains (`evil.com` matches `login.evil.com`), the way feeds intend.
+//! Offline set lookups. Domain IOCs also match subdomains (`evil.com` matches
+//! `login.evil.com`).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -17,9 +15,8 @@ use anyhow::Result;
 use exfil_core::{Match, Rule, Severity, Snippet};
 use exfil_task::{Artifact, ArtifactKind, FileTask, Indicators};
 
-/// Parse a rule pattern as a network IOC: `domain:<host>`, `ip:<addr>`, or
-/// `url:<url>`. Shared with the regex scanner, which skips these (they are not
-/// content regexes). Values are lowercased for domains/IPs.
+/// Parse a `domain:<host>`, `ip:<addr>`, or `url:<url>` pattern. Domains and
+/// IPs are lowercased. The regex scanner uses it to skip these.
 pub fn is_network_ioc(pattern: &str) -> Option<(&'static str, String)> {
     let (scheme, value) = pattern.split_once(':')?;
     let value = value.trim();
@@ -83,13 +80,12 @@ impl NetworkIocScanner {
         self.domains.is_empty() && self.ips.is_empty() && self.urls.is_empty()
     }
 
-    /// The domain IOC matching `host` — exact, or a parent domain of it (so
-    /// `evil.com` matches `a.b.evil.com`).
+    /// The domain IOC matching `host` or one of its parent domains.
     fn domain_hit(&self, host: &str) -> Option<&IocMeta> {
         if let Some(m) = self.domains.get(host) {
             return Some(m);
         }
-        // Walk parent domains: a.b.evil.com → b.evil.com → evil.com.
+        // a.b.evil.com -> b.evil.com -> evil.com
         let mut rest = host;
         while let Some((_, parent)) = rest.split_once('.') {
             if let Some(m) = self.domains.get(parent) {

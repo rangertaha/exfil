@@ -1,41 +1,27 @@
 //! Structural analysis: parse source with tree-sitter and reason over its
 //! syntax tree instead of raw text.
 //!
-//! Two tasks make the DAG's `Bytes → Ast → Matches` chain concrete:
+//! The `Bytes -> Ast -> Matches` chain:
 //!
-//! - [`AstExtractor`] (`Bytes → Ast`) parses a supported source file and pulls
-//!   out its call sites and function definitions as [`Symbol`]s.
-//! - [`DangerousCallScanner`] (`Ast → Matches`) flags calls to dangerous sinks
-//!   (`eval`, `os.system`, `child_process.exec`, …) — a text regex can't tell a
-//!   real call from the same word in a comment or string, but the parse tree
-//!   can.
+//! - [`AstExtractor`] (`Bytes -> Ast`) parses a source file into call sites
+//!   and function definitions ([`Symbol`]s).
+//! - [`DangerousCallScanner`] (`Ast -> Matches`) flags calls to dangerous
+//!   sinks (`eval`, `os.system`, `child_process.exec`, ...), ignoring the same
+//!   words in comments and strings.
 //!
-//! The [`Pipeline`](exfil_task::Pipeline) schedules the extractor before the
-//! scanner automatically, purely from their declared artifact kinds — nobody
-//! wires them together by hand.
+//! The [`Pipeline`](exfil_task::Pipeline) orders them by artifact kind.
 //!
-//! Languages today: Python, JavaScript, TypeScript, C#, Rust, Go, C, C++, Java,
+//! Languages: Python, JavaScript, TypeScript, C#, Rust, Go, C, C++, Java,
 //! Ruby, Dart, Bash, Lua, PowerShell, Swift, Kotlin, and Groovy (including
-//! `Jenkinsfile`s). Adding one is a single [`LangSpec`] entry (a grammar plus
-//! the node-kind and field names its calls, functions, and assignments use).
+//! `Jenkinsfile`s). Adding one is a `LangSpec` entry.
 //!
-//! Two tiers of support fall out of how a grammar shapes its syntax tree:
+//! - Calls + taint: Python, JS/TS, C#, Rust, Go, C, C++, Java, Ruby, Dart.
+//! - Calls only (empty `assign_kinds`): Bash, Lua, PowerShell, Swift, Kotlin,
+//!   Groovy. Their trees lack a named argument list or identifier assignment
+//!   target, so sinks are matched by callee name only.
 //!
-//! - **Calls + taint** (Python, JS/TS, C#, Rust, Go, C, C++, Java, Ruby, Dart)
-//!   — their call nodes carry an argument-list node and their assignments name
-//!   an identifier target, so data flow can be followed.
-//! - **Calls only** (Bash, Lua, PowerShell, Swift, Kotlin, Groovy) — their call
-//!   or assignment nodes lack the named argument-list / identifier-target shape
-//!   taint needs (Swift/Kotlin place the callee positionally; Bash/PowerShell
-//!   `command` nodes have no argument-list node). They get dangerous-call
-//!   detection by callee name (`eval`, `Invoke-Expression`, `ProcessBuilder`,
-//!   `evaluate`) but no taint propagation — `assign_kinds` are empty. A
-//!   deliberate false-negative: better silent than noisy.
-//!
-//! Config/markup formats (JSON, YAML, HTML, XML, HCL/Terraform, Dockerfile)
-//! have no call-expression sinks, so this scanner does not model them — their
-//! risks (hardcoded secrets, insecure directives) are the regex/secret and
-//! supply-chain scanners' domain. VB/VBScript have no maintained grammar.
+//! Config formats (JSON, YAML, HCL, Dockerfile, ...) have no call sinks and
+//! aren't modeled here. VB/VBScript have no maintained grammar.
 
 use std::path::Path;
 
@@ -173,11 +159,8 @@ fn specs() -> &'static [LangSpec] {
             func_kind: "method_declaration",
             assign_kinds: &["assignment_expression", "variable_declarator"],
         },
-        // Shell/scripting languages whose call node isn't C-family. Bash's
-        // `command` and PowerShell's `command` carry no argument-list node and
-        // no identifier-typed assignment target, so they get dangerous-call
-        // detection (by callee name) but no taint propagation — hence empty
-        // `assign_kinds`.
+        // Bash and PowerShell `command` nodes have no argument list or
+        // identifier assignment target: calls only, empty `assign_kinds`.
         LangSpec {
             lang: "bash",
             extensions: &["sh", "bash"],
@@ -221,9 +204,9 @@ fn specs() -> &'static [LangSpec] {
             func_kind: "method",
             assign_kinds: &["assignment"],
         },
-        // Dart: C-family call shape (`function`/`arguments`); its function name
-        // sits on `function_signature`, and `var x = e` is an
-        // `initialized_variable_definition` (name/value) — so taint works.
+        // Dart: C-family call fields; the function name is on
+        // `function_signature`, and `var x = e` is an
+        // `initialized_variable_definition` (name/value).
         LangSpec {
             lang: "dart",
             extensions: &["dart"],
@@ -234,10 +217,8 @@ fn specs() -> &'static [LangSpec] {
             func_kind: "function_signature",
             assign_kinds: &["initialized_variable_definition"],
         },
-        // Swift and Kotlin `call_expression`s place the callee positionally (no
-        // field) and nest arguments outside an `arguments` field, so they are
-        // calls-only (empty `assign_kinds`); `callee_node`'s first-named-child
-        // fallback recovers the callee text.
+        // Swift and Kotlin put the callee positionally and have no `arguments`
+        // field: calls only. `callee_node` falls back to the first named child.
         LangSpec {
             lang: "swift",
             extensions: &["swift"],
@@ -258,10 +239,8 @@ fn specs() -> &'static [LangSpec] {
             func_kind: "function_declaration",
             assign_kinds: &[],
         },
-        // Groovy (Jenkins pipelines): two call forms — `method_invocation` for
-        // `sh(x)` and `juxt_function_call` for the paren-less `sh 'x'`, the
-        // common Jenkinsfile style. Selected by extension or the `Jenkinsfile`
-        // filename (see `spec_for`).
+        // Groovy: `method_invocation` for `sh(x)` and `juxt_function_call` for
+        // paren-less `sh 'x'`. Also selected by the `Jenkinsfile` name.
         LangSpec {
             lang: "groovy",
             extensions: &["groovy", "gradle", "jenkinsfile"],
@@ -275,8 +254,7 @@ fn specs() -> &'static [LangSpec] {
     ]
 }
 
-/// The language spec for a path, by file extension — or by filename for the
-/// extension-less `Jenkinsfile` (a Groovy pipeline).
+/// The language spec for a path, by extension (or the `Jenkinsfile` name).
 pub(crate) fn spec_for(path: &Path) -> Option<&'static LangSpec> {
     if let Some(name) = exfil_core::leaf_name(path) {
         if name.eq_ignore_ascii_case("Jenkinsfile") {
@@ -307,10 +285,8 @@ pub(crate) fn parse(spec: &LangSpec, content: &[u8]) -> Ast {
     ast
 }
 
-/// How deep the recursive walks below descend. Real source nests a few dozen
-/// levels; a generated or hostile file nesting deeper would otherwise
-/// overflow the stack, which aborts the process rather than failing one file.
-/// What lies past it is left out of the facts.
+/// Max depth for the recursive walks. Deeper nesting is ignored; a stack
+/// overflow would abort the whole process.
 const MAX_DEPTH: usize = 400;
 
 /// Parses supported source files into an [`Ast`] of symbols, calls, and
@@ -330,9 +306,8 @@ fn assignment_parts<'a>(node: Node<'a>) -> Option<(Node<'a>, Node<'a>)> {
     let rhs = node
         .child_by_field_name("right")
         .or_else(|| node.child_by_field_name("value"))
-        // Positional fallback: some declarators (C#'s `var x = expr`) carry the
-        // initializer as an unnamed child, not a `value`/`right` field. Use the
-        // last named child that isn't the target itself.
+        // Some declarators (C#'s `var x = expr`) have the initializer as an
+        // unnamed child: use the last named child that isn't the target.
         .or_else(|| {
             let mut cursor = node.walk();
             node.named_children(&mut cursor)
@@ -342,11 +317,9 @@ fn assignment_parts<'a>(node: Node<'a>) -> Option<(Node<'a>, Node<'a>)> {
     Some((target, rhs))
 }
 
-/// Collect, within `node`'s subtree: plain identifier names into `idents`, and
-/// into `calls` both nested-call callees and attribute/member accesses (e.g.
-/// `process.argv`, `request.args`). Member accesses matter because most taint
-/// sources are member reads, not calls, so treating them as source-check
-/// candidates lets `process.argv[2]` be recognized as untrusted.
+/// Collect identifiers in `node`'s subtree into `idents`, and callees plus
+/// member accesses (`process.argv`, `request.args`) into `calls`. Most taint
+/// sources are member reads, not calls.
 fn collect_facts(
     node: Node,
     src: &[u8],
@@ -365,11 +338,8 @@ fn collect_facts(
                 idents.push(t.to_string());
             }
         }
-        // Member/path access — `a.b.c` (Python `attribute`, JS
-        // `member_expression`, Go `selector_expression`) and `a::b::c` (Rust
-        // `scoped_identifier`/`field_expression`). Treated as source-check
-        // candidates so member-read sources (os.Args, r.FormValue, env::var)
-        // are recognized.
+        // Member/path access (`a.b.c`, `a::b::c`), checked as sources so
+        // os.Args, r.FormValue, env::var are found.
         "attribute"
         | "member_expression"
         | "selector_expression"
@@ -399,17 +369,15 @@ fn collect_facts(
     }
 }
 
-/// The callee node of a call: the `fn_field` child if the grammar names it,
-/// else the first named child. Swift and Kotlin `call_expression`s put the
-/// callee positionally (no field), so the fallback covers them.
+/// The callee node of a call: the `fn_field` child, else the first named
+/// child (Swift, Kotlin).
 fn callee_node<'a>(call: Node<'a>, fn_field: &str) -> Option<Node<'a>> {
     call.child_by_field_name(fn_field)
         .or_else(|| call.named_child(0))
 }
 
 /// The name of `node` if it is an identifier, else the first identifier in its
-/// subtree — so a wrapped assignment target (Go `expression_list`, a pattern)
-/// still yields a variable name.
+/// subtree (Go `expression_list`, patterns).
 fn first_identifier(node: Node, src: &[u8], depth: usize) -> Option<String> {
     if depth > MAX_DEPTH {
         return None;
@@ -426,9 +394,8 @@ fn first_identifier(node: Node, src: &[u8], depth: usize) -> Option<String> {
     None
 }
 
-/// Depth-first walk collecting symbols, call facts, and assignment facts. A
-/// call's name is the full callee text (`os.system`, `child_process.exec`), so
-/// dotted sinks are recognizable downstream.
+/// Depth-first walk collecting symbols, calls, and assignments. Call names are
+/// the full callee text (`os.system`).
 fn walk(node: Node, src: &[u8], spec: &LangSpec, ast: &mut Ast, depth: usize) {
     if depth > MAX_DEPTH {
         return;
@@ -550,8 +517,8 @@ fn sink_for(name: &str) -> Option<Sink> {
         cwe,
         what,
     };
-    // Cross-language command-execution sinks (Rust/Go/C#), matched on the full
-    // callee text before the generic last-component arms below.
+    // Rust/Go/C# exec sinks, matched on the full callee before the generic
+    // last-component arms.
     if name.contains("Command::new") || name.contains("process::Command") {
         return Some(sink(
             "ast-process-command",
@@ -576,8 +543,7 @@ fn sink_for(name: &str) -> Option<Sink> {
             "Process.Start execution",
         ));
     }
-    // C/C++ process execution: popen and the exec* family. Lua's `io.popen`
-    // lands here too — the call is equally dangerous.
+    // C/C++ popen and exec*. Lua's `io.popen` lands here too.
     if last == "popen" || last.starts_with("execl") || last.starts_with("execv") {
         return Some(sink(
             "ast-c-exec",
@@ -586,10 +552,8 @@ fn sink_for(name: &str) -> Option<Sink> {
             "popen/exec process execution",
         ));
     }
-    // Scripting-language sinks. PowerShell's `Invoke-Expression` (alias `iex`)
-    // evaluates a string as code; Lua's `os.execute` shells out and
-    // `loadstring` compiles a string. Bash's `eval` falls through to the
-    // generic `eval` arm below.
+    // PowerShell `Invoke-Expression`/`iex`, Lua `os.execute`/`loadstring`.
+    // Bash `eval` hits the generic arm below.
     if name == "Invoke-Expression" || name.eq_ignore_ascii_case("iex") {
         return Some(sink(
             "ast-powershell-iex",
@@ -632,10 +596,8 @@ fn sink_for(name: &str) -> Option<Sink> {
             "ProcessBuilder execution",
         ));
     }
-    // Groovy / Jenkins pipeline `evaluate(...)` runs a string as Groovy code.
-    // (Jenkins `sh`/`bat` steps are command execution too, but those names
-    // collide with ordinary calls and can't be told from a literal argument
-    // without taint, so they are deliberately not flagged here.)
+    // Groovy `evaluate(...)` runs a string as code. Jenkins `sh`/`bat` aren't
+    // flagged: without taint they're mostly literal commands.
     if last == "evaluate" {
         return Some(sink(
             "ast-groovy-evaluate",
@@ -645,8 +607,7 @@ fn sink_for(name: &str) -> Option<Sink> {
         ));
     }
 
-    // Full-name-specific sinks are matched before the generic last-component
-    // ones, so `child_process.exec` is a child-process sink, not a bare `exec`.
+    // Full names first, so `child_process.exec` isn't a bare `exec`.
     match (name, last) {
         ("child_process.exec" | "child_process.execSync", _) | (_, "execSync") => Some(sink(
             "ast-child-process",
@@ -691,8 +652,7 @@ fn sink_for(name: &str) -> Option<Sink> {
             "CWE-78",
             "shell command execution",
         )),
-        // `run` and `call` are too common a name alone; under `subprocess.`
-        // they are the everyday way to start a process.
+        // `run` and `call` only count under `subprocess.`.
         ("subprocess.run" | "subprocess.call", _)
         | (_, "popen" | "Popen" | "check_output" | "check_call") => Some(sink(
             "ast-subprocess",
@@ -753,8 +713,7 @@ impl FileTask for DangerousCallScanner {
 mod tests {
     use super::*;
 
-    /// Pathological nesting is a hostile or generated file, not a reason to
-    /// overflow the stack, which no panic handler can catch.
+    /// Deep nesting must not overflow the stack.
     #[test]
     fn deep_nesting_does_not_overflow_the_stack() {
         let n = 100_000;
@@ -810,8 +769,7 @@ mod tests {
 
     #[test]
     fn comments_and_strings_are_not_flagged() {
-        // The word "eval" in a comment/string must NOT match — the whole point
-        // of parsing over regex.
+        // "eval" in a comment or string must not match.
         let m = findings("m.py", "# call eval here later\nmsg = 'do not eval this'\n");
         assert!(m.is_empty(), "{m:?}");
     }
@@ -1027,7 +985,7 @@ mod tests {
 
     #[test]
     fn ruby_taint_from_argv() {
-        // c = ARGV[0]; system(c) — ARGV is a source, system a sink.
+        // c = ARGV[0]; system(c): ARGV is a source, system a sink.
         let ast = ast_of("s.rb", "c = ARGV[0]\nsystem(c)\n");
         let Artifact::Matches(m) = crate::taint::TaintScanner
             .run(Path::new("s.rb"), &Artifact::Ast(ast))
@@ -1049,8 +1007,7 @@ mod tests {
 
     #[test]
     fn swift_flags_system() {
-        // Swift call_expression places the callee positionally — exercises the
-        // callee_node first-named-child fallback.
+        // Swift puts the callee positionally: the callee_node fallback.
         let m = findings("m.swift", "func r(c: String) {\n  system(c)\n}\n");
         assert!(m.iter().any(|x| x.rule == "ast-os-command"), "{m:?}");
     }
@@ -1107,8 +1064,8 @@ mod tests {
 
     #[test]
     fn csharp_taint_from_console_readline() {
-        // `var x = Console.ReadLine()` — the declarator's initializer is an
-        // unnamed child, so this exercises the positional rhs fallback.
+        // `var x = Console.ReadLine()`: the initializer is an unnamed child,
+        // so this hits the positional rhs fallback.
         let ast = ast_of(
             "M.cs",
             "class M { void r(){ var c = Console.ReadLine(); Process.Start(c); } }",
@@ -1142,9 +1099,8 @@ mod tests {
 
     #[test]
     fn every_grammar_loads() {
-        // A grammar whose ABI mismatches the tree-sitter core fails at
-        // `set_language` and would silently yield an empty AST. Parse a trivial
-        // source per language and assert the lang tag survives.
+        // A grammar ABI mismatch fails `set_language` and silently gives an
+        // empty AST, so parse something trivial in each language.
         for spec in specs() {
             let ast = parse(spec, b"x");
             assert_eq!(ast.lang, spec.lang, "{} failed to load", spec.lang);

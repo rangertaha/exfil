@@ -3,18 +3,15 @@
 //! `input.Resources.<LogicalId>.Type` and
 //! `input.Resources.<LogicalId>.Properties.<...>`.
 //!
-//! A template is YAML or JSON. Its intrinsic functions — `!Ref`, `!GetAtt`,
-//! `!Sub` and the rest, in YAML short form, and `{"Ref": ..}` / `{"Fn::..":
-//! ..}` in long form — are resolved within the template where their value is
-//! known there: `!Ref` to a parameter's `Default`, `!FindInMap` through the
-//! `Mappings` section, and the parameter parts of `!Sub`. A parameter without
-//! a default, a resource reference, a cross-stack import, or anything else
-//! CloudFormation only resolves at deploy time is kept as text (`${Ref
+//! A template is YAML or JSON. Intrinsics (`!Ref`, `!Sub` and the rest in
+//! YAML short form, `{"Ref": ..}` / `{"Fn::..": ..}` in long form) are
+//! resolved where the template alone knows the value: `!Ref` to a parameter's
+//! `Default`, `!FindInMap` through `Mappings`, and the parameter parts of
+//! `!Sub`. Anything only known at deploy time is kept as text (`${Ref
 //! name}`), like Terraform's references, so a check comparing against a
-//! literal does not match an unknown, and an unknown is not reported.
-//! (Parameter defaults and mapping entries are themselves literals —
-//! CloudFormation forbids intrinsics there — so resolution needs no second
-//! pass.) Short-form tags would otherwise stop the YAML parser outright.
+//! literal does not match an unknown. Parameter defaults and mapping entries
+//! cannot contain intrinsics, so one pass is enough. Short-form tags would
+//! otherwise stop the YAML parser.
 //!
 //! Each resource object carries `__defsec_metadata` with the line its
 //! logical ID is on (best-effort, found in the source text), which
@@ -31,11 +28,9 @@ use yaml_serde::Value as Yaml;
 /// template (not valid YAML/JSON, or without a `Resources` map that looks
 /// like CloudFormation).
 pub fn input(text: &str) -> Option<Json> {
-    // Every template has a `Resources` section, so a file without that word
-    // cannot be one: skip the full YAML/JSON parse for it. This runs on every
-    // `.yaml` and `.json` file a scan meets (a Kubernetes manifest, a lockfile,
-    // any data file), so the cheap check earns its place — on a 2.5 MB non-CFN
-    // JSON it is the difference between ~1 ms and ~290 ms.
+    // Every template has a `Resources` section, so skip the full parse for a
+    // file without that word. This runs on every `.yaml` and `.json` file a
+    // scan meets: on a 2.5 MB non-CFN JSON it is ~1 ms instead of ~290 ms.
     if !text.contains("Resources") {
         return None;
     }
@@ -54,8 +49,7 @@ pub fn input(text: &str) -> Option<Json> {
 
 /// Whether a parsed document is a CloudFormation template: a `Resources`
 /// map, plus either `AWSTemplateFormatVersion` or a resource whose `Type` is
-/// an `AWS::` type. (A Kubernetes manifest has `apiVersion`/`kind`, not
-/// this, so the two never collide.)
+/// an `AWS::` type. A Kubernetes manifest has neither.
 fn is_cloudformation(value: &Json) -> bool {
     let Some(obj) = value.as_object() else {
         return false;

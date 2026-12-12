@@ -1,16 +1,11 @@
 //! Live process inspection as a [`RemoteFs`] source.
 //!
-//! [`ProcessFs`] presents the running processes of the local host as
-//! "files" — one per process, whose bytes are the process's metadata (name,
-//! executable path, and command line). Feeding those through the normal engine
-//! pipeline means *every* scanner runs over live processes for free: the regex
-//! secret scanner catches passwords/tokens passed on a command line, the PII
-//! scanner catches exposed data, and the indicator/IOC checkers catch bad
-//! domains or IPs in arguments.
+//! [`ProcessFs`] presents each running process on the local host as a file
+//! holding its name, executable path and command line, so every scanner runs
+//! over them (e.g. secrets passed on a command line, bad domains or IPs in
+//! arguments).
 //!
-//! It reuses [`exfil_engine::scan_remote`] rather than adding a new code path —
-//! a process is just another place bytes come from. On Linux it reads `/proc`;
-//! other platforms return an empty listing (documented, not an error).
+//! On Linux it reads `/proc`; other platforms return an empty listing.
 
 use anyhow::Result;
 use async_trait::async_trait;

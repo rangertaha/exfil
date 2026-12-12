@@ -1,14 +1,6 @@
-//! Cross-platform file-ownership metadata. One `ownership` function, resolved
-//! per target: unix reads uid/gid; windows and other targets degrade to zeros.
-//! The portable fields (size, mtime, mode-ish, hash) are captured by the caller
-//! from the standard `Metadata`; this module fills in the OS-specific bits.
-//!
-//! # Rust notes
-//!
-//! `#[cfg(unix)]` is *conditional compilation*: the annotated item only exists
-//! when compiling for that target. Three versions of `ownership` are written
-//! below, but any given build contains exactly one — so callers never need an
-//! `if windows` at runtime, and code for other platforms isn't even compiled.
+//! Cross-platform file-ownership metadata. Unix reads uid/gid/mode; windows
+//! and other targets return zeros. The caller fills in the portable fields
+//! (size, mtime, hash) from `Metadata`.
 
 use std::fs::Metadata;
 
@@ -31,8 +23,7 @@ pub struct Ownership {
 #[cfg(unix)]
 pub fn ownership(md: &Metadata) -> Ownership {
     use std::os::unix::fs::MetadataExt;
-    // User/group name resolution is added later (via a users crate); the
-    // numeric ids are captured now.
+    // Only numeric ids for now; user/group names aren't resolved yet.
     Ownership {
         mode: md.mode(),
         uid: md.uid(),
@@ -42,10 +33,10 @@ pub fn ownership(md: &Metadata) -> Ownership {
     }
 }
 
-/// Capture ownership metadata on Windows (best-effort; SIDs come later).
+/// Capture ownership metadata on Windows (currently empty; no SID lookup).
 #[cfg(windows)]
 pub fn ownership(_md: &Metadata) -> Ownership {
-    // Windows has no uid/gid; owner SID resolution is added later.
+    // Windows has no uid/gid; owner SIDs aren't resolved yet.
     Ownership::default()
 }
 

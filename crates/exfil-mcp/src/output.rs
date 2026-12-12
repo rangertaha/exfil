@@ -607,7 +607,7 @@ fn mask_pair(key: &str, value: &str) -> String {
 }
 
 /// `toml` with secrets masked, line by line:
-/// - the value of every key [`secret_key`] matches, including the continuation
+/// - the value of every key `secret_key` matches, including the continuation
 ///   lines of a multi-line string and pairs inside an inline table;
 /// - credentials and query values in every URL a quoted value holds.
 ///

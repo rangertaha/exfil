@@ -1,13 +1,11 @@
 //! WHOIS enrichment: flag newly-registered domains (a common phishing signal).
 //!
-//! Like the [`dns`](crate::dns) checker, this is an *online* enrichment driven
-//! by a command over domains already in the graph, not part of the offline
-//! pipeline. For each domain it does a port-43 WHOIS lookup (via the IANA
-//! referral for the TLD), parses the registration date, and flags a domain
-//! registered within a recency threshold.
+//! Online, like [`dns`](crate::dns), so it runs from a command over domains in
+//! the graph rather than in the pipeline. Does a port-43 lookup via the IANA
+//! referral, parses the registration date, and flags recent registrations.
 //!
-//! No date-library dependency: dates are parsed as `YYYY-MM-DD` and converted to
-//! days-since-epoch with a civil-date algorithm, then compared to today.
+//! Dates are parsed as `YYYY-MM-DD` and converted to days since the epoch,
+//! without a date library.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -31,16 +29,15 @@ pub fn query(server: &str, domain: &str) -> anyhow::Result<String> {
     query_addr(addr, domain)
 }
 
-/// Send a WHOIS request to an already-resolved address and read the response.
-/// Split out from [`query`] so the request/read path is testable against a
-/// local listener without depending on port 43 or DNS.
+/// Send a WHOIS request to a resolved address and read the response. Separate
+/// from [`query`] so tests can use a local listener.
 fn query_addr(addr: std::net::SocketAddr, domain: &str) -> anyhow::Result<String> {
     let mut stream = TcpStream::connect_timeout(&addr, TIMEOUT)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     stream.write_all(format!("{domain}\r\n").as_bytes())?;
-    // Capped, because a server that never stops sending defeats the read
-    // timeout; lossy, because some registries reply in Latin-1.
+    // Capped: an endless reply defeats the read timeout. Lossy: some
+    // registries reply in Latin-1.
     let mut out = Vec::new();
     stream.take(MAX_REPLY_BYTES).read_to_end(&mut out)?;
     Ok(String::from_utf8_lossy(&out).into_owned())
@@ -52,7 +49,7 @@ pub fn referral_server(iana_response: &str) -> Option<String> {
     field(iana_response, "whois:")
 }
 
-/// Do the two-step lookup (IANA referral → authoritative server) for `domain`.
+/// Do the two-step lookup (IANA referral -> authoritative server) for `domain`.
 pub fn lookup(domain: &str) -> anyhow::Result<String> {
     let tld = domain.rsplit('.').next().unwrap_or(domain);
     let iana = query("whois.iana.org", tld)?;
@@ -148,9 +145,7 @@ pub fn check(whois: &str, domain: &str, today: i64, recent_days: i64, path: &str
 mod tests {
     use super::*;
 
-    /// A WHOIS reply is read up to a cap, whatever its encoding: a server
-    /// that never stops sending cannot exhaust memory, and a Latin-1 reply is
-    /// still a reply.
+    /// Replies are capped and read lossily (Latin-1 still works).
     #[test]
     fn a_reply_is_capped_and_need_not_be_utf8() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -178,7 +173,7 @@ mod tests {
         assert_eq!(days, days_from_civil(2024, 3, 15));
         // Alternative field spelling.
         assert!(creation_epoch_days("Registered on: 2020-01-01").is_some());
-        // No date → None.
+        // No date: None.
         assert!(creation_epoch_days("Domain Name: X\r\n").is_none());
     }
 

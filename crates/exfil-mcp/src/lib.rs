@@ -7,22 +7,16 @@
 //! (`server/discover`, a version in each request's `_meta`). Methods:
 //! `initialize`, `ping`, `server/discover`, `tools/list`, `tools/call`,
 //! `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`
-//! and `prompts/get` (see [`resources`]). The tools are
-//! exfil's whole surface — scanning, catalog management, post-scan passes, and
-//! store maintenance as well as read-only queries over the findings graph — so
-//! an agent can do anything the CLI can, driving the same library calls. See
-//! [`tools`] for the catalog and [`ops`] for what each one runs.
+//! and `prompts/get` (see [`resources`]). The tools cover what the CLI does:
+//! scanning, catalog management, post-scan passes, store maintenance and
+//! queries over the findings graph. See [`tools`] for the catalog and [`ops`]
+//! for what each one runs.
 //!
-//! The protocol logic is a pure [`handle`] function (testable without any I/O);
-//! [`serve`] is the thin stdio loop around it.
+//! [`handle`] is the protocol logic with no I/O; [`serve`] is the stdio loop.
 //!
-//! # Rust notes
-//!
-//! Tool *failures* come back as `isError` content rather than JSON-RPC errors,
-//! per the MCP convention: the agent is meant to read the message and adapt, so
-//! it belongs in the result the model sees, not in the transport's error slot.
-//! Only malformed protocol (an unknown method or tool, bad params, an
-//! unsupported version) is a JSON-RPC error.
+//! Tool failures come back as `isError` content, per MCP convention, so the
+//! agent can read them and adapt. Only protocol mistakes (unknown method or
+//! tool, bad params, unsupported version) are JSON-RPC errors.
 
 pub mod error;
 pub mod ops;
@@ -52,8 +46,8 @@ const SUPPORTED_VERSIONS: &[&str] = &[
     "2024-11-05",
 ];
 
-/// How long a client may cache the tool list. It never changes while a
-/// process runs, and is the same for every client.
+/// How long a client may cache the tool list. It is fixed for the process
+/// and the same for every client.
 pub(crate) const LIST_TTL_MS: u64 = 3_600_000;
 
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
@@ -112,12 +106,10 @@ fn capabilities() -> Value {
     json!({ "tools": {}, "resources": {}, "prompts": {} })
 }
 
-/// Handle one JSON-RPC request, returning the response value — or `None` for
-/// notifications (requests without an `id`), which get no reply.
+/// Handle one JSON-RPC request. `None` for notifications (no `id`).
 ///
-/// Each request is answered on its own merits: a legacy client's `initialize`
-/// and a 2026-07-28 client's per-request `_meta` version are both honoured, and
-/// nothing is remembered between requests.
+/// Stateless: a legacy `initialize` and a 2026-07-28 per-request `_meta`
+/// version are both honoured, and nothing is kept between requests.
 pub async fn handle(ctx: &Ctx, req: &Value) -> Option<Value> {
     let id = req.get("id")?.clone();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
@@ -227,9 +219,8 @@ fn initialize(params: Option<&Value>) -> Value {
     })
 }
 
-/// Dispatch a `tools/call` to the named tool, wrapping the output as MCP text
-/// content. Tool errors, bad arguments included, are returned as typed
-/// `isError` results, not JSON-RPC errors, so the agent sees and can fix them.
+/// Dispatch a `tools/call`. Tool errors, bad arguments included, are typed
+/// `isError` results, not JSON-RPC errors.
 async fn call_tool(ctx: &Ctx, params: Option<&Value>) -> Result<Value, RpcError> {
     let params = params.ok_or_else(|| RpcError::new(INVALID_PARAMS, "missing params"))?;
     let name = params
@@ -264,9 +255,8 @@ pub async fn serve(ctx: Ctx) -> Result<()> {
     serve_io(ctx, tokio::io::stdin(), tokio::io::stdout()).await
 }
 
-/// The stdio loop, generic over its reader and writer so it can be driven from
-/// a test with in-memory pipes. Each input line is one JSON-RPC message; each
-/// response is written as one line. Blank and malformed lines are skipped.
+/// The stdio loop, generic so tests can use in-memory pipes. One JSON-RPC
+/// message per line in and out. Blank and malformed lines are skipped.
 async fn serve_io<R, W>(ctx: Ctx, reader: R, mut writer: W) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -329,9 +319,8 @@ mod tests {
         }
     }
 
-    /// Point the catalog at a temp directory for this test process, once, so no
-    /// test reads or writes the user's real catalog (several add and remove
-    /// datasets and feeds).
+    /// Point the catalog at a temp dir once per test process, so tests never
+    /// touch the real catalog.
     fn isolate_catalog() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -342,9 +331,8 @@ mod tests {
         });
     }
 
-    /// A context over a fresh store seeded with one finding. The config path
-    /// points at a written file and the catalog at a temp directory, so no
-    /// test touches the user's real config or catalog.
+    /// A context over a fresh store seeded with one finding, with a temp
+    /// config file and catalog.
     async fn ctx_with_finding() -> (Ctx, std::path::PathBuf) {
         isolate_catalog();
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

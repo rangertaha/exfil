@@ -1,29 +1,21 @@
 //! A scaled hidden Markov chain: forward-backward, Viterbi, and Baum-Welch.
 //!
-//! Nothing here knows about paths, findings, or exfil. It fits a chain to
-//! sequences of observation indices and reports likelihoods — the sequence
-//! machinery on its own, so the classifier above it is only the part that is
-//! about filesystems.
+//! Knows nothing about paths or findings; it fits a chain to sequences of
+//! observation indices and reports likelihoods.
 //!
-//! # Rust notes
-//!
-//! The recursions are **scaled**: multiplying hundreds of probabilities
-//! underflows `f64` to zero within a few dozen steps, so each timestep is
-//! normalised and the scale factors are kept to recover the log-likelihood.
-//! This is the standard Rabiner formulation.
+//! The recursions are scaled (Rabiner): multiplying hundreds of probabilities
+//! underflows `f64` within a few dozen steps, so each timestep is normalised
+//! and the scale factors are kept to recover the log-likelihood.
 
 use serde::{Deserialize, Serialize};
 
 use crate::TrainConfig;
 
-/// Smallest probability allowed anywhere in the model, so no transition or
-/// emission is ever *impossible* — an unseen combination should be unlikely,
-/// not fatal to the whole sequence's likelihood.
+/// Smallest probability allowed anywhere in the model, so an unseen
+/// combination is unlikely rather than zeroing the whole sequence.
 pub const FLOOR: f64 = 1e-9;
 
-/// One trained Markov chain over path tokens: the parameters Baum-Welch fits.
-///
-/// Two of these make a classifier — see [`PathModel`].
+/// One trained Markov chain over path tokens. Two make a [`PathModel`](crate::PathModel).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Chain {
     /// Number of hidden states.
@@ -109,8 +101,7 @@ impl Chain {
         if obs.is_empty() || s == 0 {
             return Vec::new();
         }
-        // In logs: Viterbi multiplies along a whole path, so the same underflow
-        // that forces scaling in forward-backward applies here too.
+        // In logs, for the same underflow reason as forward-backward.
         let mut delta = vec![vec![f64::NEG_INFINITY; s]; obs.len()];
         let mut psi = vec![vec![0usize; s]; obs.len()];
         for (i, d) in delta[0].iter_mut().enumerate() {
@@ -241,12 +232,10 @@ fn normalize(row: &mut [f64]) -> f64 {
     1.0 / sum
 }
 
-/// A deterministic, faintly uneven starting distribution.
+/// A deterministic, slightly uneven starting distribution.
 ///
-/// Baum-Welch cannot break symmetry on its own: start every state identical and
-/// they stay identical forever. A fixed integer hash gives each state a
-/// different tilt while keeping training reproducible — no RNG, no seed to
-/// thread through, same corpus always yields the same model.
+/// Baum-Welch can't break symmetry: identical states stay identical. A fixed
+/// integer hash tilts each state differently and keeps training reproducible.
 fn seeded_row(len: usize, seed: usize) -> Vec<f64> {
     let mut row: Vec<f64> = (0..len)
         .map(|i| {

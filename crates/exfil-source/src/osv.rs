@@ -82,10 +82,10 @@ struct OsvRange {
 
 /// The release qualifier of an OSV ecosystem string for OS ecosystem `eco`,
 /// or `None` when the string is not one exfil matches against:
-/// `Debian:12` → `12`, `Ubuntu:22.04:LTS` → `22.04:LTS` (Ubuntu Pro/FIPS
-/// streams are dropped), `Alpine:v3.20` → `v3.20`, `Rocky Linux:9` → `9`,
-/// `Red Hat:enterprise_linux:9::appstream` → `9` (EUS/AUS/E4S/SAP streams are
-/// dropped: their fixes are not available to a plain RHEL/UBI image).
+/// `Debian:12` -> `12`, `Ubuntu:22.04:LTS` -> `22.04:LTS` (Ubuntu Pro/FIPS
+/// streams are dropped), `Alpine:v3.20` -> `v3.20`, `Rocky Linux:9` -> `9`,
+/// `Red Hat:enterprise_linux:9::appstream` -> `9` (EUS/AUS/E4S/SAP streams are
+/// dropped: their fixes aren't available to a plain RHEL/UBI image).
 pub fn release_of(eco: Ecosystem, osv_ecosystem: &str) -> Option<String> {
     let rest = osv_ecosystem
         .strip_prefix(eco.osv_name())?
@@ -242,9 +242,8 @@ pub fn index_from_zip<R: Read + Seek>(reader: R, eco: Ecosystem) -> Result<(Inde
             by_package.entry(name).or_default().push(adv);
         }
     }
-    // Every OSV ecosystem has advisories. An export without one is a broken
-    // download, and writing it would replace a working index with one that
-    // says nothing is vulnerable.
+    // Every OSV ecosystem has advisories. An empty export is a broken download
+    // and would replace a working index with one that says nothing is vulnerable.
     if advisories == 0 {
         anyhow::bail!(
             "OSV export for {} has no advisories; keeping the existing data",
@@ -446,9 +445,8 @@ mod tests {
         assert!(index.by_package.contains_key("lodash"));
     }
 
-    /// An export with nothing usable in it (a mirror's error archive, a
-    /// filtered proxy) is an error, so it cannot replace a working index with
-    /// an empty one that reads as "no known vulnerabilities".
+    /// An export with nothing usable (a mirror's error archive, a filtered proxy)
+    /// is an error, so it can't replace a working index with an empty one.
     #[test]
     fn an_export_with_no_advisories_is_an_error() {
         let mut zip_bytes = Vec::new();

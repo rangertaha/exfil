@@ -1,19 +1,6 @@
 //! exfil's TOML configuration. A default config is embedded in the binary and
 //! written to the user config directory on first run. Each plugin is a
 //! `[plugins.<name>]` table decoded on demand into the plugin's own struct.
-//!
-//! # Rust notes
-//!
-//! - `include_str!("../config.toml")` pastes that file's contents into the
-//!   binary *at compile time* as a `&'static str` — the default config ships
-//!   inside the executable, no install step needed.
-//! - Functions here return `Result<T>` (anyhow's alias for
-//!   `Result<T, anyhow::Error>`). The `?` operator after a fallible call means
-//!   "if this failed, return the error to my caller now" — it replaces
-//!   try/catch pyramids with a single character.
-//! - `.with_context(|| ...)` (from anyhow) wraps an error with a description
-//!   of what we were *trying* to do, so failures read like a story:
-//!   `read config /path: No such file or directory`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -75,7 +62,6 @@ pub struct Update {
     /// Name the fetched dataset/model is stored under.
     pub name: String,
     /// Where to fetch it from (`builtin://…`, a file path, or a URL).
-    /// (`ref` is a Rust keyword, so the field is renamed for serde.)
     #[serde(rename = "ref")]
     pub reference: String,
 }
@@ -84,38 +70,31 @@ fn default_store() -> String {
     ".exfil".to_string()
 }
 
-/// True when exfil should use system-wide paths instead of the per-user
-/// dirs: root (uid 0) on Linux, or a process that can write the system data
-/// directory on Windows. Any other platform (e.g. macOS) always keeps per-user
-/// dirs, even as root, since it has no equivalent system convention for this.
+/// Use system-wide paths instead of per-user dirs: root on Linux, or a
+/// process that can write the system data dir on Windows. Other platforms
+/// (e.g. macOS) always use per-user dirs, even as root.
 fn use_system_dirs() -> bool {
     cfg!(any(target_os = "linux", windows)) && elevated()
 }
 
-/// Whether this process is running with the privileges that make the
-/// system-wide locations usable.
+/// Whether this process can use the system-wide locations.
 ///
-/// On unix this is the effective uid, read through `rustix` — a safe, current
-/// syscall wrapper. It replaced the `is-root` crate, whose only unix
-/// implementation was one call into `users`, a crate that is unmaintained and
-/// carries three RUSTSEC advisories.
+/// Effective uid via `rustix`. Not `is-root`: it pulls in `users`, which is
+/// unmaintained and has RUSTSEC advisories.
 #[cfg(unix)]
 fn elevated() -> bool {
     rustix::process::geteuid().is_root()
 }
 
-/// On Windows there is no uid to read, and the token API would require
-/// `unsafe`, which this workspace denies. So ask the question that actually
-/// matters instead of the one that approximates it: *can this process use the
-/// system location?* Probing writability answers that directly, and is correct
-/// for the cases an "am I Administrator" check would only predict.
+/// Windows: the token API needs `unsafe`, which this workspace denies, so
+/// probe whether the system location is writable instead.
 #[cfg(windows)]
 fn elevated() -> bool {
     let dir = system_data_dir().join("exfil");
     std::fs::create_dir_all(&dir).is_ok()
 }
 
-/// Other platforms never use system-wide dirs, so the question never arises.
+/// Other platforms never use system-wide dirs.
 #[cfg(not(any(unix, windows)))]
 fn elevated() -> bool {
     false
@@ -133,9 +112,8 @@ fn system_config_dir() -> PathBuf {
     }
 }
 
-/// The system-wide data directory: `/var/lib` on Linux, or the same
-/// `%ProgramData%` used for config on Windows (which has no config/data
-/// split analogous to Linux's `/etc` vs `/var/lib`).
+/// The system-wide data directory: `/var/lib` on Linux, `%ProgramData%` on
+/// Windows (same as config).
 fn system_data_dir() -> PathBuf {
     if cfg!(windows) {
         system_config_dir()
@@ -156,14 +134,11 @@ pub fn default_path() -> Result<PathBuf> {
     Ok(dir.join("exfil").join("config.toml"))
 }
 
-/// The datasets/rules catalog directory: the downloaded rules, sitting
-/// alongside the catalog database (`catalog.db`). `$EXFIL_CATALOG_DIR` overrides
-/// the default location in the user data dir (e.g. `~/.local/share/exfil/
-/// catalog` on Linux; same as the config dir on macOS/Windows, which don't
-/// distinguish the two), or `/var/lib/exfil/catalog`
-/// (`%ProgramData%\exfil\catalog` on Windows) when running with elevated
-/// privileges. Survives `exfil store clean`, which only removes the local
-/// findings store.
+/// The catalog directory: downloaded rules plus `catalog.db`.
+/// `$EXFIL_CATALOG_DIR` overrides it. Default is the user data dir (e.g.
+/// `~/.local/share/exfil/catalog`), or `/var/lib/exfil/catalog`
+/// (`%ProgramData%\exfil\catalog` on Windows) when elevated. Survives
+/// `exfil store clean`.
 pub fn catalog_dir() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("EXFIL_CATALOG_DIR") {
         return Ok(PathBuf::from(dir));
@@ -175,10 +150,9 @@ pub fn catalog_dir() -> Result<PathBuf> {
     Ok(dir.join("exfil").join("catalog"))
 }
 
-/// The default findings-store directory used when `--store` is not given:
-/// the current directory's `.exfil`, or `/var/lib/exfil/store`
-/// (`%ProgramData%\exfil\store` on Windows) when running with elevated
-/// privileges.
+/// The findings store when `--store` is not given: `./.exfil`, or
+/// `/var/lib/exfil/store` (`%ProgramData%\exfil\store` on Windows) when
+/// elevated.
 pub fn default_store_dir() -> PathBuf {
     if use_system_dirs() {
         system_data_dir().join("exfil").join("store")
@@ -227,14 +201,8 @@ pub fn load(explicit: Option<&Path>) -> Result<Config> {
 }
 
 impl Config {
-    /// Decode a named plugin's table into its own config struct, returning
-    /// `None` when the plugin has no block.
-    ///
-    /// This is a *generic* function: `T` is whatever struct the caller asks
-    /// for, e.g. `cfg.plugin::<RegexCfg>("regex")`. The `where` clause
-    /// constrains `T` to types serde can deserialize into (the `for<'de>`
-    /// syntax just means "from borrowed data of any lifetime" — a standard
-    /// incantation for "owns its data after decoding").
+    /// Decode a plugin's table into its own config struct, e.g.
+    /// `cfg.plugin::<RegexCfg>("regex")`. `None` when the plugin has no block.
     pub fn plugin<T>(&self, name: &str) -> Result<Option<T>>
     where
         T: for<'de> Deserialize<'de>,
@@ -249,16 +217,10 @@ impl Config {
         }
     }
 
-    /// Read one field of a `[plugins.<name>]` table as a plain string
-    /// (stringifying a TOML string/integer/float/bool), for schema-driven
-    /// settings (see `FieldSchema`) that don't warrant their own struct.
-    /// `None` only when the plugin or field is genuinely absent — a
-    /// present-but-wrong-shape value (e.g. an array or table) still returns
-    /// `None`, since there's no sensible string for it, but a float is
-    /// stringified rather than treated as absent, so a caller validating the
-    /// result (e.g. against `FieldKind::Number`, which is integers only) sees
-    /// a clear "not a whole number" rejection instead of silently falling
-    /// back to the schema default as if nothing were configured.
+    /// One field of a `[plugins.<name>]` table as a string (string, integer,
+    /// float or bool), for schema-driven settings. `None` when absent or an
+    /// array/table. Floats are stringified so integer-only validation rejects
+    /// them instead of falling back to the default.
     pub fn plugin_field(&self, plugin: &str, key: &str) -> Option<String> {
         let table = self.plugins.get(plugin)?;
         let value = table.get(key)?;
@@ -274,11 +236,9 @@ impl Config {
         value.as_bool().map(|b| b.to_string())
     }
 
-    /// Read one field of a `[plugins.<name>]` table as a list of strings, e.g.
-    /// `[plugins.yara] rules = ["a.yar", "rules/"]`. An absent plugin, absent
-    /// field, or non-array value yields an empty list, so callers can treat
-    /// "not configured" and "configured empty" alike. Non-string array entries
-    /// are skipped.
+    /// One field of a `[plugins.<name>]` table as a list of strings, e.g.
+    /// `[plugins.yara] rules = ["a.yar", "rules/"]`. Empty when absent or not
+    /// an array. Non-string entries are skipped.
     pub fn plugin_strings(&self, plugin: &str, key: &str) -> Vec<String> {
         self.plugin_strings_if_set(plugin, key).unwrap_or_default()
     }
@@ -431,9 +391,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.plugin_field("scan", "top-ports"), Some("500".into()));
-        // A float is stringified, not silently treated as absent — a caller
-        // validating against an integer-only field sees a clear rejection
-        // instead of the value vanishing as if unconfigured.
+        // Floats are stringified, not treated as absent, so integer
+        // validation rejects them.
         assert_eq!(cfg.plugin_field("scan", "ratio"), Some("1.5".into()));
         assert_eq!(cfg.plugin_field("scan", "label"), Some("x".into()));
         assert_eq!(cfg.plugin_field("scan", "enabled"), Some("true".into()));

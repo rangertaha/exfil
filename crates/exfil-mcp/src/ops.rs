@@ -1,19 +1,14 @@
 //! The operations behind the MCP tools.
 //!
-//! Each function here is one thing an agent can ask exfil to do, returning the
-//! typed result the agent sees as `structuredContent` (or a typed error). They are deliberately the *same* library calls the CLI
-//! makes — shared store opening and pipeline building come from
-//! [`exfil_engine::setup`], and scan-target dispatch from
-//! [`exfil_remote::target`] — so an agent-run scan applies exactly the ruleset
-//! a shell-run scan would.
+//! Each function is one tool, returning what the agent sees as
+//! `structuredContent` (or a typed error). They make the same library calls
+//! as the CLI ([`exfil_engine::setup`], [`exfil_remote::target`]), so an
+//! agent's scan applies the same ruleset as a shell scan.
 //!
-//! # Rust notes
-//!
-//! Every operation asks for the store it needs and drops it on return.
-//! `exfil_store` hands back the one connection the process keeps per store
-//! (reopening an embedded store's files while the last connection was still
-//! closing corrupted reads), so this is cheap; `clean` releases that
-//! connection before it deletes the directory.
+//! Each operation opens the store it needs and drops it on return. This is
+//! cheap: `exfil_store` keeps one connection per store per process (reopening
+//! while the last one was closing corrupted reads). `clean` releases it
+//! before deleting the directory.
 
 use std::path::{Path, PathBuf};
 
@@ -36,8 +31,7 @@ use crate::output::{
 };
 use serde_json::Value;
 
-/// Where the server's stores live: everything an operation needs to find the
-/// findings store, the catalog, and the config that shapes both.
+/// Where to find the findings store, the catalog and the config.
 #[derive(Debug, Clone)]
 pub struct Ctx {
     /// The findings store directory (the `--store` path).
@@ -211,8 +205,8 @@ pub async fn export(ctx: &Ctx) -> std::result::Result<ExportResult, ToolError> {
 
 // ── Reading the catalog and config ───────────────────────────────────────────
 
-/// The rules a scan would apply — built-ins plus catalog datasets — optionally
-/// filtered by a substring of the name, description, CWE, or severity, up to
+/// The rules a scan would apply (built-ins plus catalog datasets), optionally
+/// filtered by a substring of name, description, CWE or severity, up to
 /// `limit`.
 pub async fn rules(
     ctx: &Ctx,
@@ -370,9 +364,9 @@ pub async fn plugin_settings(
 /// Scan a target: a local path, `processes`, `host:port` banners, a host/CIDR
 /// swept across ports, or an `http(s)://` URL to crawl.
 ///
-/// `budget` caps the work, scanning the most promising files first when a
-/// trained path model exists. A budgeted result always states its coverage —
-/// an agent must not be able to mistake a partial scan for a clean tree.
+/// `budget` caps the work, most promising files first when a trained path
+/// model exists. A budgeted result always states its coverage, so a partial
+/// scan can't pass for a clean tree.
 pub async fn scan(
     ctx: &Ctx,
     spec: &str,
@@ -382,8 +376,7 @@ pub async fn scan(
     ignore_unfixed: bool,
 ) -> std::result::Result<ScanResult, ToolError> {
     let target = target::parse(Some(spec), opts)?;
-    // Always redacting: an agent surface hands findings to a model and into a
-    // transcript, which is the last place a live credential should travel.
+    // Always redact: findings go to a model and into its transcript.
     let built = build_pipeline(
         ctx.config(),
         exfil_core::SnippetPolicy::Redact,
@@ -395,8 +388,8 @@ pub async fn scan(
     // directory to skip.
     let skip = matches!(target, Target::Path(_)).then_some(ctx.store_dir.as_path());
 
-    // The fingerprint rides on every scan, budgeted or not: it is what lets the
-    // next scan notice the ruleset moved and stop trusting "unchanged".
+    // Always record the fingerprint, so the next scan notices a ruleset
+    // change and stops trusting "unchanged".
     let plan = exfil_engine::ScanPlan {
         model: if budget.is_some() {
             load_model(ctx).await.map(|m| m.into_scorer())
@@ -406,9 +399,7 @@ pub async fn scan(
         budget,
         ruleset: exfil_engine::setup::ruleset_fingerprint_with(ctx.config(), ignore_unfixed).await,
         name: name.to_string(),
-        // Ignore files do not narrow a scan, and the configured skip-dirs
-        // apply: an agent asking exfil to scan a tree gets the tree the CLI
-        // would walk.
+        // Same walk as the CLI: ignore files don't apply, skip-dirs do.
         walk: exfil_engine::setup::walk_policy(ctx.config(), false),
     };
 
@@ -580,8 +571,7 @@ pub async fn model_train(
     if samples.is_empty() {
         return Err(nothing_scanned("train on"));
     }
-    // A classifier needs both classes: all-positive is as unlearnable as
-    // all-negative, since one chain would be fitted on nothing.
+    // Needs both classes, or one chain is fitted on nothing.
     let positives = samples.iter().filter(|(_, found)| *found).count();
     let negatives = samples.len() - positives;
     if positives == 0 || negatives == 0 {
@@ -751,8 +741,8 @@ pub async fn run_get(ctx: &Ctx, name: &str) -> std::result::Result<RunOut, ToolE
         })
 }
 
-/// Forget a run record. Its files and findings stay — another run may still
-/// stand behind them — so `gc` is what reclaims anything left unreferenced.
+/// Forget a run record. Its files and findings stay (another run may use
+/// them); `gc` reclaims anything left unreferenced.
 pub async fn run_remove(ctx: &Ctx, name: &str) -> std::result::Result<RemoveResult, ToolError> {
     let n = ctx.findings().await?.remove_run(name).await?;
     Ok(RemoveResult {
@@ -996,9 +986,8 @@ pub async fn plugin_set(
     key: &str,
     value: &str,
 ) -> std::result::Result<ChangeResult, ToolError> {
-    // Validate against the plugin's own schema first. An override that fails
-    // validation is ignored when the setting is read, so storing it unchecked
-    // reports success for a change that never takes effect.
+    // Validate first: an invalid override is ignored on read, so storing it
+    // would report success for a change that never applies.
     known_plugin(plugin)?;
     let Some((_, field)) = exfil_remote::find_plugin_field(plugin, key) else {
         return Err(
@@ -1162,8 +1151,8 @@ pub async fn gc(ctx: &Ctx) -> std::result::Result<GcResult, ToolError> {
     })
 }
 
-/// Delete the findings store directory. Destructive, and irreversible — the
-/// catalog (datasets, rules, CWE) lives elsewhere and is untouched.
+/// Delete the findings store directory. Irreversible. The catalog is
+/// untouched.
 pub async fn clean(ctx: &Ctx) -> std::result::Result<RemoveResult, ToolError> {
     let dir = ctx.store_dir.display();
     if !ctx.store_dir.exists() {

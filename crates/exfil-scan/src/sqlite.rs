@@ -1,25 +1,17 @@
 //! SQLite database expansion: a [`FileTask`] that turns a `.db`/`.sqlite`
-//! file's tables into [`VirtualFile`]s of flattened row text, so every other
-//! scanner (secrets, PII, IOC, hash) sees database contents without knowing
-//! anything about SQLite — the same `Bytes → Files` seam
-//! [`ArchiveExpander`](crate::ArchiveExpander) uses for zip/tar.
+//! file's tables into [`VirtualFile`]s of flattened row text. Same
+//! `Bytes -> Files` edge as [`ArchiveExpander`](crate::ArchiveExpander).
 //!
-//! One virtual file per table (path `container!table`), one line per row
-//! (`col1=val1 col2=val2 …`, NULLs omitted, blobs shown as a byte count
-//! rather than dumped) — line-oriented enough that scanners which iterate
-//! `text.lines()` (like the PII scanner) map each row to its own finding
-//! line.
+//! One virtual file per table (`container!table`), one line per row
+//! (`col1=val1 col2=val2 ...`, NULLs omitted, blobs as a byte count), so
+//! line-based scanners report each row on its own line.
 //!
 //! # Safety
 //!
-//! An arbitrary `.db`-named file is untrusted input: it might not actually be
-//! a SQLite database (sniffed by magic header before opening), might be
-//! corrupt, or might be enormous. Opened read-only, with [`Limits`] bounding
-//! the work at both ends — `max_input_bytes` before the database is staged to
-//! a temp file, and row/table/byte caps on the flattened output — mirroring
-//! the archive expander's `Limits`. Anything over an output limit is
-//! truncated, not failed; an oversize, unreadable, or non-SQLite file yields
-//! no files rather than failing the scan.
+//! Detected by magic header and opened read-only. [`Limits`] caps the input
+//! size before staging to a temp file, and rows/tables/bytes of output.
+//! Output over a limit is truncated. Oversize, unreadable, or non-SQLite
+//! files yield no files rather than failing the scan.
 
 use std::path::Path;
 
@@ -35,12 +27,8 @@ const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
 /// Caps that bound the work a database can cause.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Largest database this task will open at all. Reading a database means
-    /// staging its bytes in a temp file (SQLite cannot open a memory buffer),
-    /// so unlike the other caps — which bound *output* — this one has to bound
-    /// the *input*, before any bytes are written. Without it a multi-gigabyte
-    /// `.db` would be copied to the temp directory in full, once per walker
-    /// thread, before a single row was read.
+    /// Largest database this task will open. Checked before the bytes are
+    /// staged to a temp file (SQLite can't open a memory buffer).
     pub max_input_bytes: usize,
     /// Largest number of rows to read from a single table.
     pub max_rows_per_table: usize,
@@ -65,12 +53,10 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// The bounds a database shares with every other container, for the
-    /// [`Emitter`](crate::container::Emitter) that enforces them. A flattened
-    /// table *is* the emitted file here, so `max_tables` is a file count and
-    /// `per_table` a per-file size; only `max_rows_per_table` is specific to
-    /// reading rows. Naming the mapping here is what keeps the cap meaning the
-    /// same thing it means for a zip or an ISO.
+    /// The shared container bounds, for the
+    /// [`Emitter`](crate::container::Emitter). Each table is one emitted
+    /// file, so `max_tables` is the file count and `per_table` the per-file
+    /// size.
     fn shared(&self) -> crate::container::Limits {
         crate::container::Limits {
             max_input_bytes: self.max_input_bytes,
@@ -118,8 +104,7 @@ impl FileTask for SqliteExpander {
         Self::has_sqlite_extension(path)
     }
 
-    /// A database file is binary by nature — reading its tables is exactly
-    /// this task's job, so it must not be held back from binary content.
+    /// Database files are binary.
     fn binary_safe(&self) -> bool {
         true
     }
@@ -128,10 +113,7 @@ impl FileTask for SqliteExpander {
         let Artifact::Bytes(bytes) = input else {
             anyhow::bail!("sqlite-expand: expected Bytes input");
         };
-        // A `.db`-named file need not actually be a SQLite database (many
-        // apps use that extension for their own formats); sniff the magic
-        // header before ever opening it, so a false-extension-match yields
-        // no files rather than a confusing open error.
+        // Many apps use `.db` for other formats, so check the magic first.
         if !bytes.starts_with(SQLITE_MAGIC) {
             return Ok(Artifact::Files(Vec::new()));
         }
@@ -148,9 +130,8 @@ impl FileTask for SqliteExpander {
     }
 }
 
-/// Load `bytes` as a SQLite database (via a temp file — SQLite has no stable
-/// "open from an in-memory buffer" API) and flatten every user table's rows
-/// into one virtual file each, bounded by `limits`.
+/// Load `bytes` as a SQLite database (via a temp file) and flatten each user
+/// table into one virtual file, bounded by `limits`.
 fn expand_sqlite(container: &str, bytes: &[u8], limits: &Limits) -> Vec<VirtualFile> {
     let Ok(tmp) = tempfile::NamedTempFile::new() else {
         return Vec::new();
@@ -166,10 +147,8 @@ fn expand_sqlite(container: &str, bytes: &[u8], limits: &Limits) -> Vec<VirtualF
         return Vec::new();
     };
 
-    // Every table is *examined*; only the ones that flatten to something spend
-    // budget. Taking the first `max_tables` names instead would let a database
-    // padded with empty tables hide the one row that matters behind them — the
-    // same shape of hole the zip expander's index-based cap had.
+    // Every table is examined; only non-empty ones spend budget, so empty
+    // padding tables can't hide the rest.
     let mut out = crate::container::Emitter::new(container, limits.shared());
     for table in tables.iter() {
         if out.is_full() {
@@ -181,8 +160,7 @@ fn expand_sqlite(container: &str, bytes: &[u8], limits: &Limits) -> Vec<VirtualF
         if text.is_empty() {
             continue;
         }
-        // Clamped, not skipped: rows already stop at `per_table`, and a prefix
-        // of a flattened table is still readable text.
+        // Clamped, not skipped: a prefix of a table is still readable.
         if out.push_clamped(table, text.into_bytes()).is_stop() {
             break;
         }
@@ -190,8 +168,7 @@ fn expand_sqlite(container: &str, bytes: &[u8], limits: &Limits) -> Vec<VirtualF
     out.finish()
 }
 
-/// List user-created table names (skipping SQLite's own `sqlite_*` bookkeeping
-/// tables), in a stable order.
+/// User table names (not `sqlite_*`), in a stable order.
 fn list_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
@@ -200,13 +177,11 @@ fn list_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     rows.collect()
 }
 
-/// Flatten one table's rows into `col1=val1 col2=val2 …` lines, one row per
-/// line, NULLs omitted and blobs shown as a byte count rather than dumped.
-/// Bounded by `limits.max_rows_per_table` and `limits.per_table`.
+/// Flatten one table into `col1=val1 col2=val2 ...` lines, one per row, NULLs
+/// omitted and blobs as a byte count. Bounded by `limits.max_rows_per_table`
+/// and `limits.per_table`.
 fn flatten_table(conn: &Connection, table: &str, limits: &Limits) -> rusqlite::Result<String> {
-    // `table` came from sqlite_master, not user input, but it's still quoted
-    // (doubling any embedded quote) since a table name can contain arbitrary
-    // characters, including `"`.
+    // Quote the name (doubling `"`): table names can contain anything.
     let quoted = table.replace('"', "\"\"");
     let mut stmt = conn.prepare(&format!("SELECT * FROM \"{quoted}\""))?;
     let columns: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
@@ -294,10 +269,8 @@ mod tests {
         assert!(!second_row.contains("note="), "{second_row}");
     }
 
-    /// Regression: the table cap was applied to the *listed* names, so empty
-    /// tables — which flatten to nothing and emit no file — still consumed it.
-    /// A database padded with empty tables hid the rows filed after them, the
-    /// same way directory entries used to hide zip members.
+    /// Regression: empty tables counted against the table cap, so padding
+    /// hid the rows after them.
     #[test]
     fn empty_tables_do_not_spend_the_table_budget() {
         // Tables list alphabetically, so the padding is walked before `zdata`.
@@ -358,8 +331,7 @@ mod tests {
 
     #[test]
     fn non_sqlite_file_with_db_extension_yields_no_files() {
-        // A ".db" file that isn't actually SQLite (wrong magic header) must
-        // not be opened at all — sniffed and skipped.
+        // A ".db" file with the wrong magic is skipped, not opened.
         let files = run("app.db", b"not a real sqlite database".to_vec());
         assert!(files.is_empty());
     }
@@ -397,9 +369,7 @@ mod tests {
 
     #[test]
     fn oversize_database_is_refused_before_being_staged_to_disk() {
-        // A real database, rejected purely on size: the cap has to bite before
-        // the bytes are copied to a temp file, since that copy is the cost
-        // being bounded.
+        // Rejected on size alone, before the temp-file copy.
         let bytes = sqlite_of(&[
             "CREATE TABLE t (x TEXT)",
             "INSERT INTO t VALUES ('AWS=AKIA0123456789ABCDEF')",

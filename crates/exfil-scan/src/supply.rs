@@ -1,22 +1,17 @@
 //! Supply-chain compromise detection.
 //!
-//! A [`Scanner`](crate::Scanner) over dependency manifests (npm `package.json`,
-//! Python `requirements*.txt`, Rust `Cargo.toml`) that flags the classic
-//! attack patterns *offline* — no feeds needed:
+//! A [`Scanner`](crate::Scanner) over npm `package.json`, Python
+//! `requirements*.txt` and Rust `Cargo.toml`, offline:
 //!
-//! - **Known-malicious packages** — names that only ever existed as malware
-//!   (e.g. `flatmap-stream`, `colourama`); an embedded list today, to be
-//!   superseded by downloadable IOC/OSV datasets.
-//! - **Typosquats** — dependencies one edit away from a very popular package
-//!   (`lodahs` → `lodash`, `reqeusts` → `requests`).
-//! - **Malicious install hooks** — npm `preinstall`/`install`/`postinstall`
-//!   scripts, escalated when they pipe the network into a shell, decode
-//!   base64, or eval.
-//! - **Insecure sources** — dependencies fetched over plain `http://`.
+//! - Known-malicious packages (`flatmap-stream`, `colourama`), from an
+//!   embedded list.
+//! - Typosquats one edit from a popular package (`lodahs` -> `lodash`).
+//! - npm install hooks, escalated when they pipe the network into a shell,
+//!   decode base64, or eval.
+//! - Dependencies fetched over plain `http://`.
 //!
-//! Version-pinned detection (known vulnerabilities, and packages that were
-//! briefly hijacked, e.g. `ua-parser-js`) lives in [`crate::vuln`], which
-//! matches lockfiles against a local OSV.dev index.
+//! Version-specific issues (CVEs, briefly hijacked packages like
+//! `ua-parser-js`) are in [`crate::vuln`].
 
 use std::path::Path;
 
@@ -25,9 +20,8 @@ use exfil_core::{Match, Severity, Snippet};
 
 use crate::Scanner;
 
-/// Packages that are malware outright — the name itself is the indicator.
-/// (Packages that were *temporarily* hijacked, like `ua-parser-js`, are NOT
-/// listed: flagging every use of a legitimate name would be all noise.)
+/// Packages that are malware outright. Temporarily hijacked packages (like
+/// `ua-parser-js`) are left out.
 const KNOWN_MALWARE: &[&str] = &[
     // npm
     "flatmap-stream",
@@ -47,10 +41,8 @@ const KNOWN_MALWARE: &[&str] = &[
 
 /// Very popular packages worth guarding against one-character typosquats.
 ///
-/// Names must be at least [`nearmiss::MIN_PROTECTED_LEN`] characters to have
-/// any effect — below that the one-edit neighbourhood is mostly legitimate
-/// packages — so `vue` and `syn` are deliberately absent rather than listed and
-/// silently inert.
+/// Shorter names than [`nearmiss::MIN_PROTECTED_LEN`] have no effect, so
+/// `vue` and `syn` are left out.
 ///
 /// [`nearmiss::MIN_PROTECTED_LEN`]: crate::nearmiss::MIN_PROTECTED_LEN
 const POPULAR: &[&str] = &[
@@ -89,24 +81,16 @@ const POPULAR: &[&str] = &[
     "rand",
 ];
 
-/// Install-hook script fragments that scream "downloader":
-/// network-to-shell pipes, base64 decoding, eval.
+/// Install-hook fragments that suggest a downloader: network-to-shell pipes,
+/// base64 decoding, eval.
 const HOOK_RED_FLAGS: &[&str] = &[
     "curl", "wget", "base64", "eval(", "eval ", "node -e", "| sh", "|sh", "| bash", "|bash",
 ];
 
-/// Real, widely-installed packages that happen to sit one edit from a name in
-/// [`POPULAR`], and are therefore not typosquats of it.
+/// Legitimate popular packages one edit from a name in [`POPULAR`] (`preact`
+/// and `react`). Without this, `--fail-on high` fails healthy builds.
 ///
-/// Spelling similarity is evidence, not a verdict, and this is the half the
-/// scanner cannot infer: `preact` really is one edit from `react`, and it is
-/// also a mainstream framework with millions of installs. Without this list the
-/// scanner reported the npm ecosystem's best-known projects as attacks on each
-/// other — at `High`, which with `--fail-on high` fails an entirely healthy
-/// build.
-///
-/// Kept beside [`POPULAR`] on purpose: adding a name to one is the moment to
-/// ask whether it belongs in the other.
+/// When adding to [`POPULAR`], check whether a neighbour belongs here.
 const NOT_TYPOSQUATS: &[&str] = &[
     "preact", // one edit from `react`
     "nuxt",   // one edit from `next`
@@ -115,11 +99,8 @@ const NOT_TYPOSQUATS: &[&str] = &[
 
 /// If `name` looks like a typosquat, return the popular package it imitates.
 ///
-/// Three things must hold: the name is not itself popular, it is not a known
-/// legitimate near neighbour, and it impersonates a popular name by the shared
-/// [`nearmiss`](crate::nearmiss) test — which is also where this check picked
-/// up homoglyph folding (`l0dash` → `lodash`) and the floor that stops `vue`
-/// from flagging `vuex`.
+/// The name must not be popular itself or a known legitimate neighbour, and
+/// must pass the [`nearmiss`](crate::nearmiss) test.
 fn typosquat_of(name: &str) -> Option<&'static str> {
     if POPULAR.contains(&name) || NOT_TYPOSQUATS.contains(&name) {
         return None;
@@ -240,8 +221,7 @@ impl SupplyChainScanner {
         }
         self.check_deps(path, content, &deps, out);
 
-        // Install hooks run arbitrary code on `npm install` — the single most
-        // abused supply-chain vector on npm.
+        // Install hooks run arbitrary code on `npm install`.
         if let Some(scripts) = json.get("scripts").and_then(|v| v.as_object()) {
             for hook in ["preinstall", "install", "postinstall"] {
                 let Some(script) = scripts.get(hook).and_then(|v| v.as_str()) else {
@@ -308,8 +288,7 @@ impl Scanner for SupplyChainScanner {
     }
 
     fn applies(&self, path: &Path) -> bool {
-        // `leaf_name`, not `file_name`: a manifest at a container's root has
-        // a path like `archive.zip!package.json`, where `!` is the separator.
+        // `leaf_name`, not `file_name`: `archive.zip!package.json` uses `!`.
         let Some(name) = exfil_core::leaf_name(path) else {
             return false;
         };
@@ -336,8 +315,7 @@ mod tests {
     use super::*;
 
     fn scan(name: &str, content: &str) -> Vec<Match> {
-        // A process-wide counter keeps each call in its own directory: tests
-        // run in parallel and two of them scan a file named `package.json`.
+        // Unique dir per call: parallel tests both write `package.json`.
         static UNIQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "exfil-supply-{}-{}",
@@ -413,21 +391,18 @@ mod tests {
         );
     }
 
-    /// Regression: spelling similarity was treated as a verdict, so three of
-    /// npm's best-known frameworks were reported as attacks on each other — at
-    /// `High`, which fails a healthy build under `--fail-on high`.
+    /// Regression: well-known frameworks were flagged as typosquats of each
+    /// other at `High`.
     #[test]
     fn mainstream_packages_are_not_typosquats_of_each_other() {
         for name in ["preact", "nuxt", "nest"] {
             assert_eq!(typosquat_of(name), None, "{name} is a real package");
         }
-        // The floor keeps a three-character name from flagging its own
-        // ecosystem's satellites.
+        // The length floor: `vue` doesn't flag `vuex`.
         assert_eq!(typosquat_of("vuex"), None);
         assert_eq!(typosquat_of("sync"), None);
 
-        // Actual squats still fire, including homoglyphs the package check
-        // never used to fold.
+        // Real squats still fire, including homoglyphs.
         assert_eq!(typosquat_of("lodahs"), Some("lodash"));
         assert_eq!(typosquat_of("l0dash"), Some("lodash"));
         assert_eq!(typosquat_of("reqeusts"), Some("requests"));
@@ -471,10 +446,8 @@ mod tests {
         assert_eq!(typosquat_of("serd"), Some("serde"));
         assert_eq!(typosquat_of("tokoi"), Some("tokio"));
     }
-    /// Regression: a manifest at a *container's root* has a path like
-    /// `archive.zip!package.json`, where `!` — not `/` — is the separator, so
-    /// `Path::file_name` returns the whole string. This scanner used to skip
-    /// those while finding the identical file one directory deeper.
+    /// Regression: `archive.zip!package.json` was skipped because
+    /// `Path::file_name` returns the whole string.
     #[test]
     fn a_manifest_at_a_container_root_is_still_recognised() {
         let s = SupplyChainScanner;
@@ -494,8 +467,7 @@ mod tests {
         }
     }
 
-    /// …and it must actually produce the finding, not merely accept the path:
-    /// the scan path reads the manifest's name a second time.
+    /// The scan must produce the finding too; it reads the name again.
     #[test]
     fn a_container_root_manifest_yields_its_findings() {
         let s = SupplyChainScanner;

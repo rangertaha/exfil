@@ -1,6 +1,6 @@
 //! rpm's sqlite package database (`rpmdb.sqlite`, RHEL 9 family and newer).
 //!
-//! Each row of the `Packages` table is one rpm *header* blob: big-endian
+//! Each row of the `Packages` table is one rpm header blob: big-endian
 //! `il` (entry count) and `dl` (data length), `il` 16-byte index entries
 //! `(tag, type, offset, count)`, then `dl` bytes of data.
 

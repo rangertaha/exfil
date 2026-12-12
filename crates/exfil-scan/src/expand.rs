@@ -1,26 +1,21 @@
-//! Archive expansion: a [`FileTask`] that turns a container's bytes into the
-//! [`VirtualFile`]s inside it, so every other scanner sees archived files
-//! without knowing anything about archives.
+//! Archive expansion: a [`FileTask`] that turns an archive's bytes into the
+//! [`VirtualFile`]s inside it.
 //!
-//! This is the `Bytes → Files` edge of the pipeline. The engine feeds the
-//! produced files back through the whole pipeline (with a recursion-depth cap),
-//! so an AWS key inside `dist.zip → app/.env` is found exactly as if `.env`
-//! sat on disk, and the file record gains a `contained_in` edge to the archive.
+//! This is the `Bytes -> Files` edge. The engine feeds the files back through
+//! the pipeline (with a depth cap), and each gets a `contained_in` edge to the
+//! archive.
 //!
 //! Supported: zip (`.zip`, `.jar`, `.war`), tar (`.tar`), gzipped tar
 //! (`.tar.gz`, `.tgz`), and single-member gzip (`.gz`).
 //!
 //! # Safety
 //!
-//! Untrusted archives are hostile input, so expansion is bounded by the shared
-//! [`container::Limits`](crate::container::Limits): a per-file size cap, a
-//! total-output cap, and a file-count cap defuse decompression bombs. Anything
-//! over a limit is skipped, and unreadable archives yield no files rather than
-//! failing the scan.
+//! Bounded by [`container::Limits`](crate::container::Limits) (per-file,
+//! total, and file-count caps) against decompression bombs. Unreadable
+//! archives yield no files rather than failing the scan.
 //!
-//! The caps bound *output*, never how much of the archive is inspected — an
-//! archive is only as safe as the parts of it that were actually looked at, and
-//! padding the front of one is far cheaper than authoring the payload behind it.
+//! The caps bound output, not how much of the archive is inspected, so
+//! padding can't push a payload out of reach.
 
 use std::io::Read;
 use std::path::Path;
@@ -85,8 +80,7 @@ impl FileTask for ArchiveExpander {
         Self::kind_of(path).is_some()
     }
 
-    /// Archives are binary by nature — decompressing them is exactly this
-    /// task's job, so it must not be held back from binary content.
+    /// Archives are binary.
     fn binary_safe(&self) -> bool {
         true
     }
@@ -120,10 +114,8 @@ fn gunzip(bytes: &[u8], cap: usize) -> Vec<u8> {
 
 /// Expand a zip archive, skipping directories and oversize entries.
 ///
-/// Every entry in the central directory is *inspected*; only the ones that
-/// yield a file spend budget. Walking the whole directory is what stops an
-/// archive padded with empty entries from pushing real content out of reach —
-/// this used to stop at index `max_entries` and miss everything after it.
+/// Walks the whole central directory; only entries that yield a file spend
+/// budget, so padding with empty entries can't hide what follows.
 fn expand_zip(container: &str, bytes: &[u8], limits: &Limits) -> Vec<VirtualFile> {
     let reader = std::io::Cursor::new(bytes);
     let Ok(mut archive) = zip::ZipArchive::new(reader) else {
@@ -140,13 +132,11 @@ fn expand_zip(container: &str, bytes: &[u8], limits: &Limits) -> Vec<VirtualFile
         if !entry.is_file() {
             continue;
         }
-        // Refuse on the declared size before decompressing, so a bomb never
-        // gets the chance to inflate.
+        // Refuse on the declared size before decompressing.
         if entry.size() as usize > limits.max_file_bytes {
             continue;
         }
-        // zip 9's `name()` returns `Result<Cow<str>, _>`; skip entries whose
-        // name is not valid UTF-8 rather than guessing an encoding.
+        // Skip names that aren't valid UTF-8 rather than guess an encoding.
         let Ok(name) = entry.name().map(|n| n.to_string()) else {
             continue;
         };
@@ -158,8 +148,8 @@ fn expand_zip(container: &str, bytes: &[u8], limits: &Limits) -> Vec<VirtualFile
         {
             continue;
         }
-        // A half-decompressed member is not half a file, so oversize entries
-        // are dropped rather than clamped.
+        // Oversize entries are dropped, not clamped: half a deflate stream is
+        // useless.
         if out.push(&name, buf).is_stop() {
             break;
         }
@@ -200,15 +190,14 @@ fn expand_tar(container: &str, bytes: &[u8], limits: &Limits) -> Vec<VirtualFile
     out.finish()
 }
 
-/// Expand a single-member gzip file (`foo.txt.gz` → `foo.txt`).
+/// Expand a single-member gzip file (`foo.txt.gz` -> `foo.txt`).
 fn expand_gz(path: &Path, container: &str, bytes: &[u8], limits: &Limits) -> Vec<VirtualFile> {
     let decoded = gunzip(bytes, limits.max_file_bytes);
     if decoded.is_empty() {
         return Vec::new();
     }
-    // Drop one trailing `.gz` for the inner name — `strip_suffix`, not
-    // `trim_end_matches`, which would eat every repetition and turn
-    // `archive.gz.gz` into `archive`.
+    // `strip_suffix`, not `trim_end_matches`, so `archive.gz.gz` becomes
+    // `archive.gz`.
     let inner = exfil_core::leaf_name(path)
         .map(|n| n.strip_suffix(".gz").unwrap_or(n).to_string())
         .filter(|n| !n.is_empty())
@@ -270,8 +259,7 @@ mod tests {
         assert_eq!(files[0].path, "lib.jar!META-INF/x");
     }
 
-    /// Concatenated gzip members are one file to `gunzip`; the second member
-    /// must not be invisible.
+    /// Concatenated gzip members are one file to `gunzip`, so read them all.
     #[test]
     fn every_gzip_member_is_expanded() {
         let mut gz = Vec::new();
@@ -412,10 +400,8 @@ mod tests {
         assert_eq!(files.len(), 2, "capped at max_entries");
     }
 
-    /// Regression: the zip walk stopped at central-directory index
-    /// `max_entries`, so entries that emitted nothing still consumed the
-    /// budget. Padding an archive with empty directory entries — cheap to
-    /// author, a few dozen bytes each — hid everything filed behind them.
+    /// Regression: the zip walk stopped at index `max_entries`, so empty
+    /// directory entries used up the budget and hid what came after.
     #[test]
     fn directory_padding_cannot_hide_a_later_entry() {
         let mut buf = Vec::new();
@@ -429,8 +415,7 @@ mod tests {
             w.write_all(b"AWS=AKIA0123456789ABCDEF\n").unwrap();
             w.finish().unwrap();
         }
-        // A budget smaller than the padding: under the old index-based cap the
-        // walk never reached the payload at all.
+        // Budget smaller than the padding.
         let exp = ArchiveExpander::with_limits(Limits {
             max_files: 4,
             ..Limits::default()

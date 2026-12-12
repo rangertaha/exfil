@@ -7,8 +7,8 @@ use std::process::{Command, Output};
 const SECRET_LINE: &str = "export AWS_ACCESS_KEY_ID=AKIA0123456789ABCDEF\n";
 
 fn exfil(store: &Path, args: &[&str]) -> Output {
-    // Point the catalog at a non-existent dir so scans use only the built-in
-    // rules — never the developer's real ~/.config/exfil/catalog.
+    // Point the catalog at a non-existent dir so scans use only built-in
+    // rules, never the real ~/.config/exfil/catalog.
     let no_catalog = store.parent().unwrap_or(store).join("no-catalog");
     Command::new(env!("CARGO_BIN_EXE_exfil"))
         .arg("--store")
@@ -148,8 +148,8 @@ fn scan_search_get_clean_roundtrip() {
 
 #[test]
 fn scan_ports_without_a_target_is_rejected() {
-    // `--ports` only makes sense sweeping a host/CIDR target; without one it
-    // must error, not silently fall through to a plain local directory scan.
+    // `--ports` needs a host/CIDR target; without one it must error, not fall
+    // back to a local directory scan.
     let sb = Sandbox::new("ports-no-target");
     let out = exfil(&sb.store, &["scan", "--ports", "22,80"]);
     assert!(!out.status.success());
@@ -289,7 +289,7 @@ fn mcp_legacy_and_modern_sessions() {
             .to_string()
     };
 
-    // Legacy: initialize → initialized → tools/list → scan → search → a typo.
+    // Legacy: initialize -> initialized -> tools/list -> scan -> search -> a typo.
     let legacy = session(&[
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                "params": {"protocolVersion": "2025-06-18", "capabilities": {},
@@ -347,7 +347,7 @@ fn mcp_legacy_and_modern_sessions() {
         got[0]
     );
 
-    // Modern: discover → a call carrying its version and capabilities → a
+    // Modern: discover -> a call carrying its version and capabilities -> a
     // version this server does not speak.
     let meta = |v: &str| {
         json!({"io.modelcontextprotocol/protocolVersion": v,
@@ -553,8 +553,7 @@ fn clamav_signatures_from_config() {
     assert!(text.contains("clamav:Test.Body.Sig"), "body sig:\n{text}");
 }
 
-/// The MCP server exposes exfil's whole surface, not just graph queries: an
-/// agent can run a scan and then read the findings it just produced.
+/// Over MCP, an agent can run a scan and then read the findings it produced.
 #[test]
 fn mcp_server_scans_and_lists_the_wider_surface() {
     use std::io::Write;
@@ -618,7 +617,7 @@ fn mcp_server_scans_and_lists_the_wider_surface() {
         "{scanned}"
     );
 
-    // …and the very next tool call sees its findings.
+    // The next tool call sees its findings.
     let stats: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     assert_eq!(
         stats["result"]["structuredContent"]["findings"],
@@ -689,12 +688,12 @@ fn both_model_kinds_train_store_and_rank() {
     let out = exfil_catalog(&sb.store, &catalog, &["scan", sb.tree.to_str().unwrap()]);
     assert!(out.status.success(), "{}", stderr(&out));
 
-    // The sequence model is the default…
+    // The sequence model is the default.
     let out = exfil_catalog(&sb.store, &catalog, &["train"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).contains("(path-hmm)"), "{}", stdout(&out));
 
-    // …and the directory prior is a flag away, stored under its own name.
+    // The directory prior is a flag away, stored under its own name.
     let out = exfil_catalog(
         &sb.store,
         &catalog,
@@ -703,8 +702,7 @@ fn both_model_kinds_train_store_and_rank() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).contains("(dir-prior)"), "{}", stdout(&out));
 
-    // Each loads back as the kind it was written as — the tag survives a round
-    // trip through the catalog, which is the whole point of storing it.
+    // Each loads back as the kind it was written as.
     let out = exfil_catalog(&sb.store, &catalog, &["model", "get", "cheap"]);
     let text = stdout(&out);
     assert!(text.contains("kind          dir-prior"), "{text}");
@@ -736,8 +734,7 @@ fn both_model_kinds_train_store_and_rank() {
         );
     }
 
-    // Naming a model that is not there is an error, not a silent fall back to
-    // walk order: the caller asked for a ranking and would not have got one.
+    // Naming a missing model is an error, not a silent fallback to walk order.
     let out = exfil_catalog(
         &sb.store,
         &catalog,
@@ -754,7 +751,7 @@ fn both_model_kinds_train_store_and_rank() {
     assert!(err.contains("no model \"typo\""), "{err}");
     assert!(err.contains("cheap"), "it should list what is there: {err}");
 
-    // An unknown *kind* is refused by the parser, with the choices.
+    // An unknown kind is refused by the parser, with the choices.
     let out = exfil_catalog(&sb.store, &catalog, &["train", "--model", "neural-net"]);
     assert!(!out.status.success());
     assert!(
@@ -803,8 +800,7 @@ fn datasets_update_reads_the_configured_entries() {
     let sb = Sandbox::new("dsupdate");
     let catalog = sb.base.join("catalog");
 
-    // A config with no [[update]] entries says so rather than silently doing
-    // nothing.
+    // A config with no [[update]] entries says so.
     let bare = sb.base.join("bare.toml");
     std::fs::write(&bare, "store = \".exfil\"\n").unwrap();
     let out = exfil_catalog(
@@ -820,7 +816,7 @@ fn datasets_update_reads_the_configured_entries() {
     );
 
     // With an entry configured, a bare `update` fetches it and stores it under
-    // the *config's* name, not the source's.
+    // the config's name, not the source's.
     let cfg = sb.base.join("exfil.toml");
     std::fs::write(
         &cfg,
@@ -839,8 +835,8 @@ fn datasets_update_reads_the_configured_entries() {
         stdout(&out)
     );
 
-    // The name resolves against the config, so `update house-rules` is that
-    // entry — not a source called "house-rules", which does not exist.
+    // `update house-rules` resolves to the config entry, not a source of that
+    // name.
     let out = exfil_catalog(
         &sb.store,
         &catalog,
@@ -875,7 +871,7 @@ fn datasets_update_reads_the_configured_entries() {
     assert!(stdout(&out).contains("updated"), "{}", stdout(&out));
 
     // A reference that resolves to nothing is reported, and the command still
-    // exits zero — one dead feed must not fail the whole update.
+    // exits zero: one dead feed must not fail the whole update.
     let out = exfil_catalog(
         &sb.store,
         &catalog,
@@ -919,8 +915,8 @@ fn report_writes_a_file_and_validates_the_format_first() {
     let body = std::fs::read_to_string(&path).unwrap();
     assert!(body.contains("aws-access-key-id"), "{body}");
 
-    // An unknown format is rejected *before* the file is touched, so a typo
-    // cannot truncate a good report from a previous run.
+    // An unknown format is rejected before the file is touched, so a typo
+    // can't truncate an existing report.
     let out = exfil(
         &sb.store,
         &["report", "-f", "nope", "-o", path.to_str().unwrap()],
@@ -937,7 +933,7 @@ fn report_writes_a_file_and_validates_the_format_first() {
         "the existing report must survive a bad format"
     );
 
-    // With no --out it writes to stdout, so it is a superset of `analyze`.
+    // With no --out it writes to stdout.
     let out = exfil(&sb.store, &["report", "-f", "json"]);
     assert!(out.status.success());
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("valid json report");
@@ -969,8 +965,8 @@ fn fail_on_gates_only_the_scanned_tree_and_exits_two() {
         stderr(&out)
     );
 
-    // Scanning the tree that does hold one trips the gate, with code 2 —
-    // distinguishable from code 1, which means exfil itself failed.
+    // Scanning the tree that holds one trips the gate with code 2 (code 1
+    // means exfil itself failed).
     let out = exfil(
         &sb.store,
         &["scan", other.to_str().unwrap(), "--fail-on", "critical"],
@@ -978,15 +974,14 @@ fn fail_on_gates_only_the_scanned_tree_and_exits_two() {
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(stderr(&out).contains("at or above"), "{}", stderr(&out));
 
-    // And a real error still exits 1, so the two stay distinguishable.
+    // A real error still exits 1.
     let out = exfil(&sb.store, &["search", "bogus=1"]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
 }
 
-/// The gate's tree and the stored paths must be compared in the same form.
-/// Scanning through a symlink (macOS's `/var` → `/private/var`, where every
-/// temp dir lives) stores the paths as walked, so a gate scoped to the
-/// canonical path saw nothing and passed.
+/// The gate's tree and stored paths must be compared in the same form.
+/// Scanning through a symlink (macOS's `/var` -> `/private/var`) stores paths
+/// as walked, so a gate scoped to the canonical path saw nothing and passed.
 #[cfg(unix)]
 #[test]
 fn fail_on_gates_a_tree_scanned_through_a_symlink() {

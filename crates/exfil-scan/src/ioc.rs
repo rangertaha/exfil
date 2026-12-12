@@ -1,19 +1,12 @@
 //! Indicator-of-compromise (IOC) matching.
 //!
-//! IOC feeds come in two shapes, and exfil handles both through the ordinary
-//! rule/dataset/catalog pipeline — no bespoke storage:
+//! IOC feeds are ordinary datasets of [`Rule`](exfil_core::Rule)s:
 //!
-//! - **Content indicators** (domains, IPs, URLs, filenames, strings) are just
-//!   regex [`Rule`](exfil_core::Rule)s whose pattern matches the indicator, so
-//!   the [`RegexScanner`](crate::RegexScanner) already finds them.
-//! - **File-hash indicators** (md5/sha1/sha256 of known-bad files) are rules
-//!   whose pattern is `"<algo>:<hex>"`, matched by the [`HashIocScanner`] here
-//!   against each file's computed digest rather than its content.
-//!
-//! Because both are `Rule`s, an IOC feed is just a dataset: `exfil pull` /
-//! `datasets add` load it, and scans apply it. The regex scanner skips the
-//! `algo:hash` rules (via [`is_hash_ioc`]) so they aren't misread as content
-//! patterns, and this scanner claims them.
+//! - Content indicators (domains, IPs, URLs, filenames, strings) are regex
+//!   rules, found by the [`RegexScanner`](crate::RegexScanner).
+//! - File-hash indicators have pattern `"<algo>:<hex>"` and are matched by
+//!   [`HashIocScanner`] against each file's digest. The regex scanner skips
+//!   them via [`is_hash_ioc`].
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -34,9 +27,7 @@ pub enum Algo {
     Sha256,
 }
 
-/// Parse a hash-IOC rule pattern `"<algo>:<hex>"` into its parts. Returns
-/// `None` for anything else (e.g. a normal content regex), so the regex scanner
-/// can skip exactly the hash IOCs this scanner consumes.
+/// Parse a hash-IOC rule pattern `"<algo>:<hex>"`. `None` for anything else.
 pub fn is_hash_ioc(pattern: &str) -> Option<(Algo, String)> {
     let (algo, hash) = pattern.split_once(':')?;
     let algo = match algo.to_ascii_lowercase().as_str() {
@@ -67,9 +58,9 @@ struct IocMeta {
 
 /// Matches file digests against a set of known-bad hashes from IOC feeds.
 pub struct HashIocScanner {
-    /// Which digests any loaded IOC uses (so we compute only what's needed).
+    /// Digests any loaded IOC uses; only these are computed.
     algos: HashSet<Algo>,
-    /// (algo, lowercase hex) → the IOC's metadata.
+    /// (algo, lowercase hex) -> the IOC's metadata.
     sigs: HashMap<(Algo, String), IocMeta>,
 }
 
@@ -122,8 +113,7 @@ impl Scanner for HashIocScanner {
         "ioc-hash"
     }
 
-    /// A whole-file hash is as meaningful for a binary as for text, and the
-    /// files hash IOCs name are mostly binaries.
+    /// Hash IOCs mostly name binaries.
     fn binary_safe(&self) -> bool {
         true
     }
@@ -174,8 +164,7 @@ mod tests {
         }
     }
 
-    /// Malware is binary: a hash IOC must match a file the engine only hands
-    /// to binary-safe tasks.
+    /// A hash IOC must match a binary file.
     #[test]
     fn hash_iocs_match_binary_files() {
         use sha2::{Digest, Sha256};
@@ -255,7 +244,7 @@ mod tests {
             hash_rule("by-sha256", &format!("sha256:{sha256}")),
         ]);
         let m = scanner.scan(Path::new("f"), content).unwrap();
-        // Both algorithms match the same file → two findings.
+        // Both algorithms match the same file: two findings.
         assert_eq!(m.len(), 2);
     }
 }

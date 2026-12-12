@@ -406,14 +406,11 @@ fn input_named(s: &str) -> Option<Input> {
 
 /// Move a module's `import` statements to just after its `package` line.
 ///
-/// regorus (like OPA in strict mode) rejects an `import` that appears after a
-/// rule or definition, but some Trivy checks place one there, and OPA accepts
-/// them, so for Trivy compatibility we put every top-level import back where
-/// the language wants it. Only lines that begin an `import` statement at the
-/// start of the line are moved, so an `import` inside a rule body or a string
-/// is left alone. Line numbers below the package line may shift, which only
-/// affects a parse error's reported line, never a finding's (those come from
-/// the scanned file).
+/// regorus (like OPA in strict mode) rejects an `import` after a rule, but
+/// some Trivy checks have one there and OPA accepts it. Only `import` at the
+/// start of a line is moved, so one inside a rule body or a string is left
+/// alone. Moving lines only shifts a parse error's reported line, never a
+/// finding's.
 fn hoist_imports(source: &str) -> String {
     let lines: Vec<&str> = source.lines().collect();
     let is_import = |l: &&str| l.starts_with("import ");

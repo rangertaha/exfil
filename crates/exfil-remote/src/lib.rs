@@ -23,20 +23,16 @@ pub use web::WebFs;
 
 /// Every plugin that publishes a config schema.
 ///
-/// Lives here, beside the plugins themselves, rather than in the CLI binary:
-/// the MCP server writes plugin overrides too, and a registry only the binary
-/// could see meant the server had nothing to validate against — it stored
-/// whatever it was handed, and an invalid override is silently ignored at read
-/// time, which looks exactly like the setting having no effect.
+/// Lives here rather than in the CLI binary so the MCP server can validate
+/// the overrides it writes: an invalid one is silently ignored at read time.
 pub const PLUGIN_SCHEMAS: &[exfil_config::PluginSchema] =
     &[netscan::PLUGIN_SCHEMA, web::PLUGIN_SCHEMA];
 
 /// Resolve a setting's effective value: a catalog override, else the config
 /// file's `[plugins.<plugin>]` table, else the field's own schema default.
-/// Best-effort — a store/config read failure, or a value that fails the
-/// field's own validation (e.g. a hand-edited config out of range), just
-/// falls through to the next layer rather than erroring, with a warning so
-/// an ignored value isn't silently mistaken for one that took effect.
+/// Best-effort: a store/config read failure, or a value that fails the
+/// field's validation (e.g. a hand-edited config out of range), falls through
+/// to the next layer with a warning instead of an error.
 pub async fn resolve_plugin_setting(
     config: Option<&std::path::Path>,
     plugin: &str,

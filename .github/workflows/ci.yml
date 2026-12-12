@@ -56,10 +56,8 @@ jobs:
           [ -f test.log ] || exit 0 # an earlier step failed; nothing ran
           awk -f .github/scripts/annotate-test-failures.awk test.log
 
-  # Supply-chain hygiene (platform-independent, so it runs once). Licenses,
-  # banned/duplicate crates, source registries and RustSec advisories are all
-  # enforced. An advisory that does not affect exfil is ignored in deny.toml
-  # with the reason, never by skipping the check.
+  # cargo-deny: licenses, bans, sources and RustSec advisories. Runs once. An
+  # advisory that doesn't affect exfil is ignored in deny.toml with the reason.
   deny:
     runs-on: ubuntu-latest
     steps:

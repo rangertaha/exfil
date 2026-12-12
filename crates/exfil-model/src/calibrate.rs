@@ -1,14 +1,11 @@
 //! Turning a likelihood ratio into a probability.
 //!
-//! A ratio between two chains ranks well and calibrates badly: on a corpus that
-//! separates, the raw log-odds run into the hundreds and the scores pile up at
-//! 0 and 1. Platt scaling fits a two-parameter logistic that rescales them, so
-//! "0.7" can mean roughly seven in ten.
+//! Raw log-odds rank well but calibrate badly: on a separable corpus they run
+//! into the hundreds and scores pile up at 0 and 1. Platt scaling rescales
+//! them so "0.7" means roughly seven in ten.
 //!
-//! The map is only ever *applied* here. Deciding what to fit it on — which is
-//! where the honesty lives, since fitting on the model's own training data
-//! would bake in the overconfidence it is meant to correct — belongs to the
-//! trainer.
+//! The map is only applied here. Choosing what to fit it on belongs to the
+//! trainer (fitting on the training data would keep the overconfidence).
 
 /// The identity calibration: pass the raw log-odds straight through.
 pub fn identity_platt() -> (f64, f64) {
@@ -29,14 +26,11 @@ pub fn logistic(z: f64) -> f64 {
 /// Fit Platt scaling: the `(slope, intercept)` of a logistic regression of the
 /// label on the raw log-odds.
 ///
-/// Plain gradient descent on cross-entropy — a two-parameter fit, so there is
-/// no need for anything cleverer. The labels are smoothed toward the interior
-/// (Platt's own correction) so a perfectly separable calibration set drives the
-/// slope to infinity instead of converging.
+/// Gradient descent on cross-entropy. Labels are smoothed toward the interior
+/// (Platt's correction) so a separable set doesn't drive the slope to infinity.
 ///
-/// Returns the identity when there is too little to fit, or when the fit
-/// produced a non-finite or non-monotonic result: a calibration that reorders
-/// the ranking would be worse than none at all.
+/// Returns the identity when there is too little to fit, or the fit is
+/// non-finite or non-monotonic: reordering the ranking is worse than nothing.
 pub fn fit_platt(pairs: &[(f64, bool)]) -> (f64, f64) {
     let pos = pairs.iter().filter(|(_, y)| *y).count();
     let neg = pairs.len() - pos;
@@ -75,7 +69,7 @@ pub fn fit_platt(pairs: &[(f64, bool)]) -> (f64, f64) {
     // Undo the input scaling so the parameters apply to the raw log-odds.
     let a = a / scale;
     if !a.is_finite() || !b.is_finite() || a <= 0.0 {
-        // A non-positive slope would invert the ranking — refuse it.
+        // A non-positive slope would invert the ranking.
         return identity_platt();
     }
     (a, b)

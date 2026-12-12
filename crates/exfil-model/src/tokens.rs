@@ -1,10 +1,8 @@
-//! What the model actually observes: a path reduced to a token sequence, and
-//! the vocabulary that indexes those tokens.
+//! What the model observes: a path reduced to a token sequence, and the
+//! vocabulary that indexes those tokens.
 //!
-//! This is the model's inductive bias, and it is deliberately small. A path is
-//! split into components, lowercased, and its filename replaced by its
-//! extension — everything the model can generalise from, and nothing it can
-//! only memorise.
+//! Components are lowercased and the filename is replaced by its extension,
+//! so the model generalises rather than memorises.
 
 use std::collections::BTreeMap;
 
@@ -14,16 +12,12 @@ pub const UNK: usize = 0;
 /// Split a path into the token sequence the model observes: lowercased path
 /// components, with the final component replaced by its extension.
 ///
-/// The filename itself is deliberately dropped. Filenames are near-unique, so
-/// they carry almost no transferable signal and would bloat the vocabulary;
-/// the extension is what generalises (`.pem` and `.env` mean something
-/// everywhere, `report-2024-final-v3.pem` means something only here).
+/// Filenames are near-unique, carry little transferable signal and would bloat
+/// the vocabulary; the extension (`.pem`, `.env`) is what generalises.
 pub fn tokenize(path: &str) -> Vec<String> {
-    // `!` separates a container from what is inside it
-    // (`archive.zip!inner/app.py`). Splitting on it as well gives the model the
-    // container as its own observation — "this file came out of an archive" is
-    // real signal — and stops an extensionless entry at a container root from
-    // yielding a junk token like `<ext:zip!readme>`.
+    // Also split on `!` (container separator, `archive.zip!inner/app.py`): the
+    // container becomes its own token, and an extensionless entry at a container
+    // root doesn't yield a junk token like `<ext:zip!readme>`.
     let parts: Vec<&str> = path
         .split(['/', '\\', '!'])
         .filter(|p| !p.is_empty() && *p != ".")
@@ -54,8 +48,8 @@ pub fn build_vocab(samples: &[(String, bool)], cap: usize) -> BTreeMap<String, u
         }
     }
     let mut ranked: Vec<(String, u64)> = counts.into_iter().collect();
-    // Frequency first, then the token itself, so a tie never depends on hash
-    // order — the same corpus must always produce the same model.
+    // Frequency, then the token, so ties never depend on hash order and the
+    // same corpus always gives the same model.
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ranked
         .into_iter()

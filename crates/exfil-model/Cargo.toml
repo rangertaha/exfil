@@ -6,9 +6,8 @@ license.workspace = true
 
 [dependencies]
 serde = { workspace = true }
-# The crate owns the stored form of a model, including how to read one written
-# before the kind tag existed. Both front ends load models, so the fallback
-# lives here rather than being duplicated (and drifting) in each.
+# Owns the stored model format, including models written before the kind
+# tag, so both front ends share one loader.
 serde_json = { workspace = true }
 
 [lints]

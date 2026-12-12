@@ -1,20 +1,15 @@
 //! Domain typosquatting / brand-impersonation detection.
 //!
-//! This is the first *checker* plugin built on the [`Indicators`] seam: it is an
-//! `Indicators → Matches` task (like the taint scanner is `Ast → Matches`), so
-//! it reuses the domains the [`IndicatorExtractor`](crate::indicator) already
-//! pulled from a file — no re-scan. It flags two phishing patterns against a
-//! list of protected brands:
+//! An offline `Indicators -> Matches` task over domains from the
+//! [`IndicatorExtractor`](crate::indicator) and the [`Indicators`] it
+//! produces. Flags, against a list of protected brands:
 //!
-//! 1. **Lookalike registrable domain** — `paypa1.com`, `g00gle.com`,
-//!    `micrsoft.com`: the registrable label is a homoglyph or single-edit
-//!    variant of a brand.
-//! 2. **Brand as a subdomain of another domain** — `paypal.secure-login.com`:
-//!    the brand name appears as a subdomain label while the actual registrable
-//!    domain belongs to someone else.
+//! 1. Lookalike registrable domains (`paypa1.com`, `g00gle.com`,
+//!    `micrsoft.com`): homoglyph or single-edit variants of a brand.
+//! 2. A brand as a subdomain of someone else's domain
+//!    (`paypal.secure-login.com`).
 //!
-//! It is fully offline. Detection favors precision: exact brand domains and
-//! their real subdomains never fire.
+//! Exact brand domains and their real subdomains never fire.
 
 use std::path::Path;
 
@@ -150,9 +145,7 @@ impl FileTask for DomainTyposquatScanner {
     }
 }
 
-/// Whether `label` impersonates `brand` — the shared near-miss test, which
-/// also supplies the short-name floor and the homoglyph folding this scanner
-/// used to carry its own copy of.
+/// Whether `label` impersonates `brand`, via the shared near-miss test.
 fn is_lookalike(label: &str, brand: &str) -> bool {
     crate::nearmiss::impersonates(label, brand)
 }
@@ -231,7 +224,7 @@ mod tests {
     #[test]
     fn custom_brands_and_multi_digit_homoglyphs() {
         let s = DomainTyposquatScanner::with_brands(vec!["greats".into()]);
-        // "9r3475" folds (9→g, 3→e, 4→a, 7→t, 5→s) to the brand "greats".
+        // "9r3475" folds (9->g, 3->e, 4->a, 7->t, 5->s) to the brand "greats".
         let m = s.analyze(&ind(&["9r3475.com"]), "f");
         assert_eq!(m.len(), 1, "{m:?}");
         // The exact brand isn't a typosquat, and a single-label host is ignored.

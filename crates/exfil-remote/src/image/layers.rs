@@ -8,7 +8,7 @@
 //! run, but anyone who pulls the image can still extract them, so a secret in
 //! one of them is a real leak.
 //!
-//! Nothing here holds file contents. A layer is indexed once (path → offset
+//! Nothing here holds file contents. A layer is indexed once (path -> offset
 //! and size inside its uncompressed tar on disk), and [`read_entry`] reads
 //! one file back on demand.
 
@@ -147,7 +147,7 @@ impl View {
         let mut view = View::default();
         for (n, layer) in layers.into_iter().enumerate() {
             let by = n + 1; // 1-based layer doing the deleting
-                            // Opaque directories and whiteouts apply to the layers *below*,
+                            // Opaque directories and whiteouts apply to the layers below,
                             // so they run before this layer's own entries go in.
             for dir in &layer.opaque {
                 let prefix = if dir == "/" {
@@ -317,7 +317,7 @@ pub fn read_entry(tars: &[PathBuf], e: &Entry, max: u64) -> Result<Vec<u8>> {
 /// Longest symlink chain [`View::resolve`] follows.
 const MAX_SYMLINK_HOPS: usize = 40;
 
-/// A tar entry path as an absolute image path (`./etc/x` → `/etc/x`), or
+/// A tar entry path as an absolute image path (`./etc/x` -> `/etc/x`), or
 /// `None` when it climbs out of the root with `..` or names the root itself.
 fn normalize(raw: &str) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();

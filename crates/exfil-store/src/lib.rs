@@ -1537,7 +1537,7 @@ impl Store {
             .with_context(|| format!("remove dataset {name}"))
     }
 
-    /// Graph of findings (filtered like [`search_findings`]) with their files
+    /// Graph of findings (filtered like [`search_findings`](Self::search_findings)) with their files
     /// and rules.
     pub async fn graph(&self, filter: &str) -> Result<Graph> {
         let findings = self.search_findings(filter).await?;

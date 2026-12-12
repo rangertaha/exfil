@@ -1,20 +1,17 @@
 //! End-to-end journeys through the real `exfil` binary.
 //!
-//! `cli.rs` covers commands one at a time. This file covers the paths a person
-//! actually walks — scan, then ask what was found, then act on it — where the
-//! interesting failures live *between* commands: a run named by one command and
-//! addressed by the next, a model trained from stored scans and used to rank
-//! the following one, a gate that reads what earlier scans wrote.
+//! `cli.rs` tests commands one at a time; these test sequences of them (a run
+//! named by one command and used by the next, a model trained on stored scans
+//! then used to rank, a gate reading earlier scans).
 //!
-//! Everything is built in a temp directory rather than read from `e2e/files`,
-//! so the suite runs anywhere without `python3 e2e/generate.py` having been run
-//! first, and a fixture edit can never silently change what is asserted here.
+//! Fixtures are built in a temp directory rather than read from `e2e/files`,
+//! so the suite doesn't depend on `python3 e2e/generate.py`.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-/// Run `exfil` against an isolated store *and* an isolated catalog, so a
-/// developer's real `~/.local/share/exfil` is never read or written.
+/// Run `exfil` with an isolated store and catalog, so the real
+/// `~/.local/share/exfil` is never touched.
 fn exfil(sb: &Journey, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_exfil"))
         .arg("--store")
@@ -32,11 +29,8 @@ fn err(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
-/// The `n` from a trailing `"{n} finding(s)"` line.
-///
-/// Tests assert on the number rather than the phrase: every one of these
-/// summary lines is printed whatever the count, so `contains("finding(s)")` is
-/// satisfied by `0 finding(s)` and cannot fail.
+/// The `n` from a trailing `"{n} finding(s)"` line. Assert on the number:
+/// the phrase is printed even for 0.
 fn finding_count(text: &str) -> u64 {
     text.lines()
         .rev()
@@ -45,10 +39,8 @@ fn finding_count(text: &str) -> u64 {
         .unwrap_or_else(|| panic!("no `N finding(s)` line in:\n{text}"))
 }
 
-/// The `m` from a scan summary's `"({m} unchanged)"`.
-///
-/// Same trap: the summary line always contains the word `unchanged`, so
-/// asserting the word proves only that a scan printed a summary.
+/// The `m` from a scan summary's `"({m} unchanged)"`. The word is always
+/// printed, so assert on the number.
 fn unchanged_count(text: &str) -> u64 {
     text.lines()
         .find_map(|l| l.split_once(" unchanged)"))
@@ -56,8 +48,8 @@ fn unchanged_count(text: &str) -> u64 {
         .unwrap_or_else(|| panic!("no `(N unchanged)` in:\n{text}"))
 }
 
-/// A scan target with enough variety that ranking and reporting have something
-/// to say: secrets in some places, clean files in others, several directories.
+/// A varied scan target: secrets in some places, clean files in others,
+/// several directories.
 struct Journey {
     base: PathBuf,
     tree: PathBuf,
@@ -94,10 +86,8 @@ impl Journey {
         )
         .unwrap();
 
-        // A secret inside an archive. Nothing in this suite used to reach the
-        // container path, so every journey asserted over a tree where files and
-        // records were one-to-one — the arrangement in which an archive losing
-        // its contents on rescan is invisible.
+        // A secret inside an archive, so files and records aren't one-to-one
+        // and an archive losing its contents on rescan would show.
         {
             use std::io::Write;
             let mut buf = Vec::new();
@@ -112,7 +102,7 @@ impl Journey {
             std::fs::write(tree.join("deploy/bundle.zip"), &buf).unwrap();
         }
 
-        // Bulk that should stay quiet, so "found nothing here" is meaningful.
+        // Clean bulk that should produce nothing.
         let docs = tree.join("docs/guide");
         std::fs::create_dir_all(&docs).unwrap();
         for i in 0..12 {
@@ -138,7 +128,7 @@ impl Drop for Journey {
     }
 }
 
-/// scan → the run is addressable → every read path agrees on what it found.
+/// scan -> the run is addressable -> every read path agrees on what it found.
 #[test]
 fn a_named_scan_is_addressable_by_every_read_path() {
     let j = Journey::new("named");
@@ -150,9 +140,7 @@ fn a_named_scan_is_addressable_by_every_read_path() {
     // The run's own findings, reached three different ways, must agree.
     let by_filter = exfil(&j, &["search", "run=nightly"]);
     assert!(by_filter.status.success(), "{}", err(&by_filter));
-    // The count, not the word: the output ends `"{n} finding(s)"`, so asserting
-    // the phrase is present is satisfied by `0 finding(s)` — which is exactly
-    // the result a broken `run=` filter produces.
+    // Check the count: a broken `run=` filter prints `0 finding(s)`.
     let searched = finding_count(&out(&by_filter));
     assert!(
         searched > 0,
@@ -168,8 +156,7 @@ fn a_named_scan_is_addressable_by_every_read_path() {
         "search and report disagree about the same run"
     );
 
-    // `analyze` is the glance over the same run: no finding list, but its
-    // counts must match the document's or the two are lying to each other.
+    // `analyze` counts for the same run must match the report's.
     let glance = exfil(&j, &["analyze", "-n", "nightly"]);
     assert!(glance.status.success(), "{}", err(&glance));
     let n = a["summary"]["findings"].as_u64().unwrap();
@@ -188,15 +175,14 @@ fn a_named_scan_is_addressable_by_every_read_path() {
         "expected the seeded secrets and the os.system call: {a}"
     );
 
-    // A run that was never created resolves to nothing rather than everything —
-    // the failure mode that would make a filter silently useless.
+    // A run that was never created matches nothing, not everything.
     let empty = exfil(&j, &["report", "-n", "no-such-run", "-f", "json"]);
     let e: serde_json::Value = serde_json::from_str(&out(&empty)).expect("json report");
     assert_eq!(e["summary"]["findings"], 0, "{e}");
 }
 
 /// A second scan of an unchanged tree must not duplicate findings, and must
-/// take the stat fast-path — the guarantee incremental scanning rests on.
+/// take the stat fast-path.
 #[test]
 fn rescanning_an_unchanged_tree_adds_nothing() {
     let j = Journey::new("rescan");
@@ -217,10 +203,7 @@ fn rescanning_an_unchanged_tree_adds_nothing() {
 
     let second = exfil(&j, &["scan", j.tree.to_str().unwrap()]);
     assert!(second.status.success(), "{}", err(&second));
-    // The *count*, not the word: `"scanned N files (M unchanged)"` prints
-    // `unchanged` whatever M is, so the old `contains("unchanged")` was
-    // satisfied by a scan that re-read every file — the precise failure this
-    // test exists to catch.
+    // Check M in `"scanned N files (M unchanged)"`, not the word.
     assert!(
         unchanged_count(&out(&second)) > 0,
         "the stat fast-path did not fire:\n{}",
@@ -232,9 +215,8 @@ fn rescanning_an_unchanged_tree_adds_nothing() {
         "a no-op rescan changed the finding count"
     );
 
-    // And the rescan must still vouch for the same records the first scan did,
-    // not merely avoid adding new ones — `gc` deletes whatever the latest scan
-    // does not reference, so a shrinking record set is silent data loss.
+    // The rescan must reference the same records as the first: `gc` deletes
+    // anything the latest scan doesn't reference.
     let files = |o: &Output| -> u64 {
         let v: serde_json::Value = serde_json::from_str(&out(o)).unwrap();
         v["summary"]["files"].as_u64().unwrap()
@@ -272,9 +254,7 @@ fn every_report_format_renders_the_same_scan() {
             "json" => {
                 serde_json::from_slice::<serde_json::Value>(&bytes).expect("valid json");
             }
-            // Each format is checked against its *own* marker. The old
-            // `contains("testsuite") || contains("\"runs\"")` was applied to
-            // both, so `report -f sarif` emitting JUnit would have passed it.
+            // Each format is checked against its own marker.
             "junit" => {
                 let text = String::from_utf8_lossy(&bytes);
                 assert!(
@@ -308,7 +288,7 @@ fn every_report_format_renders_the_same_scan() {
     }
 }
 
-/// train → the model is stored, describable, and usable to rank the next scan.
+/// train -> the model is stored, describable, and usable to rank the next scan.
 #[test]
 fn a_trained_model_ranks_the_next_scan() {
     let j = Journey::new("model");
@@ -318,8 +298,7 @@ fn a_trained_model_ranks_the_next_scan() {
     let trained = exfil(&j, &["train"]);
     assert!(trained.status.success(), "{}", err(&trained));
 
-    // The tree has both labels (secrets and quiet docs), so training must
-    // actually produce a model rather than refusing for want of examples.
+    // The tree has both labels, so training must produce a model.
     let listed = exfil(&j, &["model", "list"]);
     assert!(
         out(&listed).contains("default"),
@@ -329,8 +308,7 @@ fn a_trained_model_ranks_the_next_scan() {
     );
     assert!(out(&exfil(&j, &["model", "get"])).contains("states"));
 
-    // A budgeted scan reports its coverage — the rule that stops a partial
-    // scan from reading like a clean bill of health.
+    // A budgeted scan reports its coverage, so it doesn't read as clean.
     let budgeted = exfil(&j, &["scan", "--budget", "30%", j.tree.to_str().unwrap()]);
     assert!(budgeted.status.success(), "{}", err(&budgeted));
     assert!(
@@ -339,7 +317,7 @@ fn a_trained_model_ranks_the_next_scan() {
         out(&budgeted)
     );
 
-    // …and must refuse to also certify the tree via `--fail-on`.
+    // It also refuses `--fail-on`.
     let both = exfil(
         &j,
         &[
@@ -354,8 +332,7 @@ fn a_trained_model_ranks_the_next_scan() {
     assert!(!both.status.success(), "a partial scan certified a tree");
 }
 
-/// The MCP surface answers for the same store the CLI just wrote, so an agent
-/// and a shell never disagree about what was found.
+/// MCP reads the same store the CLI just wrote and agrees with it.
 #[test]
 fn mcp_sees_what_the_cli_just_scanned() {
     use std::io::Write;
@@ -399,8 +376,7 @@ fn mcp_sees_what_the_cli_just_scanned() {
     assert!(hits.contains("aws-access-key-id"), "{hits}");
 }
 
-/// Piped output is a machine interface: it is never fitted to a window, so a
-/// `path:line:col` prefix stays whole for editors, `grep` and scripts.
+/// Piped output is never fitted to a window, so `path:line:col` stays whole.
 #[test]
 fn piped_output_is_never_truncated() {
     let j = Journey::new("pipe");
@@ -408,21 +384,16 @@ fn piped_output_is_never_truncated() {
     assert!(o.status.success(), "{}", err(&o));
 
     // stdout here is a pipe, so full absolute paths must survive intact.
-    //
-    // Compared against the path the scan was *given*, which is what findings
-    // record. Canonicalizing first passes only where that is a no-op: on macOS
-    // `/tmp` resolves to `/private/tmp` and on Windows to a `\\?\` verbatim
-    // path, so the canonical root appears nowhere in the output and the
-    // assertion fails for a reason that has nothing to do with truncation.
+    // Compare against the path as given, not canonicalized: macOS maps `/tmp`
+    // to `/private/tmp` and Windows adds a `\\?\` prefix.
     let listed = out(&exfil(&j, &["search", ""]));
     let root = j.tree.display().to_string();
     assert!(
         listed.lines().any(|l| l.contains(&root)),
         "an absolute path was truncated in piped output:\n{listed}"
     );
-    // The claim is that the *location* is never fitted, not that no ellipsis
-    // appears anywhere: a snippet windowed around a match on a very long line
-    // legitimately carries one, so checking the whole line conflates the two.
+    // Only the location must be unfitted; a snippet from a long line can
+    // still carry an ellipsis.
     for line in listed.lines().filter(|l| l.contains(&root)) {
         let location = line.split_whitespace().next().unwrap_or_default();
         assert!(
@@ -432,12 +403,11 @@ fn piped_output_is_never_truncated() {
     }
 }
 
-/// The store directory is never scanned into itself — the recursion that would
-/// make every scan grow without bound.
+/// The store directory is never scanned into itself.
 #[test]
 fn a_scan_does_not_ingest_its_own_store() {
     let j = Journey::new("selfscan");
-    // Put the store *inside* the tree, the arrangement that makes this bite.
+    // Put the store inside the tree.
     let store = j.tree.join(".exfil");
     let run = |args: &[&str]| -> Output {
         Command::new(env!("CARGO_BIN_EXE_exfil"))
@@ -461,9 +431,8 @@ fn a_scan_does_not_ingest_its_own_store() {
     );
 }
 
-/// Reaching a remote system is a permission, not something a target string can
-/// grant itself. Nothing here opens a socket: the refusal happens before any
-/// connection is attempted, which is the whole point.
+/// A target string alone can't make exfil reach a remote system. Nothing here
+/// opens a socket: the refusal comes before any connection.
 #[test]
 fn network_targets_are_refused_without_active() {
     let j = Journey::new("permission");
@@ -474,19 +443,18 @@ fn network_targets_are_refused_without_active() {
         assert!(err(&o).contains("--active"), "{target}: {}", err(&o));
     }
 
-    // `--passive` asks a different question and gets a different answer.
+    // `--passive` gets its own error.
     let o = exfil(&j, &["scan", "--passive", "example.invalid:22"]);
     assert!(!o.status.success());
     assert!(err(&o).contains("not local"), "{}", err(&o));
 
-    // A local tree is unaffected, and `--passive` on one is simply true.
+    // A local tree is unaffected, with or without `--passive`.
     let o = exfil(&j, &["scan", "--passive", j.tree.to_str().unwrap()]);
     assert!(o.status.success(), "{}", err(&o));
 }
 
-/// Plugin settings are scriptable, validated, and honest about where a value
-/// came from — the three things an interactive-only `config` walk cannot give
-/// a CI job or a Dockerfile.
+/// Plugin settings can be scripted, are validated, and report where each
+/// value came from.
 #[test]
 fn plugin_settings_round_trip_without_a_prompt() {
     let j = Journey::new("plugin");
@@ -505,8 +473,7 @@ fn plugin_settings_round_trip_without_a_prompt() {
     assert!(after.contains("500"), "{after}");
     assert!(after.contains("[override]"), "{after}");
 
-    // Validation happens before storage: an out-of-range value is refused
-    // rather than stored and then silently ignored at read time.
+    // An out-of-range value is refused, not stored and ignored at read time.
     let bad = exfil(&j, &["plugin", "set", "scan", "top-ports", "99999"]);
     assert!(!bad.status.success());
     assert!(err(&bad).contains("out of range"), "{}", err(&bad));
@@ -515,7 +482,7 @@ fn plugin_settings_round_trip_without_a_prompt() {
         "a rejected value disturbed the stored one"
     );
 
-    // Unknown names are named, not silently accepted.
+    // Unknown names are rejected by name.
     assert!(!exfil(&j, &["plugin", "set", "scan", "nope", "1"])
         .status
         .success());
@@ -528,8 +495,8 @@ fn plugin_settings_round_trip_without_a_prompt() {
     assert!(out(&exfil(&j, &["plugin", "remove", "scan", "top-ports"])).contains("no override"));
 }
 
-/// The MCP surface writes plugin overrides too, so it must validate against
-/// the same schemas the CLI does — and be able to take one back off.
+/// MCP plugin overrides are validated against the same schemas as the CLI,
+/// and can be removed.
 #[test]
 fn mcp_plugin_settings_validate_and_can_be_undone() {
     use std::io::Write;
@@ -537,8 +504,8 @@ fn mcp_plugin_settings_validate_and_can_be_undone() {
 
     let j = Journey::new("mcpplugin");
 
-    // One MCP session per observable state: the store is only inspectable
-    // between sessions, so batching every request would hide the middle.
+    // One MCP session per step: the store can only be inspected between
+    // sessions.
     let session = |requests: String| -> Vec<String> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_exfil"))
             .arg("--store")
@@ -578,20 +545,19 @@ fn mcp_plugin_settings_validate_and_can_be_undone() {
             r#"{"plugin":"web","key":"max-pages","value":"200"}"#
         ),
     ));
-    // Out of range is refused, not stored and then quietly ignored on read.
+    // Out of range is refused.
     assert!(replies[0].contains("out of range"), "{}", replies[0]);
     assert!(replies[0].contains(r#""field":"value""#), "{}", replies[0]);
     assert!(replies[1].contains("200"), "{}", replies[1]);
 
-    // The CLI sees exactly what the agent wrote.
+    // The CLI sees what the agent wrote.
     let seen = out(&exfil(&j, &["plugin", "get", "web"]));
     assert!(
         seen.contains("[override]") && seen.contains("200"),
         "{seen}"
     );
 
-    // …and the agent can take it back off, which the surface previously could
-    // not do at all.
+    // The agent can remove it again.
     let replies = session(format!(
         "{}\n",
         call("plugin_remove", r#"{"plugin":"web","key":"max-pages"}"#)
@@ -600,11 +566,8 @@ fn mcp_plugin_settings_validate_and_can_be_undone() {
     assert!(out(&exfil(&j, &["plugin", "get", "web"])).contains("[default]"));
 }
 
-/// A closed reader ends a pipeline, it does not crash the writer.
-///
-/// `exfil search | head -1` used to panic: Rust ignores SIGPIPE, so the write
-/// to a closed pipe surfaced as an I/O error and `println!` turned it into a
-/// backtrace on the user's terminal.
+/// A closed reader ends the pipeline without a panic (`exfil search | head -1`
+/// used to print a backtrace, since Rust ignores SIGPIPE).
 #[test]
 fn a_closed_pipe_is_not_a_crash() {
     use std::io::{BufRead, BufReader};
@@ -625,7 +588,7 @@ fn a_closed_pipe_is_not_a_crash() {
         .spawn()
         .expect("spawn exfil");
 
-    // Read one line, then drop the pipe — exactly what `head -1` does.
+    // Read one line, then drop the pipe, like `head -1`.
     let mut reader = BufReader::new(child.stdout.take().unwrap());
     let mut first = String::new();
     reader.read_line(&mut first).unwrap();
@@ -644,8 +607,7 @@ fn a_closed_pipe_is_not_a_crash() {
     );
 }
 
-/// A gate that never ran must not read as a gate that passed: with stdout
-/// closed before `--fail-on` is evaluated, the scan does not exit 0.
+/// If stdout closes before `--fail-on` is evaluated, the scan must not exit 0.
 #[test]
 fn a_closed_pipe_does_not_pass_the_gate() {
     use std::process::Stdio;
@@ -668,8 +630,8 @@ fn a_closed_pipe_does_not_pass_the_gate() {
     assert_ne!(done.status.code(), Some(0), "{stderr}");
 }
 
-/// The `--fail-on` gate must be bounded by the tree that was scanned, on a
-/// path boundary — not by a string prefix that a sibling directory shares.
+/// The `--fail-on` gate is bounded by the scanned tree on a path boundary,
+/// not a string prefix a sibling directory shares.
 #[test]
 fn fail_on_does_not_match_a_sibling_by_prefix() {
     let j = Journey::new("gate-prefix");
@@ -701,8 +663,7 @@ fn fail_on_does_not_match_a_sibling_by_prefix() {
     );
 }
 
-/// A target that does not exist is a typo, not an empty tree — and must never
-/// let a gate certify a tree nothing read.
+/// A missing target is an error, not an empty tree that passes the gate.
 #[test]
 fn a_missing_target_is_an_error_not_a_clean_scan() {
     let j = Journey::new("missing");
@@ -720,10 +681,10 @@ fn a_missing_target_is_an_error_not_a_clean_scan() {
     assert!(err(&o).contains("does not exist"), "{}", err(&o));
 }
 
-// ── Dependency vulnerability matching (OSV) ─────────────────────────────────
+// Dependency vulnerability matching (OSV)
 
-/// Run `exfil` with an explicit config file, so a developer's real config
-/// (and its `[[update]]` entries) never decides what a test sees.
+/// Run `exfil` with an explicit config file, so the real config (and its
+/// `[[update]]` entries) can't affect the test.
 fn exfil_cfg(sb: &Journey, cfg: &std::path::Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_exfil"))
         .arg("--store")
@@ -911,10 +872,10 @@ fn an_unknown_osv_ecosystem_is_a_command_error_listing_the_known_ones() {
     );
 }
 
-// ── Container images ─────────────────────────────────────────────────────────
+// Container images
 
-/// Run `exfil` with `cfg`, with registry credentials isolated: a developer's
-/// `~/.docker/config.json` must never decide how a test registry is reached.
+/// Run `exfil` with `cfg` and isolated registry credentials, so the real
+/// `~/.docker/config.json` isn't used.
 fn exfil_img(sb: &Journey, cfg: &std::path::Path, args: &[&str]) -> Output {
     let docker = sb.base.join("docker");
     std::fs::create_dir_all(&docker).unwrap();
@@ -1103,9 +1064,9 @@ fn prune_images_empties_the_layer_cache() {
     assert!(!cache.exists() || cache.read_dir().unwrap().next().is_none());
 }
 
-// ---- Web crawling: rendered by default, `--static` for plain HTTP ----
+// Web crawling: rendered by default, `--static` for plain HTTP
 
-/// Serve `pages` (path → (content type, body)) on loopback; returns the base
+/// Serve `pages` (path -> (content type, body)) on loopback; returns the base
 /// URL, e.g. `http://127.0.0.1:PORT`.
 fn site(pages: &'static [(&'static str, &'static str, &'static str)]) -> String {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -1356,8 +1317,8 @@ fn mcp_scans_render_by_default_and_take_static() {
     assert!(replies[2].contains("browser://chrome"), "{}", replies[2]);
 }
 
-/// Ctrl-C during a rendered crawl stops the scan and takes Chrome and its
-/// temporary profile with it, rather than leaving them running.
+/// Ctrl-C during a rendered crawl stops the scan and cleans up Chrome and its
+/// temporary profile.
 #[cfg(unix)]
 #[test]
 fn interrupting_a_rendered_crawl_leaves_no_chrome_behind() {
@@ -1437,7 +1398,7 @@ fn interrupting_a_rendered_crawl_leaves_no_chrome_behind() {
     );
 }
 
-// ── Published datasets (`exfil init`) ──────────────────────────────────────
+// Published datasets (`exfil init`)
 
 /// Serve the files in `dir` by name from a local HTTP server; a missing file
 /// is a 404. Returns the base URL.

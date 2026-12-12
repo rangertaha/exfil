@@ -2,32 +2,14 @@
 //!
 //! A [`Scanner`] decides which files it [`applies`](Scanner::applies) to and
 //! produces matches for the ones it handles. Each scanner is wrapped in a
-//! [`ScanTask`] (its `Bytes → Matches` edge) and placed in the task
-//! [`Pipeline`](exfil_task::Pipeline), which the engine drives per file. This
-//! crate ships the [`RegexScanner`], the [`SupplyChainScanner`], and the
-//! archive [`ArchiveExpander`]; AST, taint, and YARA scanners join later.
+//! [`ScanTask`] (its `Bytes -> Matches` edge) and placed in the task
+//! [`Pipeline`](exfil_task::Pipeline), which the engine drives per file.
+//! Scanners must be `Send + Sync` because files are scanned in parallel.
 //!
-//! # Rust notes
+//! # Writing a scanner
 //!
-//! This crate is exfil's *plugin system*, built from two Rust features:
-//!
-//! - A **trait** (`Scanner`) is an interface: any type that implements its
-//!   three methods can act as a scanner. Traits are how Rust does
-//!   polymorphism — there is no inheritance.
-//! - A **trait object** (`Box<dyn Scanner>`) is a value of *some* type
-//!   implementing `Scanner`, decided at runtime. `dyn` means calls are
-//!   dispatched through a vtable (like a virtual method); `Box` puts the
-//!   value on the heap because different scanners have different sizes.
-//! - `Send + Sync` on the trait declares that scanners may be shared across
-//!   threads — required because the engine scans files in parallel. The
-//!   compiler *proves* this; a scanner holding non-thread-safe state simply
-//!   won't compile into the pipeline.
-//!
-//! # Writing a scanner: compose, don't copy
-//!
-//! The trait is the seam for *plugging in*. It is not the whole of what a
-//! scanner needs, and the modules below are the rest — the operations every
-//! scanner performs, each implemented once:
+//! Implement [`Scanner`] or [`FileTask`](exfil_task::FileTask), and use the
+//! shared helpers for the rest instead of copying another scanner:
 //!
 //! | Need | Use |
 //! |---|---|
@@ -36,19 +18,9 @@
 //! | Emit files from inside a container, within bounds | [`container::Emitter`] |
 //! | Decide if a name imitates a protected one | [`nearmiss::impersonates`] |
 //!
-//! Every one of these exists because it was written two or three times first,
-//! and the copies disagreed in ways that cost detections: one scanner reported
-//! every match on a line while another reported the first; one archive expander
-//! counted entries inspected while another counted files emitted; one masked
-//! the values it found while another stored them in the clear. None of those
-//! were bugs in the plugin *system* — they were the consequence of each plugin
-//! author reaching for the nearest existing plugin and copying it.
-//!
-//! So when adding a scanner: implement [`Scanner`] or
-//! [`FileTask`](exfil_task::FileTask) for the plugging-in, and reach for the
-//! table above for everything else. If what you need is not there, add it there
-//! rather than in your module — the next scanner will need it too, and that is
-//! precisely how the divergences above began.
+//! Copies of these used to drift apart (first hit vs every hit per line,
+//! entries inspected vs files emitted, masked vs clear values) and lost
+//! detections. If a helper you need is missing, add it here.
 
 pub mod ast;
 pub mod builtin;
@@ -106,16 +78,12 @@ pub trait Scanner: Send + Sync {
     /// Stable identifier used in config and reports.
     fn name(&self) -> &str;
 
-    /// Whether this scanner wants to look at `path`, by name/extension. The
-    /// engine only offers actual files (real or expanded from an archive), so
-    /// this is purely content-type gating, not a file-vs-directory check.
+    /// Whether this scanner wants `path`, by name/extension. Only files are
+    /// offered, so this is content-type gating only.
     fn applies(&self, path: &Path) -> bool;
 
-    /// Whether this scanner can meaningfully match binary (non-text) content.
-    /// Defaults to false. Binary-signature scanners ([`YaraScanner`],
-    /// [`ClamavScanner`]) override this to true — matching raw binary bytes
-    /// is exactly what they're for, unlike the text-pattern scanners, which
-    /// would just produce noise on binary content.
+    /// Whether this scanner matches binary content. Defaults to false;
+    /// [`YaraScanner`] and [`ClamavScanner`] return true.
     fn binary_safe(&self) -> bool {
         false
     }
@@ -124,8 +92,7 @@ pub trait Scanner: Send + Sync {
     fn scan(&self, path: &Path, content: &[u8]) -> Result<Vec<Match>>;
 }
 
-/// Adapts a [`Scanner`] (bytes → matches) into a [`FileTask`] in the pipeline
-/// DAG. Scanners keep their simple trait; this is the `Bytes → Matches` edge.
+/// Adapts a [`Scanner`] into a [`FileTask`]: the `Bytes -> Matches` edge.
 pub struct ScanTask<S: Scanner>(pub S);
 
 impl<S: Scanner> FileTask for ScanTask<S> {
@@ -157,11 +124,9 @@ impl<S: Scanner> FileTask for ScanTask<S> {
     }
 }
 
-/// The standard plugin lineup as a pipeline: an archive expander and a
-/// SQLite-database expander (so scanners see files inside archives and rows
-/// inside databases), regex over the built-in security ruleset, and
-/// supply-chain manifest checks. Additional tasks (AST, taint) register here
-/// and the scheduler orders them by their declared dependencies.
+/// The standard pipeline: archive and SQLite expanders, regex over the
+/// built-in ruleset, supply-chain checks, and the rest. The scheduler orders
+/// tasks by their declared dependencies.
 pub fn default_pipeline() -> Result<Pipeline> {
     Pipeline::new(vec![
         Box::new(ArchiveExpander::default()),
@@ -177,22 +142,18 @@ pub fn default_pipeline() -> Result<Pipeline> {
         // and for the checker plugins that consume them.
         Box::new(IndicatorExtractor),
         Box::new(DomainTyposquatScanner::default()),
-        // AST chain: the scheduler places the extractor (Bytes→Ast) before both
-        // Ast→Matches consumers (dangerous-call and taint) automatically.
+        // The scheduler puts the extractor (Bytes -> Ast) before both
+        // Ast -> Matches consumers.
         Box::new(AstExtractor),
         Box::new(DangerousCallScanner),
         Box::new(TaintScanner),
     ])
 }
 
-/// Build the standard pipeline with an explicit regex ruleset (leniently
-/// compiled) and ClamAV signature text, for scanning with catalog-loaded
-/// datasets and malware signatures instead of only the built-in rules.
-/// `clamav_signatures` may be empty (that scanner then does nothing).
-/// `rego_policies` are checked alongside the built-in misconfiguration
-/// checks. `vuln`, when given, matches lockfiles against the local OSV
-/// index. Returns the pipeline and the names of anything skipped: regex
-/// patterns that would not compile, and Rego modules that would not parse.
+/// Standard pipeline with a given regex ruleset (compiled leniently), ClamAV
+/// signatures (may be empty), Rego policies, and an optional OSV index.
+/// Also returns the names of regex patterns and Rego modules that failed to
+/// compile or parse.
 pub fn pipeline_with_rules(
     rules: Vec<Rule>,
     clamav_signatures: &str,
@@ -253,16 +214,13 @@ pub struct RegexScanner {
     /// learn which rules can match it, and only those run. `None` when the
     /// set cannot be built (too large), in which case every rule runs.
     set: Option<regex::RegexSet>,
-    /// Whether matched values appear in the clear in the findings this
-    /// produces. This is the scanner that finds credentials, so it is the one
-    /// the policy is really about.
+    /// Whether matched values appear unmasked in findings.
     policy: exfil_core::SnippetPolicy,
 }
 
 impl RegexScanner {
     /// Compile the given rules. Invalid patterns fail fast with the rule name.
-    /// Hash-IOC rules (`algo:hex`) are skipped — they belong to the IOC hash
-    /// scanner, not content matching.
+    /// Hash-IOC rules (`algo:hex`) are skipped: the IOC hash scanner owns them.
     pub fn new(rules: Vec<Rule>) -> Result<Self> {
         let mut compiled = Vec::with_capacity(rules.len());
         for rule in rules {
@@ -281,8 +239,8 @@ impl RegexScanner {
     }
 
     fn from_compiled(rules: Vec<Compiled>) -> Self {
-        // One rule gains nothing from a set; past that, a set a pattern makes
-        // too large to build just means every rule runs, as before.
+        // A set is pointless for one rule. If it's too large to build, every
+        // rule runs.
         let set = (rules.len() > 1)
             .then(|| regex::RegexSet::new(rules.iter().map(|c| c.re.as_str())).ok())
             .flatten();
@@ -293,10 +251,9 @@ impl RegexScanner {
         }
     }
 
-    /// Compile rules leniently: patterns that don't compile are skipped (with
-    /// their names returned) rather than failing the whole set. Used for
-    /// external datasets, which may carry patterns using regex features Rust's
-    /// engine doesn't support (e.g. lookahead).
+    /// Compile rules, skipping (and returning the names of) patterns that
+    /// don't compile. External datasets use features like lookahead that the
+    /// regex crate lacks.
     pub fn new_lenient(rules: Vec<Rule>) -> (Self, Vec<String>) {
         let mut compiled = Vec::with_capacity(rules.len());
         let mut skipped = Vec::new();
@@ -318,8 +275,7 @@ impl RegexScanner {
         (Self::from_compiled(compiled), skipped)
     }
 
-    /// Show matched values in the clear rather than masking them — for
-    /// rotating a leaked credential, where the value is the point.
+    /// Show matched values unmasked, e.g. to rotate a leaked credential.
     pub fn showing_secrets(mut self) -> Self {
         self.policy = exfil_core::SnippetPolicy::ShowSecrets;
         self
@@ -337,17 +293,12 @@ impl Scanner for RegexScanner {
     }
 
     fn applies(&self, _path: &Path) -> bool {
-        // Regex scanning targets any text file; binary content is filtered out
-        // by the engine before bytes are handed over.
+        // Any text file. The engine filters out binaries.
         true
     }
 
     fn scan(&self, path: &Path, content: &[u8]) -> Result<Vec<Match>> {
-        // Non-UTF-8 bytes are matched lossily; binary files are expected to be
-        // filtered out upstream, so this stays cheap for the common case.
-        // (`from_utf8_lossy` returns a Cow — "clone on write" — which borrows
-        // the input when it's already valid UTF-8 and only allocates a fixed-up
-        // copy when it isn't.)
+        // Lossy, but only allocates when the input isn't valid UTF-8.
         let text = String::from_utf8_lossy(content);
         let path_str = path.to_string_lossy().into_owned();
         let mut matches = Vec::new();
@@ -367,8 +318,7 @@ impl Scanner for RegexScanner {
             });
         };
         match &self.set {
-            // One search per line finds the rules that can match it; only
-            // those run. Same lines, same patterns, so the same findings.
+            // One set search per line picks the rules that can match.
             Some(set) => {
                 for (idx, line_text) in text.lines().enumerate() {
                     for i in set.matches(line_text).iter() {
@@ -381,18 +331,16 @@ impl Scanner for RegexScanner {
             }
             None => {
                 for c in &self.rules {
-                    // Every hit, not just the first on each line: two keys
-                    // side by side are two findings, and a minified file is
-                    // one very long line.
+                    // Every hit, not just the first per line: minified files
+                    // are one long line.
                     for hit in crate::text::hits(&text, &c.re) {
                         push(c, hit);
                     }
                 }
             }
         }
-        // Rules are the outer loop, but findings stream to a reader in file
-        // order, so restore it. Stable, so two rules hitting the same spot keep
-        // their registration order.
+        // Back to file order. Stable, so rules hitting the same spot keep
+        // registration order.
         matches.sort_by_key(|m| (m.line, m.col));
         Ok(matches)
     }
@@ -400,8 +348,8 @@ impl Scanner for RegexScanner {
 
 #[cfg(test)]
 mod tests {
-    /// The one-pass prefilter finds exactly what running every rule on
-    /// every line finds: same findings, same order.
+    /// The prefilter gives the same findings, in the same order, as running
+    /// every rule on every line.
     #[test]
     fn the_rule_set_prefilter_changes_nothing_found() {
         let mut rules = builtin_rules();
@@ -467,9 +415,8 @@ mod tests {
         assert_eq!(m.cwe.as_deref(), Some("CWE-798"));
     }
 
-    /// Regression: the scanner reported only the first hit per rule per line,
-    /// so credentials sharing a line were lost — and a minified bundle, being
-    /// one line, reported one finding however many keys it held.
+    /// Regression: only the first hit per rule per line was reported, so a
+    /// minified bundle gave one finding however many keys it held.
     #[test]
     fn every_secret_on_a_line_is_reported() {
         let scanner = RegexScanner::new(vec![rule("aws-key", r"AKIA[0-9A-Z]{16}")]).unwrap();
@@ -625,8 +572,7 @@ mod tests {
 
     #[test]
     fn regex_scanner_skips_iocs_and_bad_patterns() {
-        // IOC-style rules are handled by other scanners, so the regex scanner
-        // skips them (they don't count toward its compiled rules).
+        // IOC rules belong to other scanners and don't count here.
         let sha = format!("sha256:{}", "a".repeat(64));
         let rules = vec![
             rule("secret", "AKIA[0-9A-Z]{16}"),
@@ -636,7 +582,7 @@ mod tests {
         let scanner = RegexScanner::new(rules).unwrap();
         assert_eq!(scanner.rule_count(), 1, "only the real regex compiles in");
 
-        // A genuinely invalid regex fails new() outright.
+        // An invalid regex fails new().
         assert!(RegexScanner::new(vec![rule("bad", "(")]).is_err());
 
         // new_lenient skips the bad pattern (reporting its name) and the IOC.

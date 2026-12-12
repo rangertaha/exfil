@@ -1,16 +1,6 @@
-//! Reporters: pluggable renderers that turn an [`Analysis`] of the findings
-//! graph into output. Each [`Reporter`] handles one format; [`reporter_for`]
-//! picks one by name. This is the terminal stage of a run: fetch → scan →
-//! **report**.
-//!
-//! # Rust notes
-//!
-//! - `report(&self, w: &mut dyn Write, …)` writes into *any* sink implementing
-//!   `std::io::Write` — a file, stdout, or an in-memory `Vec<u8>` (as the
-//!   tests do). `dyn Write` means the reporter doesn't care which; that's how
-//!   Rust keeps I/O code testable without touching real files.
-//! - `write!`/`writeln!` return a `Result`; the `?` after each propagates any
-//!   I/O error to the caller.
+//! Reporters: renderers that turn an [`Analysis`] of the findings graph into
+//! output. Each [`Reporter`] handles one format; [`reporter_for`] picks one by
+//! name.
 
 pub mod fit;
 pub mod pdf;
@@ -70,18 +60,11 @@ impl Analysis {
             .sum()
     }
 
-    /// Where the findings are concentrated: the directories holding the most,
-    /// worst-first, with each one's share of the total.
+    /// Directories holding the most findings, worst-first, with each one's share
+    /// of the total.
     ///
-    /// A flat list of findings tells you *what* is wrong; this tells you
-    /// *where* to start, which is usually the more actionable question — one
-    /// directory holding 40% of a scan's findings is a different problem from
-    /// forty directories holding one each.
-    ///
-    /// Grouped by each finding's parent directory. Findings carry a full path,
-    /// so this is derivable at report time; it needs no directory records in
-    /// the store. Ties break on the directory name, so the same findings always
-    /// produce the same report.
+    /// Grouped by each finding's parent directory, derived from the path at report
+    /// time. Ties break on the directory name so output is deterministic.
     pub fn hotspots(&self, limit: usize) -> Vec<Hotspot> {
         let total = self.findings.len();
         if total == 0 {
@@ -126,8 +109,7 @@ pub struct Hotspot {
     pub directory: String,
     /// How many findings are in it.
     pub findings: usize,
-    /// Summed severity weight, used to break ties between equal counts — ten
-    /// criticals in one directory outrank ten infos in another.
+    /// Summed severity weight, used to break ties between equal counts.
     pub risk: u32,
     /// Fraction of all findings in this report, in `0.0..=1.0`.
     pub share: f64,
@@ -136,9 +118,8 @@ pub struct Hotspot {
 /// How many directories a report lists before stopping.
 pub const HOTSPOT_LIMIT: usize = 10;
 
-/// Render a hotspot table, or nothing when there is only one directory to
-/// name — a breakdown that says "100% of findings are in the one place they
-/// could be" is noise.
+/// Render a hotspot table, or nothing when there's only one directory (a
+/// "100% in one place" table is noise).
 /// `fit` is the window width to lay the table out in, or `None` for the
 /// unconstrained default.
 fn write_hotspots(w: &mut dyn Write, a: &Analysis, fit: Option<usize>) -> Result<()> {
@@ -155,8 +136,8 @@ fn write_hotspots(w: &mut dyn Write, a: &Analysis, fit: Option<usize>) -> Result
     writeln!(w)?;
     match &root {
         Some(root) => {
-            // The stripped root is an absolute path and can be longer than the
-            // whole window on its own, so it is elided like any other path.
+            // The stripped root is an absolute path and can be wider than the window,
+            // so elide it like any other path.
             const HEADER: usize = "findings by directory (under ):".len();
             let root = match fit {
                 Some(width) => fit::elide_left(root, width.saturating_sub(HEADER)),
@@ -174,8 +155,7 @@ fn write_hotspots(w: &mut dyn Write, a: &Analysis, fit: Option<usize>) -> Result
     let (name_cap, bar_cap) = match fit {
         Some(width) => {
             let room = width.saturating_sub(FIXED);
-            // Give the bar a quarter of the room, the name the rest — the name
-            // identifies the directory, the bar only ranks it.
+            // A quarter of the room for the bar, the rest for the name.
             let bar = (room / 4).clamp(4, 20);
             (room.saturating_sub(bar).max(8), bar)
         }
@@ -205,11 +185,8 @@ fn write_hotspots(w: &mut dyn Write, a: &Analysis, fit: Option<usize>) -> Result
 /// Drop the directory prefix every hotspot shares, returning it once alongside
 /// the shortened names.
 ///
-/// Scanning an absolute path makes every row start with the same forty
-/// characters, which crowds out the part that actually distinguishes them. The
-/// shared root is stated once in the heading instead. Compared component-wise,
-/// never mid-component, so `src/authz` and `src/auth` share `src` rather than
-/// a meaningless `src/auth`.
+/// Otherwise every row starts with the same long absolute path. Compared by
+/// component, so `src/authz` and `src/auth` share `src`, not `src/auth`.
 fn strip_common_prefix(rows: &[Hotspot]) -> (Option<String>, Vec<String>) {
     let split = |s: &str| -> Vec<String> {
         s.split(['/', '\\'])
@@ -223,8 +200,7 @@ fn strip_common_prefix(rows: &[Hotspot]) -> (Option<String>, Vec<String>) {
         let parts = split(&r.directory);
         shared = shared.min(parts.iter().zip(&first).take_while(|(a, b)| a == b).count());
     }
-    // Strip every shared component. Keeping one back for context would just
-    // repeat it on every row, which is the crowding this exists to remove.
+    // Strip every shared component; keeping one back would repeat it on every row.
     let keep_from = shared;
     if keep_from == 0 {
         let names = rows.iter().map(|r| r.directory.clone()).collect();
@@ -238,8 +214,8 @@ fn strip_common_prefix(rows: &[Hotspot]) -> (Option<String>, Vec<String>) {
             if parts.len() > keep_from {
                 parts[keep_from..].join("/")
             } else {
-                // This row *is* the shared root — one directory holding
-                // findings directly, alongside others holding them deeper.
+                // This row is the shared root itself: findings directly in it, alongside
+                // others deeper down.
                 ".".to_string()
             }
         })
@@ -295,10 +271,8 @@ impl Reporter for PdfReporter {
 /// Human-readable plain-text report.
 ///
 /// `width` is the window to fit lines to, or `None` for full-length output.
-/// [`reporter_for`] builds the `None` form: a report that is redirected to a
-/// file or piped is a machine interface, and truncating it there would corrupt
-/// whatever reads it. Only a caller that knows it is writing to a terminal —
-/// the CLI — asks for a width.
+/// [`reporter_for`] builds the `None` form since redirected or piped output is
+/// a machine interface. Only the CLI, writing to a terminal, asks for a width.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TextReporter {
     /// Columns to fit each finding line into, or `None` to never truncate.
@@ -326,11 +300,8 @@ impl Reporter for TextReporter {
     }
 }
 
-/// The tail of a text report: the counts, the per-severity tally and the
-/// directory hotspots — everything except the finding list.
-///
-/// Shared with [`SummaryReporter`] so the glance and the full document cannot
-/// disagree about the same scan.
+/// The tail of a text report: counts, per-severity tally and directory
+/// hotspots. Shared with [`SummaryReporter`] so the two can't disagree.
 fn write_summary(w: &mut dyn Write, a: &Analysis, width: Option<usize>) -> Result<()> {
     writeln!(
         w,
@@ -346,12 +317,8 @@ fn write_summary(w: &mut dyn Write, a: &Analysis, width: Option<usize>) -> Resul
     write_hotspots(w, a, width)
 }
 
-/// Just the shape of a scan — counts, severities, where they cluster — with no
-/// finding list.
-///
-/// What `exfil analyze` prints. The finding list is what `search` and `report`
-/// are for; repeating it here made `analyze` a slower `report` rather than a
-/// glance at the state of things.
+/// Counts, severities and hotspots, with no finding list. What `exfil analyze`
+/// prints; `search` and `report` list findings.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SummaryReporter {
     /// Columns to fit to, or `None` to never truncate.
@@ -473,20 +440,16 @@ impl Reporter for MarkdownReporter {
     }
 }
 
-/// JUnit XML report: each finding becomes a failing `<testcase>`, so CI systems
-/// that ingest JUnit (Jenkins, GitLab CI, GitHub Actions test reporters) can gate
-/// a build on findings. A scan with no findings is a passing suite (zero
-/// failures), so the build goes green when clean.
+/// JUnit XML report: each finding is a failing `<testcase>`, so CI that reads
+/// JUnit can gate a build on findings. No findings means a passing suite.
 pub struct JunitReporter;
 
 /// Escape a rule name, path or snippet for XML text and attribute values.
 ///
-/// Escaping the five metacharacters is not enough. Snippets are arbitrary bytes
-/// from a scanned file — an ANSI-coloured log, a file whose NUL sits past the
-/// 8 KiB binary sniff — and **C0 control characters are illegal in XML 1.0 at
-/// any escaping**. Emitting one produces a document every parser rejects, from
-/// a command that exited 0, so the CI ingest fails rather than the build gate.
-/// Tab, newline and carriage return are the three C0 characters XML allows.
+/// Snippets are arbitrary file bytes (ANSI-coloured logs, NULs past the 8 KiB
+/// binary sniff), and C0 control characters are illegal in XML 1.0 however
+/// they're escaped. One of those makes the whole document unparseable. Tab,
+/// newline and carriage return are the only C0 characters XML allows.
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -507,10 +470,8 @@ fn xml_escape(s: &str) -> String {
 
 /// Escape a value for one cell of a Markdown table.
 ///
-/// Every field in a row is untrusted: a `|` in a path (legal on Linux) adds a
-/// column and shifts every cell after it, a backtick inside a code span closes
-/// it early, and a newline ends the row. Escaping only the snippet — which is
-/// what this did before — left the rule name and path free to break the table.
+/// Every field is untrusted: a `|` in a path (legal on Linux) adds a column,
+/// a backtick closes a code span early, and a newline ends the row.
 fn md_cell(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -620,10 +581,9 @@ impl Reporter for JunitReporter {
     }
 }
 
-/// SARIF 2.1.0 report — the OASIS standard for static-analysis results. GitHub
-/// code scanning ingests it to annotate findings inline on pull requests, and
-/// most SAST dashboards read it too. Each finding becomes a `result`; the
-/// distinct rules that fired are emitted once in the tool driver.
+/// SARIF 2.1.0 report. GitHub code scanning uses it to annotate PRs. Each
+/// finding becomes a `result`; the distinct rules that fired are emitted once
+/// in the tool driver.
 pub struct SarifReporter;
 
 /// Map a severity to a SARIF result level (`error`/`warning`/`note`). Findings
@@ -793,8 +753,7 @@ mod tests {
     }
 
     /// A backslash is literal inside a code span, so a backtick in a snippet
-    /// needs a longer fence, not `\``; and a directory cell is as untrusted
-    /// as a path cell.
+    /// needs a longer fence, not `\``. Directory cells are untrusted too.
     #[test]
     fn markdown_code_spans_survive_backticks_and_pipes() {
         let mut a = sample();
@@ -843,7 +802,7 @@ mod tests {
         assert_eq!(v["version"], "2.1.0");
         let run = &v["runs"][0];
         assert_eq!(run["tool"]["driver"]["name"], "exfil");
-        // Three findings, three distinct rules → three results and three rules.
+        // Three findings, three distinct rules -> three results and three rules.
         assert_eq!(run["results"].as_array().unwrap().len(), 3);
         assert_eq!(run["tool"]["driver"]["rules"].as_array().unwrap().len(), 3);
         let r0 = &run["results"][0];
@@ -999,7 +958,7 @@ mod tests {
         assert_eq!(rows[1].directory, "config");
         // A file at the root groups under ".", not the empty string.
         assert!(rows.iter().any(|r| r.directory == "."), "{rows:?}");
-        // Shares total 1.0 — every finding lands in exactly one bucket.
+        // Shares total 1.0: every finding lands in exactly one bucket.
         let total: f64 = rows.iter().map(|r| r.share).sum();
         assert!((total - 1.0).abs() < 1e-9, "shares sum to {total}");
     }
@@ -1029,8 +988,7 @@ mod tests {
         let rows = a.hotspots(HOTSPOT_LIMIT);
         assert_eq!(rows[0].directory, "zzz", "severity should break the tie");
 
-        // Equal counts and equal risk fall back to the name, so the report is
-        // reproducible rather than dependent on iteration order.
+        // Equal counts and equal risk fall back to the name.
         let b = Analysis {
             findings: vec![at("zzz/a.rs", Severity::Low), at("aaa/b.rs", Severity::Low)],
             ..Default::default()
@@ -1040,10 +998,10 @@ mod tests {
 
     #[test]
     fn hotspots_are_omitted_when_there_is_nothing_to_compare() {
-        // Every finding in one directory: a "100%" table teaches nothing.
+        // Every finding in one directory: no table.
         let text = render(&TextReporter::default(), &sample());
         assert!(!text.contains("findings by directory"), "{text}");
-        // …and an empty report has no hotspots at all.
+        // An empty report has no hotspots at all.
         assert!(Analysis::default().hotspots(HOTSPOT_LIMIT).is_empty());
     }
 
@@ -1171,7 +1129,6 @@ mod tests {
                 share: 0.5,
             },
         ];
-        // A character-wise prefix would wrongly share "src/auth".
         let (root, names) = strip_common_prefix(&rows);
         assert_eq!(root.as_deref(), Some("src"));
         // A character-wise prefix would wrongly share "src/auth".
@@ -1220,15 +1177,12 @@ mod tests {
         assert_eq!(names, vec!["auth", "."]);
     }
 
-    /// Every reporter, walked with one deliberately hostile finding.
+    /// Every reporter, walked with one hostile finding.
     ///
-    /// Escaping is per-format and each format got it separately — and each one
-    /// was separately incomplete: JUnit passed C0 controls that are illegal in
-    /// XML at any escaping, Markdown escaped the snippet's pipes but left the
-    /// rule and path free to add columns, and the PDF dropped the `…` that
-    /// marks an elision so truncated paths read as whole. A per-format fix
-    /// leaves the next format to rediscover the same list, so this walks
-    /// `FORMATS` itself: a new reporter that forgets fails here.
+    /// Escaping is per-format and has been incomplete per-format before (C0
+    /// controls in JUnit, unescaped rule and path pipes in Markdown, the elision
+    /// `…` dropped in PDF). This walks `FORMATS` so a new reporter that forgets
+    /// fails here.
     #[test]
     fn every_format_survives_hostile_finding_text() {
         let hostile = Match {

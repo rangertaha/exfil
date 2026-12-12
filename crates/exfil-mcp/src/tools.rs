@@ -1,13 +1,10 @@
 //! The tool catalog: what an agent can call, and what each call runs.
 //!
-//! Tools cover exfil's whole surface, not just the graph — scanning, catalog
-//! management, post-scan passes, and store maintenance alongside the read-only
-//! queries. Each entry pairs an advertised JSON schema with the [`ops`] call it
-//! dispatches to, so the two cannot drift.
+//! Each entry pairs an advertised JSON schema with the [`ops`] call it
+//! dispatches to, so the two can't drift.
 //!
-//! Tools are grouped by [`Access`], which is advertised in each description.
-//! An agent should be able to tell, before calling, whether a tool reads, writes
-//! to the local store, reaches the network, or destroys data.
+//! Each description starts with the tool's [`Access`], so an agent can tell
+//! before calling whether it reads, writes, goes online, or deletes data.
 
 use serde_json::{json, Value};
 
@@ -15,9 +12,7 @@ use crate::error::{ErrorKind, ToolError};
 use crate::ops::{self, Ctx};
 use exfil_remote::target::Options;
 
-/// What a tool does beyond reading — surfaced in its description so an agent
-/// (and whoever is reading its transcript) can see the consequence before the
-/// call, not after.
+/// What a tool does beyond reading, shown in its description.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
     /// Reads stored state; changes nothing.
@@ -91,8 +86,7 @@ impl DefaultValue {
     }
 }
 
-/// One argument a tool accepts: everything its input schema advertises and
-/// the validator checks.
+/// One argument a tool accepts, as advertised and validated.
 #[derive(Debug, Clone, Copy)]
 pub struct Param {
     /// The argument's name.
@@ -657,9 +651,8 @@ pub fn definitions() -> Value {
     Value::Array(tools)
 }
 
-/// Whether `name` is an advertised tool. Lets the protocol layer tell an
-/// unknown tool (a caller mistake, a JSON-RPC error) from a tool that ran and
-/// failed (an `isError` result the agent should read).
+/// Whether `name` is an advertised tool. An unknown tool is a JSON-RPC
+/// error; a tool that fails is an `isError` result.
 pub fn exists(name: &str) -> bool {
     find(name).is_some()
 }
@@ -676,10 +669,10 @@ fn json_type(v: &Value) -> &'static str {
     }
 }
 
-/// Check a call's arguments against the tool's [`Param`]s before it runs, and
-/// return them normalized: a whole-number float given for an integer becomes
-/// an integer, and `null`, or an empty string for an optional argument, is
-/// dropped (both mean "not given"). The first failure wins, and names the field at fault.
+/// Check a call's arguments against the tool's [`Param`]s and normalize them:
+/// a whole-number float for an integer becomes an integer, and `null` (or an
+/// empty string for an optional argument) is dropped. The first failure names
+/// the field at fault.
 ///
 /// `tool` must be an advertised tool.
 pub fn validate(tool: &str, args: &Value) -> Result<Value, ToolError> {
@@ -714,8 +707,8 @@ pub fn validate(tool: &str, args: &Value) -> Result<Value, ToolError> {
     let mut out = serde_json::Map::new();
     for (k, v) in given {
         let p = param(&k).expect("checked above");
-        // null means "not given", as many agent frameworks send it for an
-        // unset optional field; a required one is then reported missing.
+        // Many clients send null for an unset optional field. A required one
+        // is then reported missing.
         if v.is_null() {
             continue;
         }
@@ -895,9 +888,8 @@ pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, Tool
     }
 }
 
-/// The scan tool's target options: its arguments, and otherwise the same
-/// settings the CLI resolves (a stored override, the config file, the
-/// plugin's schema default).
+/// The scan tool's target options: its arguments, else what the CLI
+/// resolves (stored override, config file, schema default).
 async fn scan_options(ctx: &Ctx, args: &Value) -> Options {
     let text = |k: &str| {
         args.get(k)

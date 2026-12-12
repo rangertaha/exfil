@@ -17,9 +17,9 @@ pub enum Origin {
     Source,
 }
 
-/// What happened to one dataset: one line for the user, and whether it
-/// worked. A failure is an outcome, not an error, so one feed being down
-/// costs that dataset rather than the whole update.
+/// Result for one dataset: a line for the user and whether it worked. A
+/// failure is an outcome, not an error, so one feed being down doesn't fail
+/// the whole update.
 #[derive(Debug, Clone)]
 pub struct Outcome {
     /// The reference, e.g. `osv://npm`.
@@ -217,9 +217,8 @@ pub async fn init(opts: InitOpts, catalog: &Store, config: Option<&Path>) -> Res
     Ok(out)
 }
 
-/// The published dataset name for one single reference: `osv://npm` →
-/// `osv/npm`, `mitre://cwe` → `cwe`, `cisa://kev` → `kev`, `first://epss` →
-/// `epss`.
+/// Published dataset name for a single reference: `osv://npm` -> `osv/npm`,
+/// `mitre://cwe` -> `cwe`, `cisa://kev` -> `kev`, `first://epss` -> `epss`.
 fn published_name(one: &str) -> String {
     match one {
         "mitre://cwe" => "cwe".into(),
@@ -629,7 +628,7 @@ mod tests {
     #[test]
     fn published_osv_all_installs_the_default_ecosystems_not_ubuntu() {
         let names = published_names(&resolve("osv://all").unwrap());
-        // Every default-update ecosystem (13 since NuGet and Maven), not Ubuntu.
+        // Every default-update ecosystem (13), not Ubuntu.
         assert_eq!(
             names.len(),
             exfil_scan::vuln::Ecosystem::DEFAULT_UPDATE.len()

@@ -1,24 +1,15 @@
 //! Live scan progress rendering.
 //!
-//! The engine reports [`ScanEvent`]s over a channel; this module drains that
-//! channel and renders it one of two ways:
+//! Drains the engine's [`ScanEvent`] channel and renders it:
 //!
-//! - **Plain** — when stdout is not a terminal (pipes, CI, tests): matches are
-//!   printed as `path:line:col [rule] snippet` lines, nothing else.
-//! - **Ratatui** — on a real terminal: an *inline viewport* shows a gauge with
-//!   file counts while match lines are inserted above it, so they stay in the
-//!   terminal's scrollback after the bar disappears.
+//! - Plain, when stdout is not a terminal: one `path:line:col [rule] snippet`
+//!   line per match.
+//! - Ratatui, on a terminal: an inline gauge with match lines inserted above
+//!   it, so they stay in scrollback.
 //!
-//! The event-accounting ([`ProgressState`]) and rendering are split from the
-//! thread/terminal plumbing so both can be tested without a real TTY.
-//!
-//! # Rust notes
-//!
-//! The renderer runs on its own OS thread (`std::thread::spawn`) so drawing
-//! never blocks the async scan. `recv_timeout` gives the loop a heartbeat: it
-//! wakes at least every 100 ms to redraw even when no events arrive, and exits
-//! when the channel disconnects (the engine dropping its sender *is* the
-//! shutdown signal — no flag needed).
+//! [`ProgressState`] and drawing are split from the thread/terminal code so
+//! they can be tested without a TTY. The renderer runs on its own thread and
+//! exits when the engine drops its sender.
 
 use std::io::{IsTerminal, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -34,8 +25,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Gauge, Widget};
 use ratatui::{Terminal, TerminalOptions, Viewport};
 
-/// ANSI escape that colors a severity tag on a terminal (bright red for the
-/// worst, cooling down to cyan for info).
+/// ANSI color for a severity tag, bright red (critical) down to cyan (info).
 fn severity_color(sev: Severity) -> &'static str {
     match sev {
         Severity::Critical => "\x1b[1;91m", // bold bright red
@@ -46,12 +36,11 @@ fn severity_color(sev: Severity) -> &'static str {
     }
 }
 
-/// The width terminal output is fitted to: the terminal's own width, capped at
-/// [`fit::MAX_WIDTH`] so a wide window reads the same as a standard 80-column
-/// one.
+/// Width to fit terminal output to: the terminal width, capped at
+/// [`fit::MAX_WIDTH`].
 ///
-/// `None` when stdout is not a terminal. That is the whole opt-out: pipes,
-/// redirects, CI logs and tests keep the full untruncated [`fit::match_line`].
+/// `None` when stdout is not a terminal, so pipes and CI logs get the full
+/// [`fit::match_line`].
 pub fn display_width() -> Option<usize> {
     if !std::io::stdout().is_terminal() {
         return None;
@@ -62,15 +51,12 @@ pub fn display_width() -> Option<usize> {
     Some(cols.clamp(fit::MIN_WIDTH, fit::MAX_WIDTH))
 }
 
-/// The finding line to show on the current output: fitted to the window on a
-/// terminal, and the full untruncated line anywhere else.
+/// A finding line, fitted to the window on a terminal, full otherwise.
 pub fn display_line(m: &Match) -> String {
     fit::line(m, display_width())
 }
 
-/// Row style for a finding's severity in ratatui widgets — the live scan feed
-/// and the TUI index — mirroring the ANSI colors used in plain output: bold
-/// red for critical, cooling to gray for unrated rules.
+/// Ratatui row style for a severity, matching the ANSI colors of plain output.
 pub fn severity_style(sev: Option<Severity>) -> Style {
     match sev {
         Some(Severity::Critical) => Style::default()
@@ -84,8 +70,8 @@ pub fn severity_style(sev: Option<Severity>) -> Style {
     }
 }
 
-/// When to emit ANSI color, set once from the `--color` flag. `Auto` (the
-/// default) detects a terminal and honors `NO_COLOR`.
+/// When to emit ANSI color, from `--color`. `Auto` checks for a terminal and
+/// honors `NO_COLOR`.
 #[derive(Clone, Copy)]
 pub enum ColorChoice {
     Auto,
@@ -93,9 +79,7 @@ pub enum ColorChoice {
     Never,
 }
 
-// Process-wide color choice: 0=auto, 1=always, 2=never. A plain atomic keeps
-// `use_color()` callable from anywhere (including the render thread) without
-// threading the choice through every signature.
+// Process-wide color choice: 0=auto, 1=always, 2=never.
 static COLOR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Record the `--color` choice for the rest of the run.
@@ -108,9 +92,8 @@ pub fn set_color_choice(choice: ColorChoice) {
     COLOR.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether to emit ANSI color. `always`/`never` force the answer; `auto` emits
-/// color only when stdout is a terminal and `NO_COLOR` is unset (the de-facto
-/// standard opt-out).
+/// Whether to emit ANSI color. `auto` means stdout is a terminal and
+/// `NO_COLOR` is unset.
 pub fn use_color() -> bool {
     match COLOR.load(std::sync::atomic::Ordering::Relaxed) {
         1 => true,
@@ -119,12 +102,10 @@ pub fn use_color() -> bool {
     }
 }
 
-/// Like [`display_line`], but colors the severity tag on a terminal. Falls back
-/// to the plain line when color is disabled or the rule has no severity, so
-/// piped and redirected output is never polluted with escape codes.
+/// Like [`display_line`], but colors the severity tag when color is on and
+/// the rule has a severity.
 ///
-/// The escapes are added *after* fitting and are zero-width on screen, so the
-/// visible line is the same width whether or not color is on.
+/// Escapes are added after fitting, so they don't affect the visible width.
 pub fn styled_line(m: &Match) -> String {
     match m.severity {
         Some(sev) if use_color() => {
@@ -155,9 +136,8 @@ pub fn styled_line(m: &Match) -> String {
     }
 }
 
-/// A one-line severity tally for a set of findings, worst-first and colored on
-/// a terminal: `CRIT 2  HIGH 5  MED 1`. Returns `None` when nothing is rated,
-/// so callers can skip an empty line. Zero-count severities are omitted.
+/// One-line severity tally, worst first: `CRIT 2  HIGH 5  MED 1`. Zero counts
+/// are omitted; `None` when nothing is rated.
 pub fn severity_summary(findings: &[Match]) -> Option<String> {
     let order = [
         Severity::Critical,
@@ -185,9 +165,8 @@ pub fn severity_summary(findings: &[Match]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("  "))
 }
 
-/// Per-severity match counts accumulated during one scan, indexed by rank
-/// (0=Info, 1=Low, 2=Medium, 3=High, 4=Critical). Returned by the renderer so
-/// the caller can print an accurate breakdown of the matches it just streamed.
+/// Per-severity match counts for one scan, indexed by rank (0=Info ..
+/// 4=Critical). Returned by the renderer.
 pub type SevCounts = [u64; 5];
 
 /// Fold a match's severity into the running counts.
@@ -203,8 +182,8 @@ fn tally(counts: &mut SevCounts, sev: Option<Severity>) {
     counts[i] += 1;
 }
 
-/// Format scan counts as `CRIT 2  HIGH 5`, worst-first and colored on a
-/// terminal. `None` when nothing was rated, so the caller can skip the line.
+/// Format scan counts as `CRIT 2  HIGH 5`, worst first. `None` when nothing
+/// was rated.
 pub fn tally_line(counts: &SevCounts) -> Option<String> {
     let order = [
         (4, Severity::Critical),
@@ -270,9 +249,8 @@ impl ProgressState {
     }
 }
 
-/// Spawn the progress renderer for a scan. Returns the handle to join once the
-/// scan is finished (the thread ends when the event channel closes); joining
-/// yields the per-severity counts of the matches it streamed.
+/// Spawn the progress renderer. The thread ends when the event channel
+/// closes; joining yields the per-severity counts.
 pub fn spawn(rx: Receiver<ScanEvent>) -> JoinHandle<SevCounts> {
     if std::io::stdout().is_terminal() {
         std::thread::spawn(move || render_tui(rx))
@@ -284,15 +262,10 @@ pub fn spawn(rx: Receiver<ScanEvent>) -> JoinHandle<SevCounts> {
     }
 }
 
-/// Line-at-a-time rendering: write each match as a line into `w`. `fit` is the
-/// window width to fit to, or `None` to write the full untruncated line.
-///
-/// Both callers reach here: piped output (`None` — a machine interface that
-/// must not be shortened) and the terminal path when the inline viewport can't
-/// be set up (`Some`, because that output still lands in a window).
+/// Write each match as a line into `w`. `fit` is the width to fit to, or
+/// `None` for full lines (piped output). The terminal fallback passes `Some`.
 fn render_plain<W: Write>(rx: Receiver<ScanEvent>, w: &mut W, fit: Option<usize>) -> SevCounts {
     let mut counts = SevCounts::default();
-    // A blocking `for` over a Receiver ends when the sender is dropped.
     for event in rx {
         if let ScanEvent::Match(m) = event {
             tally(&mut counts, m.severity);
@@ -306,8 +279,7 @@ fn render_plain<W: Write>(rx: Receiver<ScanEvent>, w: &mut W, fit: Option<usize>
     counts
 }
 
-/// Draw the gauge for `state` into `terminal`. Backend-generic so tests can
-/// render into a `TestBackend` buffer.
+/// Draw the gauge for `state`. Generic so tests can use a `TestBackend`.
 fn draw_gauge<B: Backend>(terminal: &mut Terminal<B>, state: &ProgressState) {
     let ratio = state.ratio();
     let label = state.label();
@@ -320,9 +292,8 @@ fn draw_gauge<B: Backend>(terminal: &mut Terminal<B>, state: &ProgressState) {
     });
 }
 
-/// Drive the gauge over `terminal` until the event channel disconnects,
-/// inserting each match line above the inline gauge. Backend-generic so it can
-/// be tested against a `TestBackend`.
+/// Run the gauge until the event channel disconnects, inserting match lines
+/// above it. Generic so tests can use a `TestBackend`.
 fn pump<B: Backend>(terminal: &mut Terminal<B>, rx: Receiver<ScanEvent>) -> SevCounts {
     let mut state = ProgressState::default();
     let mut counts = SevCounts::default();
@@ -336,9 +307,8 @@ fn pump<B: Backend>(terminal: &mut Terminal<B>, rx: Receiver<ScanEvent>) -> SevC
                     if let ScanEvent::Match(m) = &ev {
                         tally(&mut counts, m.severity);
                         let style = severity_style(m.severity);
-                        // The feed scrolls into scrollback, so fit it to the
-                        // window: an over-long line would wrap and push the
-                        // inline gauge around while the scan is still running.
+                        // Fit to the window: a wrapped line would push the
+                        // inline gauge around.
                         let line = fit::fitted_line(m, display_width().unwrap_or(fit::MAX_WIDTH));
                         let _ = terminal.insert_before(1, |buf| {
                             Line::styled(line, style).render(buf.area, buf);
@@ -369,8 +339,7 @@ fn render_tui(rx: Receiver<ScanEvent>) -> SevCounts {
             viewport: Viewport::Inline(1),
         },
     ) else {
-        // Terminal setup failed; degrade to plain output — still fitted, since
-        // this is a terminal even though the inline viewport is unavailable.
+        // Terminal setup failed: fall back to plain output, still fitted.
         let mut out = std::io::stdout();
         return render_plain(rx, &mut out, display_width());
     };
@@ -403,8 +372,7 @@ mod tests {
 
     #[test]
     fn display_line_is_unfitted_without_a_tty() {
-        // Under `cargo test` stdout is not a terminal, so nothing is truncated
-        // — piped output stays a faithful machine interface.
+        // Under `cargo test` stdout is not a terminal, so nothing is truncated.
         let mut hit = m("r");
         hit.path = "/x".repeat(200);
         assert_eq!(display_line(&hit), fit::match_line(&hit));
@@ -429,8 +397,8 @@ mod tests {
 
     #[test]
     fn severity_color_ansi_per_rank() {
-        // The ANSI escapes used for colored terminal output (never reached in
-        // tests via styled_line, since stdout isn't a TTY there).
+        // The ANSI escapes for colored output (styled_line never emits them
+        // in tests, since stdout isn't a TTY).
         assert_eq!(severity_color(Severity::Critical), "\x1b[1;91m");
         assert_eq!(severity_color(Severity::High), "\x1b[91m");
         assert_eq!(severity_color(Severity::Medium), "\x1b[33m");
@@ -444,7 +412,7 @@ mod tests {
         crit.severity = Some(Severity::Critical);
         let mut med = m("pii");
         med.severity = Some(Severity::Medium);
-        // Two criticals, one medium, one unrated → "CRIT 2  MED 1".
+        // Two criticals, one medium, one unrated -> "CRIT 2  MED 1".
         let findings = vec![crit.clone(), crit, med, m("plain")];
         assert_eq!(
             severity_summary(&findings).as_deref(),
@@ -455,8 +423,8 @@ mod tests {
 
     #[test]
     fn styled_line_is_plain_without_a_tty() {
-        // Under `cargo test` stdout is not a terminal, so styled_line must not
-        // emit ANSI escapes — it should equal the plain match_line.
+        // Under `cargo test` stdout is not a terminal, so styled_line must
+        // equal the plain match_line.
         let mut hit = m("aws");
         hit.severity = Some(Severity::Critical);
         assert_eq!(styled_line(&hit), fit::match_line(&hit));

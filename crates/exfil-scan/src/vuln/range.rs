@@ -7,7 +7,7 @@
 //! at or below the version rules the whole range out. A range with an event
 //! whose version does not parse is not evaluated at all: dropping that one
 //! event would widen the range (a lost `fixed`) or switch it off (a lost
-//! `introduced`), and a guess is worse than no answer.
+//! `introduced`).
 
 use std::cmp::Ordering;
 

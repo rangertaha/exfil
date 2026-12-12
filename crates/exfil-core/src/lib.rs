@@ -1,29 +1,11 @@
-//! Core domain types shared across exfil crates: the vocabulary of rules,
-//! datasets, matches, findings, and file metadata. No I/O, no plugins — just
-//! the data model the rest of the workspace agrees on.
-//!
-//! # Rust notes (for readers new to the language)
-//!
-//! - `#[derive(...)]` above a struct/enum asks the compiler to *generate* an
-//!   implementation of a trait for you. `Debug` gives `{:?}` printing, `Clone`
-//!   gives `.clone()`, and `Serialize`/`Deserialize` (from the serde crate)
-//!   generate JSON/TOML conversion code at compile time — no reflection.
-//! - `#[serde(...)]` attributes tweak that generated code, e.g. renaming
-//!   fields or skipping empty ones in output.
-//! - `Option<T>` is Rust's "nullable": a value is either `Some(t)` or `None`.
-//!   There is no null — the type system forces you to handle absence.
-//! - `pub` marks items visible outside this crate; everything else is private.
+//! Core types shared across the exfil crates: rules, datasets, matches,
+//! findings and file metadata. No I/O, no plugins.
 
 use serde::{Deserialize, Serialize};
 
 pub mod platform;
 
-/// Severity of a rule or finding.
-///
-/// `Copy` (alongside `Clone`) means values of this enum are so small they are
-/// duplicated implicitly instead of *moved* — you can pass a `Severity` around
-/// without ownership bookkeeping. `rename_all = "lowercase"` makes it appear
-/// as `"high"` (not `"High"`) in JSON and TOML.
+/// Severity of a rule or finding. Serialized lowercase (`"high"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
@@ -41,10 +23,6 @@ pub enum Severity {
 
 impl Severity {
     /// Weight used when computing an aggregate risk score.
-    ///
-    /// A `match` on an enum must cover every variant — if a new severity is
-    /// ever added, this function stops compiling until it's handled. That
-    /// exhaustiveness check is one of Rust's main safety levers.
     pub fn weight(self) -> u32 {
         match self {
             Severity::Info => 0,
@@ -55,8 +33,7 @@ impl Severity {
         }
     }
 
-    /// Short uppercase tag for compact displays (finding lines, tallies):
-    /// `CRIT`/`HIGH`/`MED`/`LOW`/`INFO`.
+    /// Short uppercase tag for compact displays: `CRIT`/`HIGH`/`MED`/`LOW`/`INFO`.
     pub fn tag(self) -> &'static str {
         match self {
             Severity::Critical => "CRIT",
@@ -69,11 +46,6 @@ impl Severity {
 }
 
 /// A single named pattern. Security rules also carry a classification.
-///
-/// The serde attributes here shape the wire format: `#[serde(default)]` lets
-/// a field be omitted in input (it gets its type's default, e.g. `""`), and
-/// `skip_serializing_if = "Option::is_none"` drops `None` fields from output
-/// instead of writing `"cwe": null`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rule {
     /// Unique rule identifier, e.g. `aws-access-key-id`.
@@ -94,7 +66,7 @@ pub struct Rule {
     pub cve: Option<String>,
 }
 
-/// A named collection of rules — the unit a source fetches.
+/// A named collection of rules, the unit a source fetches.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Dataset {
     /// Dataset identifier, e.g. `security` or `gitleaks`.
@@ -106,9 +78,8 @@ pub struct Dataset {
 
 /// One MITRE CWE weakness, used to enrich findings that carry a `cwe`.
 ///
-/// This is *reference* data (a taxonomy), not a detection rule: it never enters
-/// the scan pipeline. A downloaded copy lets exfil annotate a finding's bare
-/// `CWE-798` with the authoritative weakness name and description, offline.
+/// Reference data, not a detection rule: it never enters the scan pipeline.
+/// It lets exfil annotate a bare `CWE-798` with its name and description offline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CweEntry {
     /// Full identifier, e.g. `CWE-798`.
@@ -179,25 +150,22 @@ pub struct EpssScore {
 
 /// Whether a snippet may carry the matched value in the clear.
 ///
-/// Redaction is the default because a finding outlives the scan: it is written
-/// to the store, rendered into JSON and SARIF, uploaded to code scanning, and
-/// pasted into tickets. A secrets scanner whose own output is a copy of the
-/// secrets it found has moved the credential, not contained it.
+/// Redaction is the default because a finding outlives the scan: it goes to
+/// the store, JSON and SARIF reports, code scanning, and tickets. Output that
+/// copies the secret just moves the credential around.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SnippetPolicy {
     /// Mask the matched value, keeping enough to recognise it.
     #[default]
     Redact,
-    /// Render the matched value verbatim — for rotating a leaked credential,
-    /// where you need the value to go and revoke it.
+    /// Render the matched value verbatim, for rotating a leaked credential.
     ShowSecrets,
 }
 
 /// Longest snippet any finding may carry, in characters.
 ///
-/// Without a bound the snippet is whatever the matched line happened to be, and
-/// a minified bundle is one line: a 1 MB source file produced a 1 MB snippet,
-/// stored per finding and repeated in full in every JSON and SARIF report.
+/// Unbounded, a minified bundle (one line) gave a 1 MB snippet per finding,
+/// repeated in every JSON and SARIF report.
 pub const MAX_SNIPPET_CHARS: usize = 200;
 
 /// Characters of surrounding line kept on each side of a match.
@@ -211,13 +179,9 @@ fn offset_in(outer: &str, inner: &str) -> Option<usize> {
 
 /// What a finding shows about what was found.
 ///
-/// A newtype rather than a `String` because the snippet is the one field of a
-/// [`Match`] with a *policy* attached, and there was previously nowhere to put
-/// it: fifteen scanners each built a `Match` literal by hand, so the PII scanner
-/// masked its values, the regex scanner stored the raw line unbounded, and
-/// nothing could have made them agree. Every way of producing one is a named
-/// constructor here, so the decision is made once and a new scanner has to say
-/// which kind of snippet it is building.
+/// A newtype rather than a `String` so the snippet policy lives in one place:
+/// every way of building one is a named constructor here, and each scanner has
+/// to pick which kind it is building.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Snippet(String);
@@ -242,12 +206,11 @@ impl Snippet {
         Self::render(line, col, matched, shown)
     }
 
-    /// A located match whose matched text is a *keyword*, not a value — a log
-    /// scanner matching `authentication failure`, say.
+    /// A located match whose matched text is a keyword, not a value (e.g. a log
+    /// scanner matching `authentication failure`).
     ///
-    /// Windowed like [`around`](Self::around) but never masked, because there
-    /// is nothing secret to mask and redacting the keyword would leave a
-    /// finding that does not say what it found.
+    /// Windowed like [`around`](Self::around) but never masked: there is nothing
+    /// secret in it, and masking it would hide what was found.
     pub fn in_line(line: &str, col: u32, matched: &str) -> Self {
         Self::render(line, col, matched, matched.to_string())
     }
@@ -275,9 +238,8 @@ impl Snippet {
             }
         };
 
-        // Window around the match, not around the start of the line: on a
-        // minified file the match can sit a megabyte in, and the first 200
-        // characters of the line say nothing about it.
+        // Window around the match, not the start of the line: on a minified file
+        // the match can be a megabyte in.
         let from = if CONTEXT_CHARS == 0 {
             start
         } else {
@@ -313,18 +275,16 @@ impl Snippet {
     }
 
     /// A bare value shown masked under a label, e.g. `email address:
-    /// a•••@•••.com` — for scanners that report a *value* rather than a place
-    /// in a line.
+    /// a•••@•••.com`, for scanners that report a value rather than a place in a line.
     pub fn mask_value(label: &str, value: &str) -> Self {
         Self(format!("{label}: {}", redact(value)))
     }
 
     /// Text used exactly as given, bypassing the policy.
     ///
-    /// Deliberately verbose to type and easy to grep for: it is correct for
-    /// content already masked by a domain rule (a card number reduced to its
-    /// last four) and for test fixtures, and wrong for anything read out of a
-    /// scanned file.
+    /// Verbose on purpose so it's easy to grep for. Fine for content already
+    /// masked by a domain rule (card number cut to its last four) and test
+    /// fixtures; wrong for anything read out of a scanned file.
     pub fn verbatim(text: impl Into<String>) -> Self {
         Self(text.into())
     }
@@ -355,11 +315,9 @@ impl std::fmt::Display for Snippet {
 
 /// Mask a value, keeping a recognisable head and tail.
 ///
-/// Enough survives to tell two findings apart and to match the value against a
-/// credential you are rotating; not enough to use it. A value of 16 or more
-/// keeps four characters at each end; a shorter one keeps one, since four and
-/// four of a 9-character password is nearly all of it; 8 or fewer become all
-/// bullets, since keeping two of six characters is not masking.
+/// Enough to tell findings apart and match a credential you are rotating, not
+/// enough to use it. 16+ chars keep four at each end, shorter ones keep one,
+/// and 8 or fewer become all bullets.
 fn redact(value: &str) -> String {
     let chars: Vec<char> = value.chars().collect();
     if chars.len() <= 8 {
@@ -373,10 +331,9 @@ fn redact(value: &str) -> String {
     format!("{head}{}{tail}", "•".repeat(hidden))
 }
 
-/// A file produced by an expander task rather than read from disk — e.g. an
-/// entry unpacked from an archive. It carries its own bytes and a display path
-/// (typically `archive.zip!inner/file.txt`) so downstream tasks treat it like
-/// any other file.
+/// A file produced by an expander task rather than read from disk, e.g. an
+/// entry unpacked from an archive. Carries its own bytes and a display path
+/// (`archive.zip!inner/file.txt`) so downstream tasks treat it like any file.
 #[derive(Debug, Clone)]
 pub struct VirtualFile {
     /// Display path, usually `<container>!<inner path>`.
@@ -388,12 +345,9 @@ pub struct VirtualFile {
 /// The final component of a path, treating the container marker `!` as a
 /// separator alongside `/` and `\`.
 ///
-/// Files expanded from a container carry a display path like
-/// `archive.zip!inner/app.py`, and `Path::file_name` knows nothing about `!`.
-/// For a file at a container's *root* — `archive.zip!package.json` — it
-/// therefore returns the whole string, so a scanner gating on
-/// `name == "package.json"` silently skips it while finding the identical file
-/// one directory deeper. Every filename gate should use this instead.
+/// `Path::file_name` doesn't know about `!`, so for `archive.zip!package.json`
+/// it returns the whole string and a `name == "package.json"` gate misses it.
+/// Filename gates should use this instead.
 pub fn leaf_name(path: &std::path::Path) -> Option<&str> {
     let s = path.to_str()?;
     Some(s.rsplit(['/', '\\', '!']).next().unwrap_or(s))
@@ -442,20 +396,15 @@ pub struct FileMeta {
     pub hash: String,
 }
 
-/// The modification stamp recorded for a file — the sole producer of the
+/// The modification stamp recorded for a file. The only producer of the
 /// `mtime` written to [`FileMeta`] and compared by the incremental fast path.
 ///
-/// Rendered at nanosecond precision, because the stamp is not a display value:
-/// it is half of the evidence for "this file did not change, so its stored
-/// findings still stand". Truncating to whole seconds made that claim false for
-/// any edit that kept the file's length and landed in the same second as the
-/// previous scan — a same-size in-place edit, which is exactly what writing a
-/// credential over a placeholder looks like. Sub-second resolution costs
-/// nothing and removes the window.
+/// Nanosecond precision because the stamp is evidence that a file didn't
+/// change. Whole seconds missed same-size edits within the same second as the
+/// previous scan (e.g. a credential written over a placeholder).
 ///
-/// `None` when the platform cannot supply a usable time (no `mtime`, or one
-/// before the epoch). A file with no stamp can never be certified unchanged,
-/// so absence must read as "changed" — see [`FileStat::still_matches`].
+/// `None` when the platform has no usable time (no `mtime`, or pre-epoch). A
+/// file with no stamp must read as changed, see [`FileStat::still_matches`].
 ///
 /// [`FileStat::still_matches`]: ../exfil_store/struct.FileStat.html#method.still_matches
 pub fn mtime_stamp(md: &std::fs::Metadata) -> Option<String> {
@@ -488,9 +437,8 @@ mod snippet_tests {
         assert!(s.contains(KEY), "{s}");
     }
 
-    /// Regression: the snippet was the whole matched line, so one minified file
-    /// produced a snippet as large as the file — stored per finding and
-    /// repeated in full in every JSON and SARIF report.
+    /// Regression: the snippet was the whole matched line, so a minified file
+    /// produced a snippet as large as the file.
     #[test]
     fn a_very_long_line_is_windowed_around_the_match() {
         let line = format!("{}{KEY}{}", "x".repeat(500_000), "y".repeat(500_000));
@@ -556,8 +504,8 @@ mod snippet_tests {
 
 #[cfg(test)]
 mod tests {
-    /// The windowing as first written: the whole line as chars. Kept as the
-    /// reference the faster [`Snippet::render`] must agree with.
+    /// The original windowing (whole line as chars), kept as the reference the
+    /// faster [`Snippet::render`] must agree with.
     fn render_reference(line: &str, col: u32, matched: &str, shown: String) -> Snippet {
         let chars: Vec<char> = line.chars().collect();
         let start = (col.saturating_sub(1) as usize).min(chars.len());
@@ -700,10 +648,10 @@ mod tests {
     fn leaf_name_treats_the_container_marker_as_a_separator() {
         use std::path::Path;
         let leaf = |p: &str| leaf_name(Path::new(p)).unwrap().to_string();
-        // The bug this exists for: a manifest at a container's root.
+        // A manifest at a container's root.
         assert_eq!(leaf("archive.zip!package.json"), "package.json");
         assert_eq!(leaf("disc.iso!Cargo.toml"), "Cargo.toml");
-        // …and the case that already worked, unchanged.
+        // Nested one level, which already worked.
         assert_eq!(leaf("archive.zip!inner/package.json"), "package.json");
         // Ordinary paths behave exactly as before.
         assert_eq!(leaf("/home/u/proj/package.json"), "package.json");

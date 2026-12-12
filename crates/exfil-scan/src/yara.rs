@@ -1,14 +1,11 @@
-//! YARA rule matching via the pure-Rust [`yara-x`](https://docs.rs/yara-x)
-//! engine — no libyara, no C.
+//! YARA rule matching via [`yara-x`](https://docs.rs/yara-x) (no libyara).
 //!
-//! [`YaraScanner`] compiles YARA rules (from files listed under
-//! `[plugins.yara]` in config) and matches each file's bytes against them,
-//! emitting one finding per matching rule. Severity and CWE are read from the
-//! rule's `meta` block (`severity = "high"`, `cwe = "CWE-506"`) when present.
+//! [`YaraScanner`] compiles rules from `[plugins.yara]` and emits one finding
+//! per matching rule. Severity and CWE come from the rule's `meta` block
+//! (`severity = "high"`, `cwe = "CWE-506"`) when present.
 //!
-//! The compiled rule set is `Send + Sync`, but a scan needs a short-lived
-//! `yara_x::Scanner`; one is created per file so the type stays thread-safe
-//! across the parallel walk.
+//! A `yara_x::Scanner` is created per file; only the compiled rules are
+//! shared across threads.
 
 use std::path::Path;
 
@@ -17,10 +14,8 @@ use exfil_core::{Match, Severity, Snippet};
 
 use crate::Scanner;
 
-/// A rule pattern carrying YARA source, as `yara:<rule block>` — how a feed
-/// stores YARA rules in the catalog. Returns the source (the part after the
-/// prefix), or `None` for a non-YARA pattern. The regex scanner skips these,
-/// and the pipeline compiles them into the [`YaraScanner`].
+/// The YARA source in a `yara:<rule block>` pattern (how feeds store YARA
+/// rules), or `None`. The regex scanner skips these.
 pub fn is_yara_source(pattern: &str) -> Option<&str> {
     pattern.strip_prefix("yara:")
 }
@@ -31,9 +26,8 @@ pub struct YaraScanner {
 }
 
 impl YaraScanner {
-    /// Compile YARA rules from concatenated source. Invalid rule text fails
-    /// with the compiler's diagnostics. An empty source yields an inert
-    /// scanner (matches nothing, doesn't apply).
+    /// Compile YARA rules from concatenated source. Errors carry the
+    /// compiler's diagnostics. Empty source gives an inert scanner.
     pub fn from_sources(source: &str) -> Result<Self> {
         if source.trim().is_empty() {
             return Ok(Self { rules: None });
@@ -159,7 +153,7 @@ rule Detect_Two_Strings {
         let m = scan(RULES, "f", b"has foo and bar");
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].rule, "yara:Detect_Two_Strings");
-        // No meta → default High severity, no CWE.
+        // No meta: default High severity, no CWE.
         assert_eq!(m[0].severity, Some(Severity::High));
         assert!(m[0].cwe.is_none());
     }

@@ -1,17 +1,14 @@
 //! Fitting finding lines to a window.
 //!
-//! Findings carry absolute paths and arbitrary source snippets, so a single hit
-//! can run to several hundred columns and wrap into an unreadable block. These
-//! helpers lay one out in a fixed number of columns: the location gives up its
-//! head (the shared boilerplate) and the snippet gives up its tail, so the file
-//! name, line, severity and rule all survive.
+//! A finding with an absolute path and a long snippet can run to hundreds of
+//! columns. These helpers fit one into a fixed width: the location loses its
+//! head and the snippet its tail, so file name, line, severity and rule stay.
 //!
-//! Fitting is a *display* decision and never applies to machine output — the
-//! JSON/JUnit/SARIF reporters and piped text are always written in full, since
-//! a truncated path would silently corrupt whatever consumes it.
+//! Display only. JSON/JUnit/SARIF and piped text are always written in full,
+//! since a truncated path would corrupt whatever consumes it.
 //!
-//! This lives here rather than in the CLI because two renderers need the same
-//! layout — the live scan feed and the text report — and they must not drift.
+//! Lives here, not in the CLI, so the live scan feed and the text report share
+//! one layout.
 
 use exfil_core::{Match, Severity};
 
@@ -19,20 +16,19 @@ use exfil_core::{Match, Severity};
 pub const MAX_WIDTH: usize = 80;
 
 /// Below this there is no useful layout left, so stop shrinking and let the
-/// terminal wrap — a 20-column window is not a case worth optimizing for.
+/// terminal wrap.
 pub const MIN_WIDTH: usize = 40;
 
 /// A finding line always keeps at least this much snippet; below it the line
 /// shows a location and nothing about what was actually found.
 const MIN_SNIPPET: usize = 16;
 
-/// A rule name longer than this is elided — no built-in rule comes close, but
-/// feed-derived rules (YARA, gitleaks) can carry very long generated names.
+/// A rule name longer than this is elided. Built-in rules are well under it,
+/// but feed-derived ones (YARA, gitleaks) can have very long generated names.
 const MAX_RULE: usize = 28;
 
-/// Character count. Every width decision here is in terminal cells, and byte
-/// length would over-truncate any line carrying non-ASCII (the PII masks use
-/// `•`, and snippets come from arbitrary source files).
+/// Character count. Widths here are terminal cells; byte length would
+/// over-truncate non-ASCII (PII masks use `•`, snippets can be anything).
 pub fn width_of(s: &str) -> usize {
     s.chars().count()
 }
@@ -110,17 +106,14 @@ pub fn fit_parts(m: &Match, width: usize) -> (String, Option<&'static str>, Stri
     let fixed = tag.map(|t| width_of(t) + 1).unwrap_or(0) + width_of(&rule) + 3;
     let budget = width.saturating_sub(fixed);
 
-    // The location gives up room first, down to a floor — the file name and
-    // line matter more than any single snippet, but not more than all of it.
-    // The floor still cannot exceed the budget, or a narrow window would push
-    // the line back over the width it was asked to fit.
+    // The location gives up room first, down to a floor (but never more than
+    // the budget, or a narrow window would push the line over the width).
     let max_loc = budget
         .saturating_sub(MIN_SNIPPET + 1)
         .max(MIN_SNIPPET)
         .min(budget);
     // `elide_left` spends a column on the `…`, so a cap of 0 still yields one
-    // character and overruns the width. Below two columns there is nothing
-    // useful to show, so show nothing rather than exceed what was asked for.
+    // character and overruns the width. Under two columns, show nothing.
     let loc = if max_loc < 2 {
         String::new()
     } else {
@@ -128,8 +121,7 @@ pub fn fit_parts(m: &Match, width: usize) -> (String, Option<&'static str>, Stri
     };
 
     // Whatever the location left, minus its separating space. Under two columns
-    // there is no room for even one character plus the `…`, so drop the snippet
-    // rather than print a lone ellipsis that says nothing.
+    // there's no room for a character plus `…`, so drop the snippet.
     let room = budget.saturating_sub(width_of(&loc) + 1);
     let snippet = if m.snippet.is_empty() || room < 2 {
         String::new()
@@ -227,8 +219,8 @@ mod tests {
 
     #[test]
     fn fitting_counts_characters_not_bytes() {
-        // PII snippets carry `•` masks (3 bytes each); a byte-length cap would
-        // truncate them to a third of the room they actually occupy.
+        // PII snippets carry `•` masks (3 bytes each); a byte-length cap would cut
+        // them to a third of their room.
         let mut m = hit();
         m.path = "a.env".into();
         m.snippet = Snippet::verbatim("•".repeat(200));
@@ -264,9 +256,8 @@ mod tests {
         assert_eq!(match_line(&m), "a.env:2:5 [aws] x");
     }
 
-    /// A file name or a scanned file's text can carry terminal escapes; a
-    /// finding line shows them as text instead of letting them retitle the
-    /// window, clear the screen or hide the line.
+    /// Terminal escapes in a file name or snippet are shown as text, not
+    /// interpreted by the terminal.
     #[test]
     fn control_characters_are_shown_not_sent() {
         let mut m = hit();

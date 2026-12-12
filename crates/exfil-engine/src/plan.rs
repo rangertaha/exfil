@@ -1,21 +1,12 @@
 //! What a scan is allowed to spend, and what it should look at first.
 //!
 //! A [`ScanPlan`] carries an optional path model and an optional [`Budget`].
-//! With neither, a scan behaves exactly as it always has: walk everything, in
-//! whatever order the filesystem hands it over. With a model it walks
-//! worst-first; with a budget it stops early.
+//! With neither, the scan walks everything in filesystem order. With a model
+//! it walks worst-first; with a budget it stops early.
 //!
-//! Ordering and stopping are deliberately separate. Ordering alone changes
-//! nothing about the *results* — the same files are scanned, just sooner — so
-//! it is safe to turn on by default once a model exists. Stopping early changes
-//! what is examined at all, which is a claim about coverage the caller has to
-//! opt into and the summary has to state out loud.
-//!
-//! # Rust notes
-//!
-//! [`Budget`] parses from a suffixed string (`30s`, `20%`, `500mb`, `2000`)
-//! via [`FromStr`], which is what lets clap accept it with a one-line
-//! `value_parser` and report a good error for free.
+//! Ordering and stopping are kept separate. Ordering doesn't change the
+//! results (same files, just sooner), so it's safe as a default. Stopping
+//! early reduces coverage, so the caller opts in and the summary says so.
 
 use std::str::FromStr;
 use std::time::Duration;
@@ -33,21 +24,18 @@ pub enum Budget {
     Bytes(u64),
     /// A number of files.
     Files(u64),
-    /// Stop once the scanned files account for this share of the *expected*
+    /// Stop once the scanned files account for this share of the expected
     /// findings, as a fraction in `0.0..=1.0`.
     ///
-    /// The other budgets cap cost; this one caps uncertainty. It self-adjusts
-    /// to the tree — a repository whose risk is concentrated in a few files
-    /// stops early, one where it is spread thin keeps going — which no fixed
-    /// percentage can do. Only meaningful with a calibrated model: it sums
-    /// probabilities, so if those are not probabilities the target is not
-    /// either.
+    /// Caps uncertainty rather than cost, so it adapts to the tree: risk in a
+    /// few files stops early, risk spread thin keeps going. Needs a calibrated
+    /// model, since it sums the scores as probabilities.
     Confidence(f64),
 }
 
 impl Budget {
     /// Whether this budget could stop a scan short of the whole tree. A 100%
-    /// fraction is a full scan expressed awkwardly, not a partial one.
+    /// fraction counts as a full scan.
     pub fn is_partial(&self) -> bool {
         match self {
             Budget::Fraction(f) => *f < 1.0,
@@ -57,8 +45,8 @@ impl Budget {
     }
 
     /// How many of `total` files this budget allows, when it can be expressed
-    /// as a file count up front. Time and byte budgets can't be, and return
-    /// `None` — they are enforced as the scan runs.
+    /// as a file count up front. Time and byte budgets return `None`: they are
+    /// enforced as the scan runs.
     pub fn file_limit(&self, total: u64) -> Option<u64> {
         match self {
             Budget::Fraction(f) => Some((total as f64 * f).ceil() as u64),
@@ -100,8 +88,7 @@ impl FromStr for Budget {
                 })
         };
 
-        // `90%c` / `90c` — confidence, distinguished from a plain `90%` file
-        // fraction because the two mean very different things.
+        // `90%c` / `90c` is confidence, not a `90%` file fraction.
         if let Some(v) = raw.strip_suffix("%c").or_else(|| raw.strip_suffix('c')) {
             let pct = num(v.trim_end_matches('%'))?;
             if !(0.0..=100.0).contains(&pct) {
@@ -148,15 +135,12 @@ impl FromStr for Budget {
 
 /// Directories never descended into, whatever else the policy says.
 ///
-/// These hold a project's *output* — build products, vendored dependencies,
-/// caches — and scanning them means reporting findings in code nobody here
-/// wrote, thousands of times over. Skipping them is a cost decision, so it is
-/// stated here rather than inferred from ignore files, and
-/// [`WalkPolicy::skip_dirs`] can replace the list outright.
+/// Build output, vendored dependencies and caches: scanning them reports
+/// findings in code the project didn't write. [`WalkPolicy::skip_dirs`]
+/// replaces the list.
 ///
-/// `.git` and `.exfil` are not on it: those are unconditional (see
-/// [`WalkPolicy::skips`]), because a scan of exfil's own store finding exfil's
-/// own recorded secrets is noise no configuration should be able to opt into.
+/// `.git` and `.exfil` are always skipped (see [`WalkPolicy::skips`]) so a
+/// scan never reports exfil's own stored secrets.
 pub const DEFAULT_SKIP_DIRS: &[&str] = &[
     "node_modules",
     "target",
@@ -176,23 +160,17 @@ pub const DEFAULT_SKIP_DIRS: &[&str] = &[
 
 /// Which files a scan looks at at all.
 ///
-/// Separated from [`Budget`] because the two answer different questions. A
-/// budget stops a scan early and says so — [`Summary::is_partial`] exists for
-/// exactly that. A walk policy decides what was never a candidate in the first
-/// place, and until it was written down that decision was invisible: the walk
-/// honoured `.gitignore` by default, so `.env`, `*.pem` and every other
-/// credential file a project quite properly keeps out of git was silently
-/// unscanned, and the run still reported a clean tree.
+/// Unlike a [`Budget`], which stops early and reports it via
+/// [`Summary::is_partial`], this decides what is never a candidate.
 ///
 /// [`Summary::is_partial`]: crate::Summary::is_partial
 #[derive(Debug, Clone)]
 pub struct WalkPolicy {
     /// Honour `.gitignore`/`.ignore` rules found in the tree.
     ///
-    /// Off by default, which inverts the `ignore` crate's own default. What a
-    /// project excludes from version control and what a security scanner should
-    /// ignore are different questions with, very often, opposite answers — the
-    /// files most worth scanning are the ones most carefully kept out of git.
+    /// Off by default (the `ignore` crate defaults to on): `.env`, `*.pem` and
+    /// other credential files are usually gitignored and are exactly what we
+    /// want to scan.
     pub respect_gitignore: bool,
     /// Directory names to skip, replacing [`DEFAULT_SKIP_DIRS`].
     pub skip_dirs: Vec<String>,
@@ -223,10 +201,8 @@ pub struct ScanPlan {
     /// Path scorer used to rank what to scan first. `None` keeps the
     /// filesystem's own order.
     ///
-    /// A trait object rather than the HMM concretely: which model ranks best
-    /// is a question about your corpus, not a property of the engine, and
-    /// `exfil model eval` exists precisely because the answer is sometimes
-    /// "the thirty-line one".
+    /// A trait object, not the HMM, because the best model depends on the
+    /// corpus (see `exfil model eval`).
     pub model: Option<Box<dyn PathScorer>>,
     /// Work limit. `None` scans everything.
     pub budget: Option<Budget>,
@@ -237,29 +213,20 @@ pub struct ScanPlan {
     /// bypassed: an unchanged file has still never been examined by rules that
     /// were pulled since. Empty means "unknown", which never invalidates.
     pub ruleset: String,
-    /// What to call this run. Empty means "generate one from the start time",
-    /// which [`ScanPlan::run_name`] does — every run stays addressable by
-    /// `exfil run` and `search run=…` whether or not `--name` was given.
+    /// Run name. Empty means [`ScanPlan::run_name`] generates one from the
+    /// start time.
     pub name: String,
 }
 
 impl ScanPlan {
-    /// Whether this plan needs the ranked two-phase walk at all. Without a
-    /// model *and* without a budget there is nothing to order or stop, so the
-    /// plain streaming walk is both simpler and faster.
+    /// Whether this plan needs the ranked two-phase walk. With no model and no
+    /// budget the plain streaming walk is used.
     pub fn is_ranked(&self) -> bool {
         self.model.is_some() || self.budget.is_some()
     }
 
     /// The name to record this run under: the caller's, or one derived from
-    /// `started_at` (`2026-08-03T14-22-05`).
-    ///
-    /// Generated rather than left blank because an unnamed run would be
-    /// unreachable from `exfil run get` and `search run=…` — the name is how a
-    /// run is addressed, so there always has to be one. UTC, and second
-    /// resolution, since two scans starting in the same second would collide
-    /// and the newest-wins rule in [`Store::get_run`](exfil_store::Store::get_run)
-    /// resolves that the way a user would expect.
+    /// `started_at` (`2026-08-03T14-22-05`). See [`generated_run_name`].
     pub fn run_name(&self, started_at: u64) -> String {
         if !self.name.trim().is_empty() {
             return self.name.trim().to_string();
@@ -270,18 +237,15 @@ impl ScanPlan {
 
 /// A run name derived from its start time, `2026-08-03T14-22-05`.
 ///
-/// `started_at` is **milliseconds** since the epoch, matching
+/// `started_at` is milliseconds since the epoch, matching
 /// [`ScanRecord::started_at`](exfil_store::ScanRecord::started_at).
 ///
-/// Used whenever the caller named nothing. An unnamed run would be unreachable
-/// from `exfil run get` and `search run=…`, so there always has to be a name;
-/// the start time is the one fact every run has. UTC, at second resolution —
-/// two scans starting in the same second collide, and the newest-wins rule in
-/// [`Store::get_run`](exfil_store::Store::get_run) resolves that the way a
-/// reader would expect.
+/// Every run needs a name so `exfil run get` and `search run=…` can find it.
+/// UTC, second resolution: two scans in the same second collide, and
+/// [`Store::get_run`](exfil_store::Store::get_run) returns the newest.
 pub fn generated_run_name(started_at: u64) -> String {
     {
-        // Days since the epoch → civil date, by Howard Hinnant's algorithm.
+        // Days since the epoch -> civil date (Howard Hinnant's algorithm).
         let epoch_secs = started_at / 1_000;
         let (days, secs) = ((epoch_secs / 86_400) as i64, epoch_secs % 86_400);
         let z = days + 719_468;
@@ -337,11 +301,9 @@ pub fn confidence_limit(scores: &[f64], confidence: f64) -> usize {
 /// The value of scanning one candidate file: how likely it is to yield a
 /// finding, per unit of work.
 ///
-/// Ranking by raw probability is the wrong objective — a 2 GB disk image at
-/// p=0.9 is worse value than five hundred dotfiles at p=0.3. Dividing by cost
-/// makes it a greedy knapsack by ratio. Cost is floored at one filesystem
-/// block because reading a 12-byte file is not a thousand times cheaper than
-/// reading a 12 KB one.
+/// Probability divided by cost (greedy knapsack by ratio): a 2 GB disk image
+/// at p=0.9 is worse value than 500 dotfiles at p=0.3. Cost is floored at one
+/// filesystem block, since tiny files aren't proportionally cheaper to read.
 pub fn value(score: f64, size: u64) -> f64 {
     const BLOCK: f64 = 4096.0;
     score / (size as f64).max(BLOCK)
@@ -400,7 +362,7 @@ mod tests {
     #[test]
     fn file_limits_round_up_so_a_tiny_percent_still_scans_something() {
         assert_eq!(Budget::Fraction(0.2).file_limit(1000), Some(200));
-        // 1% of 10 files is 0.1 — a budget that scans nothing is never useful.
+        // 1% of 10 files is 0.1: round up so it scans something.
         assert_eq!(Budget::Fraction(0.01).file_limit(10), Some(1));
         assert_eq!(Budget::Files(7).file_limit(1000), Some(7));
         assert_eq!(Budget::Bytes(10).file_limit(1000), None);
@@ -429,7 +391,7 @@ mod tests {
     fn confidence_parses_and_is_distinct_from_a_file_fraction() {
         assert_eq!("90c".parse(), Ok(Budget::Confidence(0.9)));
         assert_eq!("90%c".parse(), Ok(Budget::Confidence(0.9)));
-        // A bare percentage still means a share of *files*, not of findings.
+        // A bare percentage still means a share of files, not of findings.
         assert_eq!("90%".parse(), Ok(Budget::Fraction(0.9)));
         assert!("150c".parse::<Budget>().is_err());
         assert!(Budget::Confidence(0.9).is_partial());
@@ -446,8 +408,7 @@ mod tests {
         let n = confidence_limit(&scores, 0.9);
         assert!(n <= 4, "took {n} of 10 for 90% of the expected findings");
 
-        // Risk spread evenly: 90% needs nearly everything, which is the point —
-        // the stop adapts to the tree instead of assuming a shape.
+        // Risk spread evenly: 90% needs nearly everything.
         let flat = vec![0.3; 10];
         assert!(confidence_limit(&flat, 0.9) >= 9);
 
@@ -459,9 +420,9 @@ mod tests {
 
     #[test]
     fn a_generated_run_name_is_the_utc_start_time() {
-        // 2026-08-03T14:22:05Z, in milliseconds — the unit ScanRecord stores.
+        // 2026-08-03T14:22:05Z, in milliseconds (the unit ScanRecord stores).
         assert_eq!(generated_run_name(1_785_766_925_000), "2026-08-03T14-22-05");
-        // The epoch itself, to pin the civil-date conversion at its boundary.
+        // The epoch, as a boundary case for the date conversion.
         assert_eq!(generated_run_name(0), "1970-01-01T00-00-00");
     }
 

@@ -1,19 +1,19 @@
 //! Java dependency files, matched against the OSV `Maven` ecosystem (keyed by
 //! `groupId:artifactId`):
 //!
-//! - `gradle.lockfile` — Gradle's dependency-lock file, the one reliable
-//!   source of exact resolved versions (`group:artifact:version=configs`).
-//! - `pom.xml` — Maven's manifest: `<dependency>` `groupId`/`artifactId`/
+//! - `gradle.lockfile`: Gradle's lock file, the only reliable source of
+//!   exact resolved versions (`group:artifact:version=configs`).
+//! - `pom.xml`: Maven's manifest, `<dependency>` `groupId`/`artifactId`/
 //!   `version`. Only a literal version is matched; a `${property}` placeholder
 //!   or a version managed by a parent/`<dependencyManagement>` is recorded as
 //!   unparsed, since this file alone does not resolve it.
-//! - `build.gradle` / `build.gradle.kts` — a build script, not a lockfile:
+//! - `build.gradle` / `build.gradle.kts`: a build script, not a lockfile;
 //!   literal `"group:artifact:version"` coordinates are read best-effort;
 //!   interpolated versions (`$ver`, `${ver}`) cannot be resolved here.
 //!
-//! Maven's `ComparableVersion` orders almost any string, so — unlike the other
-//! ecosystems — [`Parsed::push`] would accept a `${property}` or a range as a
-//! "version". Each parser here filters those to `unparsed` before pushing.
+//! Maven's `ComparableVersion` orders almost any string, so unlike the other
+//! ecosystems [`Parsed::push`] would accept a `${property}` or a range as a
+//! version. Each parser here sends those to `unparsed` first.
 
 use super::Parsed;
 use crate::vuln::Ecosystem;
@@ -63,9 +63,8 @@ pub(super) fn gradle_lockfile(content: &str) -> Parsed {
 pub(super) fn pom_xml(content: &str) -> Parsed {
     let mut out = Parsed::default();
     let mut in_dep = false;
-    // <exclusions> hold their own groupId/artifactId that name a package to
-    // *remove*, not this dependency — skip them, or they overwrite the real
-    // coordinate.
+    // <exclusions> have their own groupId/artifactId naming a package to
+    // remove. Skip them or they overwrite the real coordinate.
     let mut in_exclusions = false;
     let mut group: Option<String> = None;
     let mut artifact: Option<String> = None;

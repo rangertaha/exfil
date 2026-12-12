@@ -1,20 +1,6 @@
-//! exfil — an offline DevSecOps engine for static analysis.
+//! exfil: an offline DevSecOps engine for static analysis.
 //!
-//! Offline, cross-platform, plugin-based static analysis of source code,
-//! infrastructure code, systems, and container artifacts. This is the CLI
-//! entry point; commands are wired to the workspace crates as they are
-//! implemented.
-//!
-//! # Rust notes
-//!
-//! - The `Cli`/`Command` types below are *declarative* argument parsing: the
-//!   clap crate's `#[derive(Parser)]` reads the struct and doc-comments and
-//!   generates the whole parser, `--help` text, and error messages from them.
-//!   The `///` comment on each variant becomes that subcommand's help line.
-//! - `#[tokio::main]` wraps `main` in an async runtime so command handlers
-//!   can `.await` the database. `main` returning `Result` means an `Err`
-//!   prints the error (with its context chain) and exits nonzero — that's the
-//!   whole error-reporting strategy of the binary.
+//! The CLI entry point. Clap derive doc comments below are the `--help` text.
 
 mod progress;
 
@@ -24,14 +10,12 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 
-// Store opening and pipeline building live in the engine so the CLI and the MCP
-// server (which exposes the same operations to agents) cannot drift apart.
+// Store and pipeline setup live in the engine so the CLI and MCP server agree.
 use exfil_engine::setup::{build_pipeline, open_catalog, open_findings};
 use exfil_model::PathScorer;
 use exfil_remote::target::{self, Mode as ScanMode, Target};
 
-/// Worked examples shown at the bottom of `exfil --help`. Grouped so a new user
-/// can see the common paths (scan → search → triage) at a glance.
+/// Examples shown at the bottom of `exfil --help`.
 const EXAMPLES: &str = "\
 Examples:
   exfil scan                       Scan the current directory (passive)
@@ -49,20 +33,13 @@ static GATE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 /// Exit quietly when the reader of our stdout goes away.
 ///
-/// Rust ignores `SIGPIPE`, so `exfil search | head -5` does not stop at the
-/// fifth line — it keeps writing until the closed pipe surfaces as an I/O
-/// error, and `println!` turns that into a panic and a backtrace. Every command
-/// piped into `head`, `less` or `grep -m` did this.
+/// Rust ignores `SIGPIPE`, so `exfil search | head -5` keeps writing until
+/// `println!` panics on the closed pipe. Restoring the signal handler needs
+/// `unsafe`, which the workspace denies, so a panic hook exits 0 on that one
+/// panic instead. Other panics go to the default hook.
 ///
-/// The usual fix is restoring the default `SIGPIPE` handler, which needs
-/// `unsafe`; this workspace denies it. A panic hook is the safe equivalent:
-/// recognise the one panic that means "nobody is listening any more" and exit
-/// 0, because that is a normal end to a pipeline rather than a failure. Every
-/// other panic keeps the default hook's message and backtrace.
-///
-/// The exception is a scan whose `--fail-on` gate has not run yet
-/// ([`GATE_PENDING`]): exiting 0 there would read as a passed gate in CI, so
-/// it exits 1, "could not finish", instead.
+/// If a scan's `--fail-on` gate hasn't run yet ([`GATE_PENDING`]), exit 1:
+/// a 0 would look like a passed gate in CI.
 fn quiet_on_broken_pipe() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -83,8 +60,7 @@ fn quiet_on_broken_pipe() {
     }));
 }
 
-/// Parse a `--fail-on` severity name into a [`Severity`]. Used as a clap
-/// `value_parser`, so an unknown name is reported with the valid choices.
+/// Clap `value_parser` for `--fail-on`; errors list the valid names.
 fn parse_severity(s: &str) -> std::result::Result<exfil_core::Severity, String> {
     use exfil_core::Severity::*;
     match s.to_ascii_lowercase().as_str() {
@@ -99,26 +75,22 @@ fn parse_severity(s: &str) -> std::result::Result<exfil_core::Severity, String> 
     }
 }
 
-/// The model name used when `--model` is not given, on both `train` and
-/// `scan` — so "the default model" is one string, not two that agree by luck.
+/// Model name used when `--model` is not given, shared by `train` and `scan`.
 const DEFAULT_MODEL: &str = "default";
 
-/// Parse a `--model` kind for `train`, so an unknown name is reported with
-/// what is available rather than a bare parse failure.
+/// Clap `value_parser` for `train --model`; errors list the available kinds.
 fn parse_scorer_kind(s: &str) -> std::result::Result<exfil_model::ScorerKind, String> {
     s.parse()
 }
 
-/// Print the per-severity tally line after a scan summary, when any match was
-/// rated. Shared by the local and remote scan commands.
+/// Print the per-severity tally after a scan summary, if anything was rated.
 fn print_tally(counts: &progress::SevCounts) {
     if let Some(tally) = progress::tally_line(counts) {
         println!("{tally}");
     }
 }
 
-/// Print a discoverability hint to stderr, but only on an interactive terminal
-/// so piped or redirected output stays clean and scriptable.
+/// Print a hint to stderr, only when stderr is a terminal.
 fn hint(msg: &str) {
     use std::io::IsTerminal;
     if std::io::stderr().is_terminal() {
@@ -134,15 +106,14 @@ fn hint(msg: &str) {
     long_about = "exfil — an offline DevSecOps engine for static analysis of \
                   code, infrastructure & systems.",
     after_help = EXAMPLES,
-    // A bare `exfil` shows the help/examples instead of a terse usage error.
+    // A bare `exfil` shows the help instead of a usage error.
     arg_required_else_help = true,
-    // Wrap help at the terminal width, but never wider than 80 columns, so the
-    // output reads the same in a standard 80-column window as in a wide one.
+    // Wrap help at the terminal width, capped at 80 columns.
     max_term_width = 80,
 )]
 struct Cli {
     /// Path to the local findings store (default: `.exfil`, or the system
-    /// data dir when running with elevated privileges — see `exfil config`).
+    /// data dir when running with elevated privileges; see `exfil config`).
     #[arg(short, long, global = true)]
     store: Option<String>,
 
@@ -220,14 +191,12 @@ enum Command {
         #[arg(long, value_name = "OS/ARCH[/VARIANT]")]
         platform: Option<String>,
         /// Permit reaching remote systems (authorized testing only). Targets
-        /// that leave this machine — `host:port` banners, a host/CIDR sweep,
-        /// an `http(s)://` crawl — are refused without it, so a scan never
-        /// touches the network merely because a target string parsed that way.
+        /// that leave this machine (`host:port` banners, a host/CIDR sweep,
+        /// an `http(s)://` crawl) are refused without it.
         #[arg(short = 'a', long, conflicts_with = "passive")]
         active: bool,
-        /// Assert that this scan stays local, failing if the target would
-        /// reach out. The default is already local; this makes it a guarantee
-        /// a CI job can rely on rather than an assumption.
+        /// Fail if the target would reach out over the network. Scans are
+        /// local by default; this makes it a guarantee for CI.
         #[arg(long, conflicts_with = "active")]
         passive: bool,
         /// Exit non-zero if any finding is at or above this severity
@@ -237,17 +206,15 @@ enum Command {
         fail_on: Option<exfil_core::Severity>,
         /// Stop once this much work is done, scanning the most promising files
         /// first: `30s`/`5m` time, `20%` of files, `500mb` read, a bare file
-        /// count, or `90c` for 90% of the *expected findings* (which adapts to
-        /// the tree instead of assuming a shape, and needs a calibrated model).
-        /// Ranking uses the trained path model when one exists
-        /// (`exfil train`). Cannot be combined with `--fail-on`: a partial
-        /// scan cannot certify that a tree is clean.
+        /// count, or `90c` for 90% of the expected findings (needs a
+        /// calibrated model). Ranking uses the trained path model when one
+        /// exists (`exfil train`). Not allowed with `--fail-on`: a partial
+        /// scan can't certify a tree is clean.
         #[arg(long, value_name = "BUDGET")]
         budget: Option<exfil_engine::Budget>,
         /// Show matched credentials in the clear instead of masking them.
-        /// Findings are masked by default so the store, the JSON/SARIF reports
-        /// and CI logs do not themselves become copies of the secrets — pass
-        /// this when you need the value in order to go and revoke it.
+        /// Masking keeps secrets out of the store, reports and CI logs; use
+        /// this when you need the value to revoke it.
         #[arg(long)]
         show_secrets: bool,
         /// Leave out vulnerabilities that have no fixed version yet (also
@@ -260,24 +227,20 @@ enum Command {
         #[arg(long)]
         timings: bool,
         /// Skip files excluded by `.gitignore` (and `.ignore`) rules in the
-        /// tree. Off by default: what a project keeps out of version control
-        /// and what a security scanner should ignore are different questions,
-        /// and `.env`, `*.pem` and friends are usually both gitignored and
-        /// exactly what you are looking for.
+        /// tree. Off by default, since `.env`, `*.pem` and the like are
+        /// usually gitignored and exactly what you want scanned.
         #[arg(long)]
         respect_gitignore: bool,
         /// Scan worst-first using the trained path model, without stopping
         /// early. Same results as an ordinary scan, reached sooner.
         #[arg(long)]
         ranked: bool,
-        /// Which stored model to rank with, by the name `exfil train --name`
-        /// saved it under. (On `train`, `--model` names a *kind* to fit; here
-        /// it names one you already have.)
+        /// Stored model to rank with, by the name `exfil train --name` gave
+        /// it. (On `train`, `--model` is the kind to fit instead.)
         #[arg(long, value_name = "NAME", default_value = DEFAULT_MODEL)]
         model: String,
         /// Name this run, so `exfil analyze -n <name>` and `exfil search
-        /// run=<name>` can address it later. Defaults to the start time, so
-        /// every run stays addressable either way.
+        /// run=<name>` can address it later. Defaults to the start time.
         #[arg(short, long, value_name = "NAME")]
         name: Option<String>,
     },
@@ -296,8 +259,7 @@ enum Command {
     },
     /// Summarize the findings graph: how many, how bad, and where they cluster.
     ///
-    /// No finding list — that is what `search` and `report` are for. This is
-    /// the glance you take between scans.
+    /// Doesn't list findings; use `search` or `report` for that.
     Analyze {
         /// Optional finding filter (same syntax as `search`).
         query: Option<String>,
@@ -308,9 +270,8 @@ enum Command {
     },
     /// Write a report over the findings graph to a file.
     ///
-    /// The same rendering `analyze` prints, aimed at a file you keep or send.
-    /// With no `--out` it writes to stdout, which makes it a superset of
-    /// `analyze`; `analyze` stays because it is the one you type constantly.
+    /// Same rendering as `analyze`, plus formats and `--out`. Writes to stdout
+    /// without `--out`.
     Report {
         /// Optional finding filter (same syntax as `search`).
         query: Option<String>,
@@ -326,14 +287,13 @@ enum Command {
         out: Option<PathBuf>,
     },
     /// Train the path model on the scans already in the store and save it to
-    /// the catalog. Every file recorded is a training sample; whether a finding
-    /// was attached to it is the label, so there is nothing to hand-label.
+    /// the catalog. Each recorded file is a sample, labelled by whether it
+    /// had a finding.
     Train {
         /// Which model to fit: `path-hmm` (default) conditions on the whole
         /// path sequence; `dir-prior` is a finding rate per parent directory
-        /// — no states, calibrated by construction. Run `exfil model eval`
-        /// first: when it reports that the baseline ties, `dir-prior` is the
-        /// one to keep.
+        /// (no states, calibrated by construction). If `exfil model eval`
+        /// says the baseline ties, use `dir-prior`.
         #[arg(long, value_name = "KIND", default_value = "path-hmm",
               value_parser = parse_scorer_kind)]
         model: exfil_model::ScorerKind,
@@ -421,9 +381,8 @@ enum PluginCmd {
         /// Setting key. Omit to clear them all.
         key: Option<String>,
     },
-    /// Interactively walk every setting on a plugin — a select menu for
-    /// fixed choices, a validated prompt for free-form input — pre-filled
-    /// with each setting's current effective value.
+    /// Interactively edit every setting on a plugin, pre-filled with its
+    /// current effective value.
     Config {
         /// Plugin name, e.g. `scan`.
         plugin: String,
@@ -456,9 +415,9 @@ enum ModelCmd {
         name: String,
     },
     /// Measure whether the model actually helps: fit on part of the stored
-    /// scans, then report how much of the findings a budgeted scan would
-    /// recover on the rest — against a directory-frequency baseline and
-    /// against blind selection.
+    /// scans, then report how many findings a budgeted scan would recover
+    /// on the rest, against a directory-frequency baseline and blind
+    /// selection.
     Eval {
         /// Fraction of paths held out for measurement.
         #[arg(long, default_value_t = 0.3)]
@@ -596,9 +555,9 @@ async fn main() -> Result<()> {
                 &model,
                 name,
             );
-            // Ctrl-C stops a rendered crawl properly, so its Chrome and
-            // temporary profile are not left behind; a second Ctrl-C, or any
-            // other scan, exits at once.
+            // Ctrl-C shuts a rendered crawl down cleanly so Chrome and its temp
+            // profile aren't left behind. A second Ctrl-C, or any other scan,
+            // exits at once.
             tokio::pin!(scan);
             let finished = tokio::select! {
                 result = &mut scan => Some(result),
@@ -686,10 +645,8 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Show the resolved config path and its contents, so the user can see exactly
-/// what a scan will use and where to edit it. Prints the actual TOML file when
-/// it exists (the default is written on first run); if it can't be read, falls
-/// back to a summary of the loaded values.
+/// Print the resolved config path and the TOML file, or a summary of the
+/// loaded values if the file can't be read.
 fn cmd_config(explicit: Option<&std::path::Path>) -> Result<()> {
     let cfg = exfil_config::load(explicit)?;
     println!("# config: {}", cfg.path.display());
@@ -720,17 +677,15 @@ fn explicit_scan_mode(active: bool, passive: bool) -> Option<ScanMode> {
     }
 }
 
-/// The plugin registry and field lookup live in `exfil-remote`, beside the
-/// plugins that publish them, so the MCP server can validate against the same
-/// schemas this binary does.
+/// The plugin registry lives in `exfil-remote` so the MCP server validates
+/// against the same schemas.
 use exfil_remote::{
     find_plugin_field, plugin_number, render_by_default, resolve_plugin_setting, PLUGIN_SCHEMAS,
 };
 
-/// The findings a `--fail-on` gate weighs: every stored finding under the
-/// scanned tree, or, for a target with no tree to bound it (a crawl, ports,
-/// processes), the findings on what this run included. Never the whole store:
-/// a scan must not fail on findings from targets it did not look at.
+/// Findings the `--fail-on` gate checks: stored findings under the scanned
+/// tree, or for treeless targets (crawl, ports, processes) this run's findings.
+/// Never the whole store, so a scan can't fail on targets it didn't look at.
 async fn gate_findings(
     store: &exfil_store::Store,
     scope: Option<&[String]>,
@@ -756,12 +711,8 @@ fn cmd_plugin_list() {
     println!("{} plugin(s)", PLUGIN_SCHEMAS.len());
 }
 
-/// Show a plugin's settings with each value's provenance.
-///
-/// The provenance is the point: a value has up to three possible sources
-/// (a stored override, the config file, the built-in default) and being told
-/// only the number leaves you guessing which one you are looking at — and
-/// which file to edit to change it.
+/// Show a plugin's settings and where each value came from (override, config
+/// file, or built-in default).
 async fn cmd_plugin_get(config: Option<&std::path::Path>, plugin: &str) -> Result<()> {
     let Some(schema) = PLUGIN_SCHEMAS.iter().find(|p| p.name == plugin) else {
         anyhow::bail!("unknown plugin {plugin:?} (see `exfil plugin list`)");
@@ -804,9 +755,7 @@ async fn cmd_plugin_set(
     let Some((_, field)) = find_plugin_field(plugin, key) else {
         anyhow::bail!("unknown setting {plugin}.{key} (see `exfil plugin get {plugin}`)");
     };
-    // Validate before storing: an override that fails its own schema would be
-    // silently ignored at read time, which looks exactly like the setting
-    // having no effect.
+    // Validate first: an invalid override is silently ignored at read time.
     let normalized = field
         .validate(value)
         .map_err(|e| anyhow::anyhow!("invalid value for {plugin}.{key}: {e}"))?;
@@ -834,16 +783,14 @@ async fn cmd_plugin_remove(
     match (n, key) {
         (0, Some(k)) => println!("no override on {plugin}.{k}"),
         (0, None) => println!("no overrides on {plugin}"),
-        // Say what it fell back to, so "removed" is not mistaken for "unset".
+        // Say what it fell back to.
         (n, _) => println!("removed {n} override(s); {plugin} now uses its config/default values"),
     }
     Ok(())
 }
 
-/// Interactively walk every setting on a plugin: a select menu for fixed
-/// choices (`Select`/`Bool`), a validated text prompt for a number — each
-/// pre-filled with the setting's current effective value — saving each
-/// answer as a catalog override as soon as it's confirmed.
+/// Prompt for every setting on a plugin, saving each answer as a catalog
+/// override as soon as it's confirmed.
 async fn cmd_plugin_config(config: Option<&std::path::Path>, plugin: &str) -> Result<()> {
     let schema = PLUGIN_SCHEMAS
         .iter()
@@ -866,9 +813,8 @@ async fn cmd_plugin_config(config: Option<&std::path::Path>, plugin: &str) -> Re
     Ok(())
 }
 
-/// Prompt for one field's new value: a select menu for `Select`/`Bool`
-/// (cursor starting on the current value), or a validated text input for
-/// `Number`, defaulting to the current value.
+/// Prompt for one field: a select menu for `Select`/`Bool`, validated text
+/// for `Number`. Defaults to the current value.
 fn prompt_field(field: &'static exfil_config::FieldSchema, current: &str) -> Result<String> {
     use inquire::validator::Validation;
     use inquire::{Select, Text};
@@ -903,9 +849,8 @@ fn prompt_field(field: &'static exfil_config::FieldSchema, current: &str) -> Res
     }
 }
 
-/// Dispatch a scan by the shape of `target` — resolved by
-/// [`exfil_remote::target`], which the MCP server uses too, so a spec means the
-/// same thing however it arrives. Progress renders live: a ratatui gauge on a
+/// Dispatch a scan by the shape of `target`, parsed by
+/// [`exfil_remote::target`] (shared with the MCP server). Shows a gauge on a
 /// terminal, plain match lines when piped.
 #[allow(clippy::too_many_arguments)]
 async fn cmd_scan(
@@ -930,8 +875,8 @@ async fn cmd_scan(
     GATE_PENDING.store(fail_on.is_some(), std::sync::atomic::Ordering::SeqCst);
     let opts = target::Options {
         ports,
-        // Bounds come from the plugins that own them, not from flags on
-        // `scan`: a stored override, the config, or the schema default.
+        // Bounds come from plugin settings (override, config, or default),
+        // not `scan` flags.
         max_pages: Some(plugin_number(config, "web", "max-pages", 64).await),
         max_depth: Some(plugin_number(config, "web", "max-depth", 2).await),
         driver: driver.map(String::from),
@@ -942,27 +887,21 @@ async fn cmd_scan(
     };
     let target = target::parse(spec.as_deref(), &opts)?;
 
-    // A path that is not there is a typo, not an empty tree. Without this,
-    // `exfil scan ./sr --fail-on critical` (for `./src`) scanned nothing,
-    // printed a summary, and exited 0 — a gate certifying a tree never read.
+    // A missing path is a typo, not an empty tree: otherwise `--fail-on`
+    // passes on a tree it never read.
     if let Target::Path(p) = &target {
         if !p.exists() {
             anyhow::bail!("{} does not exist", p.display());
         }
     }
 
-    // Reaching a remote system is a permission, not a parse result. Before
-    // this, a colon in the target string was enough to put exfil on the
-    // network — `exfil scan example.com:22` looked like a typo for a path and
-    // behaved like a port scan. `--active` has to be asked for, and
-    // `--passive` is how a CI job asserts it will never happen. An
-    // `image://` target reaches a registry too, but its scheme is already the
+    // Network access needs `--active`; a colon in the target isn't enough.
+    // `image://` reaches a registry too, but the scheme is already an
     // explicit opt-in, so only `--passive` refuses it.
     let reaches_out = !matches!(target, Target::Path(_) | Target::Processes);
     if reaches_out {
         let what = spec.as_deref().unwrap_or("this target");
-        // Checked before the general case so an explicit `--passive` gets the
-        // answer to the question it actually asked.
+        // Before the general case so `--passive` gets its own error.
         if mode == Some(ScanMode::Passive) {
             anyhow::bail!("--passive was given, but {what} is not local");
         }
@@ -975,8 +914,8 @@ async fn cmd_scan(
     }
 
     announce(&target, opts.ports.is_some());
-    // Ranking and budgets only apply to a local tree walk. Say so rather than
-    // accepting the flag and quietly ignoring it.
+    // Ranking and budgets only apply to a local tree walk; reject them
+    // elsewhere instead of ignoring them.
     if (budget.is_some() || ranked) && !target.honors_plan() {
         eprintln!(
             "warning: --budget/--ranked apply only to a local path scan; \
@@ -985,9 +924,8 @@ async fn cmd_scan(
         );
     }
 
-    // Masked unless asked otherwise: a finding outlives the run that made it,
-    // and the store, the reports and the CI log are all worse places for a live
-    // credential than the file it was already in.
+    // Masked by default so stored findings, reports and CI logs don't copy
+    // live credentials.
     let snippet_policy = if show_secrets {
         exfil_core::SnippetPolicy::ShowSecrets
     } else {
@@ -1005,22 +943,19 @@ async fn cmd_scan(
     // A local walk must exclude the store itself; remote targets have no
     // directory to skip.
     let skip = matches!(target, Target::Path(_)).then_some(store_dir);
-    // Captured before the run consumes `target`: the tree a `--fail-on` gate
-    // is allowed to consider. `None` for targets with no directory to bound.
+    // The tree `--fail-on` may consider, taken before the run consumes
+    // `target`. `None` for targets with no directory.
     let mut gate_scope = match &target {
         Target::Path(p) => Some(exfil_engine::setup::scope_forms(p)),
         _ => None,
     };
 
-    // Load the path model when ranking or budgeting was asked for. A budget
-    // without a model still works — it just cuts in walk order rather than
-    // value order — so a missing model is a note, not an error.
+    // Load the path model for ranking or budgets. A budget without a model
+    // cuts in walk order, so a missing model is only a note.
     let model = if budget.is_some() || ranked {
         let m = load_model(config, model_name).await.unwrap_or(None);
-        // …unless a particular model was *asked for*. Falling back to walk
-        // order then would answer a question nobody put: the caller named a
-        // ranking, and a typo would silently produce a differently-shaped scan
-        // under a reassuring summary.
+        // Unless a model was named explicitly: then a missing one (likely a
+        // typo) is an error, not a silent fallback to walk order.
         if m.is_none() && model_name != DEFAULT_MODEL {
             let known = open_catalog(config)
                 .await?
@@ -1041,10 +976,8 @@ async fn cmd_scan(
                 "no trained path model; scanning in walk order \
                  (run `exfil train` to rank by probability)"
             ),
-            // Both of these can be true at once, so they are separate checks
-            // rather than match arms: a stale model can also be an
-            // uncalibrated one, and hearing about only the first would leave
-            // the more consequential problem unsaid.
+            // Separate checks, not match arms: a model can be both stale and
+            // uncalibrated.
             Some(stored) => {
                 let m = stored.as_scorer();
                 if !m.ruleset().is_empty() && m.ruleset() != fingerprint {
@@ -1055,13 +988,9 @@ async fn cmd_scan(
                         m.ruleset()
                     );
                 }
-                // A confidence budget is the only one that reads the score as a
-                // probability rather than a rank: it stops once the scanned
-                // files account for a share of the *expected* findings, which
-                // means summing them. An uncalibrated model's scores are raw
-                // likelihood ratios piled up at 0 and 1, so that sum is not an
-                // expectation and the target is not the one asked for. Every
-                // other budget caps cost and is indifferent to this.
+                // Only a confidence budget sums scores as probabilities. An
+                // uncalibrated model's scores bunch at 0 and 1, so that sum
+                // isn't an expected count. Other budgets only cap cost.
                 if matches!(budget, Some(exfil_engine::Budget::Confidence(_)))
                     && !m.has_calibration()
                 {
@@ -1079,12 +1008,10 @@ async fn cmd_scan(
     } else {
         None
     };
-    // The fingerprint rides on every scan, ranked or not: it is what lets the
-    // next scan notice the ruleset moved and stop trusting "unchanged".
+    // Every scan records the fingerprint so the next one can tell the ruleset
+    // changed and stop trusting "unchanged".
     let plan = exfil_engine::ScanPlan {
-        // The concrete model is what the warnings above inspect — its ruleset,
-        // its calibration. The engine only needs something that scores a path,
-        // so it goes in behind the trait.
+        // The engine only needs a path scorer, so pass it behind the trait.
         model: model.map(|m| m.into_scorer()),
         budget,
         ruleset: fingerprint,
@@ -1111,21 +1038,19 @@ async fn cmd_scan(
     )
     .await;
     let wall = started.elapsed();
-    // The scan dropped its sender, so the renderer is finishing; wait for it
-    // before printing the summary under the (now final) progress bar. Joining
-    // yields the per-severity counts of the matches it just streamed.
+    // Wait for the renderer before printing the summary. It returns the
+    // per-severity counts.
     let counts = renderer.join().unwrap_or_default();
     let outcome = result?;
-    // A target that names its own root (an image's `<ref>@<digest>`) is gated
-    // on exactly that, so findings from other tags of it do not count.
+    // A target with its own root (an image's `<ref>@<digest>`) is gated on
+    // that root only, not on other tags.
     if let Some(scope) = &outcome.scope {
         gate_scope = Some(vec![scope.clone()]);
     }
     println!("{}", summary_line(&outcome));
     print_tally(&counts);
-    // A budgeted scan looked at part of the tree. Say so on its own line, in
-    // the same breath as the result — a partial run that reads like a clean
-    // one is the whole risk of this feature.
+    // A budgeted scan only covered part of the tree; say so right next to
+    // the result.
     if outcome.summary.is_partial() {
         println!(
             "coverage: {} of {} files ({:.0}%, {}) — {} not examined",
@@ -1149,9 +1074,8 @@ async fn cmd_scan(
         print_timings(wall, &outcome.summary, &built.pipeline);
     }
 
-    // Dependency vulnerability coverage. Read from the store, not from this
-    // run: an unchanged lockfile is not re-read, but the note that it could
-    // not be checked is still true and still stored.
+    // Dependency coverage comes from the store: an unchanged lockfile isn't
+    // re-read, but its "could not check" note still applies.
     let unchecked =
         exfil_engine::setup::unchecked_lockfiles(&store, config, gate_scope.as_deref()).await?;
     if !unchecked.lockfiles.is_empty() {
@@ -1165,15 +1089,9 @@ async fn cmd_scan(
         eprintln!("{line}");
     }
 
-    // CI gate. Deliberately checked against the stored state rather than only
-    // what this run re-read: an incremental scan re-reads just the changed
-    // files, and a critical sitting in a file that did not change is still a
-    // critical. Gating on "what this run saw" would let a tree pass because
-    // nothing moved.
-    //
-    // Scoped to the tree that was scanned, though. One store can hold several
-    // roots, and gating a scan of `./b` on findings from `./a` fails a build
-    // for something it did not look at.
+    // CI gate. Checked against the stored state, since an incremental scan
+    // only re-reads changed files. Scoped to the scanned tree, since one store
+    // can hold several roots.
     if let Some(threshold) = fail_on {
         let findings = gate_findings(
             &store,
@@ -1185,11 +1103,8 @@ async fn cmd_scan(
             .iter()
             .filter(|m| m.severity.is_some_and(|s| s.weight() >= threshold.weight()))
             .count();
-        // A gate that passes is a claim the tree is clean, so it has to say
-        // when that claim is narrower than it sounds. Not fatal — unreadable
-        // and oversize files are facts about the tree, not failures — but never
-        // silent, because "0 findings" over content nothing searched reads
-        // exactly like a clean result.
+        // A passing gate warns about content that wasn't searched (unreadable
+        // or oversize files). Not fatal, but not silent either.
         if breaching == 0 && !outcome.summary.is_complete() {
             let s = &outcome.summary;
             let mut why = Vec::new();
@@ -1229,9 +1144,7 @@ async fn cmd_scan(
             use std::io::Write;
             let _ = std::io::stdout().flush();
             eprintln!("\u{2717} {breaching} finding(s) at or above {threshold:?}");
-            // 2, not 1: a tripped gate is a result, not a failure to run. CI
-            // can then tell "findings exceeded the threshold" from "exfil
-            // broke" and treat them differently.
+            // 2, not 1, so CI can tell a tripped gate from exfil failing.
             std::process::exit(2);
         }
         GATE_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1239,9 +1152,8 @@ async fn cmd_scan(
     Ok(())
 }
 
-/// Tell the user what a long-running remote target is about to do, before it
-/// starts — a sweep, a crawl, or a rendered crawl can take a while with nothing
-/// to show until the first result arrives.
+/// Say what a slow remote target (sweep, crawl) is about to do, since nothing
+/// shows until the first result.
 fn announce(target: &Target, swept: bool) {
     match target {
         Target::Tcp(targets) if swept => {
@@ -1270,8 +1182,7 @@ fn summary_line(outcome: &target::Outcome) -> String {
             s.unchanged,
             s.matches,
             s.errors,
-            // Content that was filed but never searched belongs on the line
-            // that says what the scan did, not only in a hint below it.
+            // Unsearched content goes on the summary line itself.
             if s.unexamined.any() {
                 format!(", {} unexamined", s.unexamined.describe())
             } else {
@@ -1342,7 +1253,6 @@ fn cmd_sources() {
     }
 }
 
-/// Manage catalog datasets: list (default), show, add, or remove.
 /// `exfil dataset keygen FILE`: a new signing key pair. The private key is
 /// written to a new file readable only by its owner and never printed.
 fn cmd_keygen(file: &std::path::Path) -> Result<()> {
@@ -1493,16 +1403,11 @@ async fn cmd_datasets(config: Option<&std::path::Path>, action: Option<DatasetCm
 
 /// Re-fetch the configured `[[update]]` entries, or one target.
 ///
-/// A bare target is resolved against the config first: `datasets update
-/// security` means the entry named `security`, not a source called that. Only
-/// when no entry matches is it treated as a reference, so a name and a URL can
-/// share one argument without either shadowing the other.
+/// A target is matched against `[[update]]` entry names first and only then
+/// treated as a source reference.
 ///
-/// One failed fetch does not abandon the rest — a feed being down should cost
-/// you that dataset, not the whole update — so failures are reported per entry
-/// and the command still exits zero. The exception is a target that named
-/// nothing at all, which is a mistake in the command rather than a fact about
-/// the network.
+/// A failed fetch is reported and the rest continue; the command still exits
+/// zero. A target that matches nothing is an error.
 async fn cmd_datasets_update(
     config: Option<&std::path::Path>,
     catalog: &exfil_store::Store,
@@ -1556,9 +1461,8 @@ async fn cmd_datasets_update(
         }
         match registry.fetch(&reference).await {
             Ok(mut dataset) => {
-                // A configured entry's name is what it is stored under, so the
-                // config decides what a dataset is called rather than the
-                // source deciding for it — the same rule `datasets add` follows.
+                // Stored under the configured name, not the source's name
+                // (same as `datasets add`).
                 if !name.is_empty() {
                     dataset.name = name;
                 }
@@ -1580,8 +1484,8 @@ async fn cmd_search(
     limit: Option<usize>,
 ) -> Result<()> {
     let store = open_findings(store_dir, config).await?;
-    // Results arrive worst-first; the severity tally covers the full match set,
-    // while `--limit` only caps how many are printed (the most severe ones).
+    // Results arrive worst-first. The tally covers every match; `--limit`
+    // only caps what's printed.
     let findings = store
         .search_findings(query.as_deref().unwrap_or(""))
         .await?;
@@ -1621,13 +1525,10 @@ async fn cmd_analyze(
     .report(&mut stdout, &analysis)
 }
 
-/// Train the path model on everything the store already knows and save it to
-/// the catalog.
+/// Train the path model on the stored scans and save it to the catalog.
 ///
-/// No new scanning and no hand-labelling: every recorded file is a sample, and
-/// whether a finding hangs off it is the label. That also means the model is
-/// only as good as the ruleset that produced those findings, which is why the
-/// ruleset fingerprint is recorded alongside it.
+/// Each recorded file is a sample, labelled by whether it has a finding. The
+/// ruleset fingerprint is saved too, since the labels depend on it.
 async fn cmd_model_train(
     store_dir: &std::path::Path,
     config: Option<&std::path::Path>,
@@ -1643,9 +1544,7 @@ async fn cmd_model_train(
         println!("nothing to train on — run `exfil scan` first");
         return Ok(());
     }
-    // A classifier needs both classes. All-positive is exactly as unlearnable as
-    // all-negative: with one chain fitted on nothing, every path scores the same
-    // and the ranking is arbitrary.
+    // Need both positive and negative samples, or every path scores the same.
     let positives = samples.iter().filter(|(_, found)| *found).count();
     let negatives = samples.len() - positives;
     if positives == 0 || negatives == 0 {
@@ -1711,9 +1610,8 @@ async fn cmd_model_score(config: Option<&std::path::Path>, path: &str, name: &st
         model.score(path),
         model.base_rate()
     );
-    // Per-component log-odds: what each part of the path contributed, so the
-    // number is inspectable rather than oracular. Only the sequence model has a
-    // vocabulary, so only it can say a component was never seen in training.
+    // Per-component log-odds. Only the sequence model has a vocabulary, so
+    // only it can flag a component unseen in training.
     let obs = match &stored {
         exfil_model::StoredScorer::PathHmm(m) => m.observe(path),
         _ => Vec::new(),
@@ -1732,10 +1630,8 @@ async fn cmd_model_score(config: Option<&std::path::Path>, path: &str, name: &st
 
 /// Render a report to a file, or to stdout when `out` is `None`.
 ///
-/// Writing to a file is not the same as writing to a terminal, so the text
-/// report is fitted to a window only in the stdout-to-a-terminal case. A saved
-/// report is a document: truncating its paths would corrupt the artifact the
-/// caller asked for.
+/// The text report is fitted to the window only when stdout is a terminal;
+/// a saved report keeps full paths.
 async fn cmd_report(
     store_dir: &std::path::Path,
     config: Option<&std::path::Path>,
@@ -1743,9 +1639,8 @@ async fn cmd_report(
     format: &str,
     out: Option<&std::path::Path>,
 ) -> Result<()> {
-    // Check the format before touching the filesystem. `File::create`
-    // truncates, so validating afterwards would leave an empty file behind —
-    // and would clobber a good report from a previous run on a typo.
+    // Check the format first: `File::create` truncates, so a typo would
+    // clobber an existing report.
     if exfil_report::reporter_for(format).is_none() {
         anyhow::bail!(
             "unknown report format {format:?} (try {})",
@@ -1759,8 +1654,7 @@ async fn cmd_report(
             let mut file = std::fs::File::create(path)
                 .with_context(|| format!("create {}", path.display()))?;
             exfil_engine::run::analyze(&store, &query, format, None, &mut file).await?;
-            // Say where it went: a command whose whole purpose is producing a
-            // file should not be silent about having produced one.
+            // Say where it went.
             hint(&format!("wrote {} report to {}", format, path.display()));
         }
         None => {
@@ -1821,8 +1715,7 @@ async fn cmd_model_status(config: Option<&std::path::Path>, name: &str) -> Resul
     println!("              {}", model.kind().about());
     println!("trained on    {} path(s)", model.observations());
     println!("base rate     {:.4}", scorer.base_rate());
-    // Everything below is what one kind can say and the other cannot, so it is
-    // reported per kind rather than flattened into fields that would be blank.
+    // The rest is kind-specific.
     match &model {
         exfil_model::StoredScorer::PathHmm(m) => {
             println!(
@@ -1859,9 +1752,7 @@ async fn cmd_model_status(config: Option<&std::path::Path>, name: &str) -> Resul
 /// Measure the model out of sample: recall-at-budget against a
 /// directory-frequency baseline and against blind selection.
 ///
-/// This is the number that decides whether ranked scanning earns its
-/// complexity. Scoring the paths a model was fitted on would flatter it, so the
-/// corpus is split and the model only ever sees the training half.
+/// The corpus is split so the model is never scored on paths it was fit on.
 async fn cmd_model_eval(
     store_dir: &std::path::Path,
     config: Option<&std::path::Path>,
@@ -1918,7 +1809,7 @@ async fn cmd_model_eval(
             "  (too high — treat the scores as a ranking, not probabilities)"
         }
     );
-    // The honest verdict, stated rather than left for the reader to infer.
+    // Verdict.
     if report.mean_lift() <= 1.1 {
         println!("VERDICT: the model is not beating blind selection — do not rely on --budget.");
     } else if !report.beats_baseline() {
@@ -2029,13 +1920,10 @@ async fn cmd_get(
     Ok(())
 }
 
-/// Combine an optional `--name <run>` with an optional free-form query into the
-/// single filter string the store understands.
+/// Combine `--name <run>` and a query into the one filter the store takes.
 ///
-/// `--name` is sugar for the `run=<name>` filter rather than a separate code
-/// path, so there is one query grammar to learn and one place it is parsed.
-/// The store takes a single filter, so asking for both a run and a query is
-/// rejected out loud instead of silently dropping one of them.
+/// `--name` is sugar for `run=<name>`. The store takes a single filter, so
+/// passing both is an error rather than silently dropping one.
 fn run_query(query: Option<String>, name: Option<String>) -> Result<Option<String>> {
     match (query, name) {
         (Some(q), Some(n)) => anyhow::bail!(
@@ -2047,16 +1935,14 @@ fn run_query(query: Option<String>, name: Option<String>) -> Result<Option<Strin
     }
 }
 
-/// Print a shell completion script for `shell` to stdout. Generated from the
-/// clap command tree, so it always covers the current subcommands and flags.
+/// Print a shell completion script for `shell` to stdout.
 fn cmd_completions(shell: Shell) {
     let mut cmd = Cli::command();
     clap_complete::generate(shell, &mut cmd, "exfil", &mut std::io::stdout());
 }
 
-/// Remove the local findings store. Downloaded datasets live in the user config
-/// dir and are untouched. On an interactive terminal this asks first (unless
-/// `--yes`); when piped/redirected it proceeds, so scripts are unaffected.
+/// Remove the local findings store; datasets in the user config dir are kept.
+/// Asks first on a terminal unless `--yes`.
 async fn cmd_clean(store_dir: &std::path::Path, yes: bool) -> Result<()> {
     if !store_dir.exists() {
         println!("no store at {}", store_dir.display());
@@ -2073,9 +1959,8 @@ async fn cmd_clean(store_dir: &std::path::Path, yes: bool) -> Result<()> {
     Ok(())
 }
 
-/// Ask a yes/no question on an interactive terminal, defaulting to no. When
-/// stdin is not a terminal (a pipe, a script), there's no one to ask, so this
-/// returns `true` and lets the action proceed unattended.
+/// Ask a yes/no question, defaulting to no. Returns `true` without asking
+/// when stdin is not a terminal.
 fn confirm(question: &str) -> bool {
     use std::io::{BufRead, IsTerminal, Write};
     if !std::io::stdin().is_terminal() {
@@ -2094,8 +1979,8 @@ fn confirm(question: &str) -> bool {
 mod tests {
     use super::{find_plugin_field, gate_findings, resolve_plugin_setting};
 
-    /// A crawl or process scan gates on what it found, not on a critical a
-    /// tree scan left in the same store.
+    /// A crawl or process scan gates on its own findings, not on a tree
+    /// scan's findings in the same store.
     #[tokio::test]
     async fn a_target_without_a_tree_gates_on_its_own_run() {
         let dir = std::env::temp_dir().join(format!("exfil-cli-gate-{}", std::process::id()));
@@ -2192,8 +2077,8 @@ mod tests {
             std::env::temp_dir().join(format!("exfil-cli-resolve-setting-{}", std::process::id()));
         let path = dir.join("config.toml");
         std::fs::create_dir_all(&dir).unwrap();
-        // mem:// isolates this from the developer's real catalog; top-ports
-        // is out of the schema's 1..=2000 range, so it must not be used as-is.
+        // mem:// keeps the real catalog out of it. top-ports is outside the
+        // schema's 1..=2000 range, so it must not be used as-is.
         std::fs::write(
             &path,
             "[database]\nendpoint = \"mem://\"\n[plugins.scan]\ntop-ports = 99999\n",

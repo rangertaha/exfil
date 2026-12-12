@@ -1,30 +1,22 @@
-//! Format-aware feed ingestion — the orchestration behind a URL feed catalog.
+//! Feed ingestion: turns a URL that publishes detection data into an exfil
+//! [`Dataset`] via fetch -> decompress -> detect format -> parse -> normalize.
 //!
-//! A *feed* is a URL that publishes detection data in some format. This module
-//! turns one into an exfil [`Dataset`] (a set of [`Rule`]s) through a small
-//! pipeline: **fetch → decompress → detect format → parse → normalize**.
-//!
-//! - **Decompress** — `.gz`, `.zip`, `.tar`, `.tar.gz`/`.tgz` are unpacked into
+//! - Decompress: `.gz`, `.zip`, `.tar`, `.tar.gz`/`.tgz` are unpacked into
 //!   member files; a plain file is its own single member. Nested formats
 //!   (`feed.csv.gz`) are resolved by peeling the outer extension.
-//! - **Detect** — each member's format is guessed from its filename extension.
-//! - **Parse** — JSON (native dataset), CSV/TSV (a header row maps columns to
-//!   rule fields), newline-delimited IOCs (one domain/IP/hash per line),
-//!   RSS/Atom (indicators mined from item text), YARA (`.yar` rule blocks
-//!   compiled into the YARA scanner), gitleaks TOML (`[[rules]]` regexes), and
-//!   the JSON threat-intel formats STIX 2.x and MISP (IOCs from indicator
-//!   patterns / event attributes), and OpenIOC XML (`IndicatorItem` context +
-//!   content). A `.json` feed is content-sniffed between a native dataset,
-//!   STIX, and MISP; a `.xml` feed between OpenIOC and RSS/Atom.
+//! - Detect: each member's format is guessed from its filename extension.
+//! - Parse: JSON (native dataset), CSV/TSV (header row maps columns to rule
+//!   fields), newline-delimited IOCs, RSS/Atom (indicators mined from item
+//!   text), YARA (`.yar` rule blocks), gitleaks TOML (`[[rules]]` regexes),
+//!   STIX 2.x and MISP JSON, and OpenIOC XML. A `.json` feed is sniffed
+//!   between native, STIX and MISP; a `.xml` feed between OpenIOC and RSS/Atom.
 //!
-//! The parsing is pure (bytes → rules), so every format is unit-testable
-//! without the network; [`fetch_feed`] is the thin download layer on top.
-//! Adding a format is a new arm here — the catalog, storage, and CLI don't
-//! change.
+//! Parsing is pure (bytes -> rules) and testable offline; [`fetch_feed`] is
+//! the download layer. A new format is a new arm here; catalog, storage and
+//! CLI don't change.
 //!
-//! A feed URL prefixed `taxii2+` is polled over the TAXII 2.x transport (a
-//! collection's `objects/` endpoint, paginated) instead of downloaded, and its
-//! STIX objects flow through the same STIX normalizer.
+//! A `taxii2+` URL is polled over TAXII 2.x (a collection's `objects/`
+//! endpoint, paginated) and its STIX objects go through the same normalizer.
 
 use std::io::Read;
 
@@ -42,17 +34,17 @@ pub enum FeedFormat {
     Tsv,
     /// One indicator per line (domain / IP / sha256); `#` comments skipped.
     Iocs,
-    /// RSS/Atom XML — indicators are mined from item titles, links, and bodies.
+    /// RSS/Atom XML; indicators are mined from item titles, links, and bodies.
     Rss,
-    /// YARA rules (`.yar`/`.yara`) — one detection rule per `rule { … }` block.
+    /// YARA rules (`.yar`/`.yara`), one detection rule per `rule { … }` block.
     Yara,
-    /// A gitleaks config TOML — its `[[rules]]` become regex rules.
+    /// A gitleaks config TOML; its `[[rules]]` become regex rules.
     GitleaksToml,
-    /// STIX 2.x JSON — indicators are read from `indicator` objects' patterns.
+    /// STIX 2.x JSON; indicators are read from `indicator` objects' patterns.
     Stix,
-    /// MISP JSON — indicators are read from event `Attribute` values.
+    /// MISP JSON; indicators are read from event `Attribute` values.
     Misp,
-    /// OpenIOC XML (`.ioc`) — indicators from `IndicatorItem` context + content.
+    /// OpenIOC XML (`.ioc`); indicators from `IndicatorItem` context + content.
     OpenIoc,
 }
 
@@ -89,7 +81,7 @@ const TAXII_PREFIX: &str = "taxii2+";
 /// Download `url`, decompress, and parse every member into one [`Dataset`]
 /// named `name`. Members that fail to parse are skipped with a warning, so one
 /// bad file in an archive doesn't sink the whole feed. A `taxii2+…` URL is
-/// polled over the TAXII 2.x API instead ([`fetch_taxii`]).
+/// polled over the TAXII 2.x API instead (`fetch_taxii`).
 pub async fn fetch_feed(name: &str, url: &str) -> Result<Dataset> {
     if let Some(endpoint) = url.strip_prefix(TAXII_PREFIX) {
         return fetch_taxii(name, endpoint).await;
@@ -109,11 +101,10 @@ pub async fn fetch_feed(name: &str, url: &str) -> Result<Dataset> {
 }
 
 /// Poll a TAXII 2.x collection's `objects/` endpoint and normalize the STIX
-/// objects it returns into IOC rules. `endpoint` is the collection URL with the
-/// `taxii2+` prefix already stripped. Sends the TAXII media type, follows
-/// `more`/`next` pagination (bounded), and applies HTTP basic auth from any
-/// `user:pass@` in the URL, so a private collection works with credentials
-/// embedded in the feed URL.
+/// objects into IOC rules. `endpoint` is the collection URL without the
+/// `taxii2+` prefix. Sends the TAXII media type, follows `more`/`next`
+/// pagination (bounded), and uses HTTP basic auth from any `user:pass@` in
+/// the URL.
 async fn fetch_taxii(name: &str, endpoint: &str) -> Result<Dataset> {
     const ACCEPT_TAXII: &str = "application/taxii+json;version=2.1";
     const MAX_PAGES: usize = 50;
@@ -169,8 +160,8 @@ fn taxii_next(base: &str, next: &str) -> Result<String> {
     Ok(u.to_string())
 }
 
-/// The pure core of [`fetch_feed`]: given the payload bytes and the source
-/// filename, decompress + parse into a [`Dataset`]. Testable without I/O.
+/// The pure core of [`fetch_feed`]: decompress and parse payload bytes into a
+/// [`Dataset`].
 pub fn ingest(name: &str, filename: &str, bytes: &[u8]) -> Result<Dataset> {
     let mut rules = Vec::new();
     for (member, data) in decompress(filename, bytes)? {
@@ -188,10 +179,8 @@ pub fn ingest(name: &str, filename: &str, bytes: &[u8]) -> Result<Dataset> {
 }
 
 /// Drop duplicate rules in place, keeping first-seen order. Threat-intel feeds
-/// overlap heavily (the same domain/IP appears across members, pages, and
-/// sources), so this keeps the stored count and the "pulled N rules" report
-/// honest. The key is `(name, pattern)` — the same pair the store content-
-/// addresses a rule by, so two identical rules would collapse there anyway.
+/// overlap a lot, so this keeps the stored count and "pulled N rules" accurate.
+/// Keyed on `(name, pattern)`, the same pair the store addresses a rule by.
 fn dedup_rules(rules: &mut Vec<Rule>) {
     let mut seen = std::collections::HashSet::new();
     rules.retain(|r| seen.insert((r.name.clone(), r.pattern.clone())));
@@ -371,8 +360,8 @@ fn ioc_rule(feed: &str, pattern: String) -> Rule {
 
 /// Parse a [gitleaks](https://github.com/gitleaks/gitleaks) config TOML: each
 /// `[[rules]]` entry (`id`, `description`, `regex`) becomes a regex [`Rule`].
-/// Rules without a regex are skipped; patterns using regex features Rust's
-/// engine lacks (lookahead, …) simply fail to compile later and are dropped.
+/// Rules without a regex are skipped; ones using features Rust's regex engine
+/// lacks (lookahead etc.) fail to compile later and are dropped.
 fn parse_gitleaks(bytes: &[u8], feed: &str) -> Result<Vec<Rule>> {
     #[derive(serde::Deserialize)]
     struct Config {
@@ -412,9 +401,8 @@ fn parse_gitleaks(bytes: &[u8], feed: &str) -> Result<Vec<Rule>> {
         .collect())
 }
 
-/// Mine indicators out of an RSS/Atom feed's text (item titles, links, bodies)
-/// and emit them as IOC rules. Reuses the pipeline's indicator extractor, so
-/// domains/IPs/URLs/hashes embedded in advisory prose are captured.
+/// Mine indicators (domains/IPs/URLs/hashes) from an RSS/Atom feed's text and
+/// emit them as IOC rules, using the pipeline's indicator extractor.
 fn parse_rss(bytes: &[u8], feed: &str) -> Vec<Rule> {
     let text = xml_text(bytes);
     let indicators = exfil_scan::indicator::extract(text.as_bytes());
@@ -438,9 +426,9 @@ fn xml_text(bytes: &[u8]) -> String {
     }
 }
 
-/// Parse an XML feed, sniffing OpenIOC (Mandiant `<ioc>` documents) apart from
-/// RSS/Atom. OpenIOC carries explicit typed indicators, so it's read directly;
-/// anything else falls back to mining indicators from item text.
+/// Parse an XML feed, telling OpenIOC (Mandiant `<ioc>`) apart from RSS/Atom.
+/// OpenIOC has typed indicators and is read directly; anything else falls back
+/// to mining item text.
 fn parse_xml_feed(bytes: &[u8], feed: &str) -> Vec<Rule> {
     if is_openioc(bytes) {
         parse_openioc(bytes, feed)
@@ -449,7 +437,7 @@ fn parse_xml_feed(bytes: &[u8], feed: &str) -> Vec<Rule> {
     }
 }
 
-/// Whether XML looks like OpenIOC — an `<ioc>` root or any `<IndicatorItem>`.
+/// Whether XML looks like OpenIOC: an `<ioc>` root or any `<IndicatorItem>`.
 fn is_openioc(bytes: &[u8]) -> bool {
     let Some(doc) = std::str::from_utf8(bytes)
         .ok()
@@ -462,9 +450,9 @@ fn is_openioc(bytes: &[u8]) -> bool {
 }
 
 /// IOC rules from an [OpenIOC](https://github.com/mandiant/OpenIOC_1.1) document.
-/// Each `IndicatorItem` pairs a `Context` (a search path like `Network/DNS` or
-/// `FileItem/Sha256sum`) with a `Content` value; the path (or the content type)
-/// picks the IOC scheme — domain / IP / URL / md5 / sha1 / sha256.
+/// Each `IndicatorItem` pairs a `Context` search path (`Network/DNS`,
+/// `FileItem/Sha256sum`) with a `Content` value; the path or content type
+/// picks the scheme (domain / IP / URL / md5 / sha1 / sha256).
 fn parse_openioc(bytes: &[u8], feed: &str) -> Vec<Rule> {
     let Some(doc) = std::str::from_utf8(bytes)
         .ok()
@@ -561,18 +549,16 @@ fn parse_yara(source: &str, feed: &str) -> Vec<Rule> {
 }
 
 /// Split YARA source into `(rule_name, block_source)` pairs by matching braces,
-/// skipping braces inside strings and `//` / `/* */` comments. Robust enough
-/// for real rule files without a full YARA parser.
+/// skipping braces inside strings and `//` / `/* */` comments. Not a full
+/// YARA parser.
 fn split_yara_rules(source: &str) -> Vec<(String, String)> {
     let chars: Vec<char> = source.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        // Find a `rule` keyword at a word boundary.
         let Some(kw) = find_keyword(&chars, i, "rule") else {
             break;
         };
-        // Read the identifier after `rule`.
         let mut j = kw + 4;
         while j < chars.len() && chars[j].is_whitespace() {
             j += 1;
@@ -992,8 +978,8 @@ mod tests {
 
     #[test]
     fn taxii_envelope_objects_become_iocs() {
-        // A TAXII 2.1 response is an envelope of STIX objects — the same shape
-        // stix_iocs already reads, just delivered over the transport.
+        // A TAXII 2.1 response is an envelope of STIX objects, the same shape
+        // stix_iocs reads.
         let envelope = r#"{
           "objects": [
             {"type":"indicator","pattern":"[domain-name:value = 'taxii.evil.test']"},

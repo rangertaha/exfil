@@ -1,17 +1,10 @@
-//! Plugin setting schemas: the typed, validated settings a plugin exposes
-//! beyond its `[plugins.<name>]` config-file table, set via an interactive
-//! wizard (`exfil plugin config <name>`) that renders a select menu or a
-//! validated input per [`FieldKind`]. Overrides are stored in the catalog
-//! database, so they persist independently of the config file and survive
-//! `store clean`.
+//! Plugin setting schemas: typed, validated settings a plugin exposes beyond
+//! its `[plugins.<name>]` table, set with `exfil plugin config <name>`.
+//! Overrides live in the catalog database, so they survive `store clean`.
 //!
-//! This module only defines the shared vocabulary (`FieldKind`, `FieldSchema`,
-//! `PluginSchema`) and how a field validates its input — the same
-//! "define a trait, implement it, register it" seam as `Source`/`Reporter`/
-//! `RemoteFs`. Each plugin crate publishes its own `PluginSchema` (e.g.
-//! `exfil_remote::netscan::PLUGIN_SCHEMA`); `exfil-cli` collects the published
-//! schemas into its registry, since this crate has no dependency on — and no
-//! built-in knowledge of — any specific plugin.
+//! Each plugin crate publishes its own `PluginSchema` (e.g.
+//! `exfil_remote::netscan::PLUGIN_SCHEMA`) and `exfil-cli` collects them;
+//! this crate knows nothing about specific plugins.
 
 /// The kind of value a setting holds, and how it is presented and validated.
 #[derive(Debug, Clone, Copy)]

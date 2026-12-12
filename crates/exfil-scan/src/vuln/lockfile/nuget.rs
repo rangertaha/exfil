@@ -1,16 +1,16 @@
 //! .NET / NuGet dependency files:
 //!
-//! - `packages.lock.json` — NuGet's true lockfile, with an exact `resolved`
-//!   version per package under each target framework. Read when present.
-//! - `packages.config` — the legacy format, `<package id="X" version="Y"/>`;
-//!   its versions are exact.
-//! - `*.csproj` — `<PackageReference Include="X" Version="Y"/>` (or the
+//! - `packages.lock.json`: NuGet's real lockfile, with an exact `resolved`
+//!   version per package under each target framework.
+//! - `packages.config`: the legacy format, `<package id="X" version="Y"/>`,
+//!   exact versions.
+//! - `*.csproj`: `<PackageReference Include="X" Version="Y"/>` (or the
 //!   version as a child `<Version>` element). A csproj version can be a range
 //!   (`[1.0,2.0)`) or a floating version (`1.0.*`); only an exact version is
 //!   matched, the rest are listed as unparsed by [`Parsed::push`]. A
-//!   PackageReference with no version at all pins its version through Central
-//!   Package Management instead (see below), so it is not recorded here.
-//! - `Directory.Packages.props` — Central Package Management's central version
+//!   PackageReference with no version gets it from Central Package
+//!   Management (below) and is not recorded here.
+//! - `Directory.Packages.props`: Central Package Management's central version
 //!   list, `<PackageVersion Include="X" Version="Y"/>`, where a CPM project's
 //!   version-less `<PackageReference>` gets its version.
 //!
@@ -79,7 +79,7 @@ pub(super) fn csproj(content: &str) -> Parsed {
 }
 
 /// `Directory.Packages.props`: Central Package Management's central version
-/// list — `<PackageVersion Include="X" Version="Y"/>`, plus
+/// list, `<PackageVersion Include="X" Version="Y"/>`, plus
 /// `<GlobalPackageReference Include="X" Version="Y"/>` (a version pinned for
 /// every project, e.g. a build-time analyzer).
 pub(super) fn package_versions(content: &str) -> Parsed {
@@ -110,12 +110,9 @@ fn references(content: &str, tag: &str, name_attrs: &[&str]) -> Parsed {
         if let Some(name) = name {
             match attr(line, "Version") {
                 Some(version) => out.push(ECO, name, version, ln),
-                // A version may follow as a child `<Version>`, but only if the
-                // tag is left open past this line: a self-closed `<… />` or one
-                // already closed here (`</tag>`) has no later child, so a
-                // version-less one (a Central Package Management reference,
-                // whose version is in Directory.Packages.props) is dropped, not
-                // left pending to capture an unrelated later `<Version>`.
+                // A child `<Version>` can only follow if the tag stays open.
+                // A self-closed or closed one with no version (a CPM reference)
+                // is dropped, so it can't grab an unrelated later `<Version>`.
                 None if !line.contains("/>") && !lower.contains(&close) => {
                     pending = Some((name.to_string(), ln))
                 }
@@ -280,9 +277,9 @@ mod tests {
 
     #[test]
     fn csproj_self_closed_versionless_ref_does_not_capture_a_later_version() {
-        // Central Package Management: the PackageReference carries no version
-        // (it lives in Directory.Packages.props). A later <Version> element —
-        // here the project's own version — must not be attributed to it.
+        // Central Package Management: the PackageReference has no version
+        // (it lives in Directory.Packages.props). The project's own <Version>
+        // below must not be attributed to it.
         let xml = r#"<Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <PackageReference Include="Serilog" />

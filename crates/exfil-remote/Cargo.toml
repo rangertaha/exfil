@@ -37,8 +37,8 @@ tempfile = "3"
 rustix = { version = "1", features = ["process"] }
 
 [features]
-# A tiny in-process OCI registry, for tests of image pulls (here and in
-# the CLI's end-to-end tests).
+# In-process OCI registry for image-pull tests (here and in the CLI's e2e
+# tests).
 testreg = ["dep:tiny_http"]
 
 [dev-dependencies]

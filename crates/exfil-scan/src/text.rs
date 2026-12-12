@@ -1,23 +1,12 @@
 //! Locating regex matches in a file's text.
 //!
-//! Every pattern scanner does the same three things before it can build a
-//! [`Match`](exfil_core::Match): split the content into lines, find the pattern
-//! in each, and convert the byte offset it gets back into a 1-based line and
-//! column. That is one behaviour, so it lives here once rather than in each
-//! scanner.
+//! Splits content into lines, finds every match per line, and converts byte
+//! offsets to 1-based line and column for a [`Match`](exfil_core::Match).
+//! Shared so scanners don't each reimplement it (and drift: one used
+//! `Regex::find` and missed every hit after the first on a line).
 //!
-//! # Why this is not just tidiness
-//!
-//! The copies had already drifted into a detection hole. The PII scanner
-//! iterated every match on a line; the regex scanner — the primary secrets
-//! detector — called `Regex::find`, which returns only the *first*. A line
-//! holding two credentials reported one. Since a minified bundle is a single
-//! line, one such file reported at most one finding per rule no matter how many
-//! keys it contained.
-//!
-//! Line-oriented matching is a deliberate constraint, not an accident: it keeps
-//! patterns from spanning a whole file and gives every finding a location a
-//! human or an editor can jump to. [`hits`] is where that constraint is applied.
+//! Matching is line-oriented on purpose, so patterns can't span the file and
+//! every finding has a location.
 
 use regex::Regex;
 
@@ -26,8 +15,7 @@ use regex::Regex;
 pub struct Hit<'t> {
     /// 1-based line the match starts on.
     pub line: u32,
-    /// 1-based column, counted in characters — not bytes, so a match after any
-    /// non-ASCII text still points where a reader would put their finger.
+    /// 1-based column, in characters, not bytes.
     pub col: u32,
     /// The matched text itself.
     pub text: &'t str,
@@ -37,9 +25,7 @@ pub struct Hit<'t> {
 
 /// Every match of `re` in `content`, in document order.
 ///
-/// Every match: a line with three hits yields three, and the caller decides
-/// whether to keep them all. Reporting one and dropping the rest is not a
-/// scanner's decision to make silently.
+/// All hits on a line are returned; the caller decides which to keep.
 pub fn hits<'t>(content: &'t str, re: &'t Regex) -> impl Iterator<Item = Hit<'t>> + 't {
     content
         .lines()
@@ -79,8 +65,7 @@ mod tests {
         assert_eq!(found[0].line_text, "key = AKIA0123456789ABCDEF");
     }
 
-    /// The regression this module exists for: `Regex::find` stopped at the
-    /// first hit on a line, so a second credential beside it went unreported.
+    /// Regression: `Regex::find` stopped at the first hit on a line.
     #[test]
     fn reports_every_match_on_a_line() {
         let re = key_re();
@@ -92,8 +77,7 @@ mod tests {
         assert_eq!(found[1].text, "AKIAZZZZZZZZZZZZZZZZ");
     }
 
-    /// A minified bundle is one line. Line-oriented matching must still find
-    /// every key in it, or the whole file reports a single finding.
+    /// A minified bundle is one line; every key in it must be found.
     #[test]
     fn a_single_line_file_still_yields_every_match() {
         let re = key_re();

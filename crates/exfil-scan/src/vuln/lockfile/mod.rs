@@ -1,11 +1,10 @@
 //! Lockfiles → the exact `(name, version)` pairs a project resolves to.
 //!
-//! A manifest says what a project *accepts* (`^4.17.0`); only a lockfile says
-//! what it *ships* (`4.17.15`), and only the latter can be matched against an
-//! advisory's ranges. Each parser here is a pure function over the file's
-//! text, keeps the 1-based line of every entry for the finding's location, and
-//! counts — rather than guesses at — entries whose version is not a registry
-//! version (`file:`, `link:`, git, workspace members).
+//! A manifest says what a project accepts (`^4.17.0`); only a lockfile says
+//! what it ships (`4.17.15`), which is what advisory ranges match. Each parser
+//! is a pure function over the file's text, keeps the 1-based line of every
+//! entry, and counts entries whose version is not a registry version
+//! (`file:`, `link:`, git, workspace members) instead of guessing.
 
 use std::path::Path;
 
@@ -55,7 +54,7 @@ impl Parsed {
 }
 
 /// Whether a version or source specifier points somewhere other than the
-/// package registry — a local directory, a link, a VCS checkout, a tarball
+/// package registry: a local directory, a link, a VCS checkout, a tarball
 /// URL, a workspace member, an alias. Such entries are not the published
 /// package of that name, so no advisory about it applies.
 pub(crate) fn is_non_registry(spec: &str) -> bool {
@@ -313,10 +312,9 @@ impl<'a> Lines<'a> {
 
     /// 1-based line of the first line after line `after` that starts (past
     /// indentation) with `needle`; falls back to the first line anywhere
-    /// containing it, then to 1. Walking a lockfile's entries in order with
-    /// the previous entry's line as `after` gives a repeated name (the same
-    /// crate at two versions) each its own line, and costs one pass over the
-    /// file in all rather than one per entry.
+    /// containing it, then to 1. Passing the previous entry's line as `after`
+    /// gives a repeated name (same crate, two versions) its own line and keeps
+    /// the whole walk to one pass over the file.
     pub(super) fn after(&self, needle: &str, after: u32) -> u32 {
         self.lines
             .iter()

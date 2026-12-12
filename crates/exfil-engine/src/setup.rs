@@ -1,16 +1,9 @@
 //! Shared run setup: opening the two stores and building the scan pipeline
 //! from config plus catalog contents.
 //!
-//! Both front ends need this — the CLI for its commands, the MCP server for the
-//! tools it exposes to agents — and they must agree, or an agent-run scan would
-//! apply a different ruleset than the same scan from a shell. Keeping it here
-//! (rather than in either front end) is what makes that agreement structural.
+//! Shared by the CLI and the MCP server so both apply the same ruleset.
 //!
-//! # Rust notes
-//!
-//! These functions take `Option<&Path>` for the config: `None` means "the
-//! default user config", not "no config". That mirrors the CLI's `--config`
-//! flag, which is itself optional.
+//! A config of `None` means the default user config, not no config.
 
 use std::path::{Path, PathBuf};
 
@@ -52,10 +45,8 @@ pub async fn open_catalog(config: Option<&Path>) -> Result<Store> {
     Store::open_catalog(&dir).await
 }
 
-/// A built pipeline plus what had to be dropped to build it: the names of rules
-/// whose patterns the regex engine could not compile. Callers surface that
-/// however suits them (a stderr note, an MCP tool result); the scan itself runs
-/// with everything that did compile.
+/// A built pipeline plus the names of rules whose patterns didn't compile.
+/// The scan runs with everything that did.
 pub struct BuiltPipeline {
     /// The dependency-ordered task pipeline.
     pub pipeline: Pipeline,
@@ -301,7 +292,7 @@ pub struct Unchecked {
 
 impl Unchecked {
     /// What the user can do about it: the downloads that would fill the
-    /// gaps, or — when only unsupported package databases are left — that
+    /// gaps, or, when only unsupported package databases are left, that
     /// nothing will.
     pub fn remedy(&self) -> String {
         if self.updates.is_empty() {
@@ -314,8 +305,7 @@ impl Unchecked {
 
 /// Stored `vulnerability-data-missing` and `os-packages-not-checked`
 /// findings under `scope` (all of them when `scope` is `None`). Read from the
-/// store rather than from one run: an unchanged lockfile is not re-read, but
-/// the note that it could not be checked is still true and still stored.
+/// store, not one run, since unchanged lockfiles aren't re-read.
 pub async fn unchecked_lockfiles(
     store: &Store,
     config: Option<&Path>,
@@ -376,10 +366,9 @@ pub async fn unchecked_lockfiles(
 /// The forms a scanned tree's paths can be stored under: as given, made
 /// absolute, and canonical.
 ///
-/// A finding keeps the path as the walk reached it, while a scope built only
-/// from the canonical path misses every finding reached through a symlink,
-/// which on macOS is every temp dir (`/var` → `/private/var`), and on Windows
-/// any path with a short name (`RUNNER~1`) or without the `\\?\` prefix.
+/// A finding keeps the path as the walk reached it, so a canonical-only scope
+/// misses symlinked paths: macOS temp dirs (`/var` -> `/private/var`), and on
+/// Windows short names (`RUNNER~1`) or paths without the `\\?\` prefix.
 pub fn scope_forms(path: &Path) -> Vec<String> {
     path_forms(&path.display().to_string())
 }
@@ -412,13 +401,10 @@ fn path_forms(path: &str) -> Vec<String> {
 }
 
 /// The walk policy for a scan: `respect_gitignore`, plus the `skip-dirs` the
-/// config file replaces the built-in list with. Shared by the CLI and the MCP
-/// server, so a configured tree is walked the same whichever surface asks.
+/// config file replaces the built-in list with. Shared by the CLI and MCP.
 ///
-/// Which directories are worth skipping is a property of a project, not of
-/// exfil (a monorepo's `vendor/` may be the most interesting tree in it), so
-/// the list is one editable value. An explicitly empty list skips none of
-/// them; an unreadable config falls back to the defaults rather than failing.
+/// An explicitly empty list skips nothing; an unreadable config falls back to
+/// the defaults.
 pub fn walk_policy(config: Option<&Path>, respect_gitignore: bool) -> crate::WalkPolicy {
     let configured = exfil_config::load(config)
         .ok()
@@ -498,11 +484,9 @@ pub fn stale_vuln_data(config: Option<&Path>) -> Vec<StaleData> {
 /// A stable fingerprint of the ruleset a scan would apply: the built-in rules
 /// plus everything in the catalog, hashed by name and pattern.
 ///
-/// Findings are whatever the active rules happened to fire on. That makes the
-/// fingerprint the thing that decides whether "unchanged since last scan" is
-/// still a safe reason to skip a file — pull a new dataset and it isn't, because
-/// those rules have never seen that file. Order-independent, so merely
-/// reordering a dataset doesn't force a full rescan.
+/// Decides whether an unchanged file can still be skipped: new rules have
+/// never seen it. Order-independent, so reordering a dataset doesn't force a
+/// rescan.
 pub async fn ruleset_fingerprint(config: Option<&Path>) -> String {
     ruleset_fingerprint_with(config, false).await
 }
@@ -1008,7 +992,7 @@ mod tests {
 
         let text = load_plugin_files(Some(&cfg), "clamav", "signatures");
         assert_eq!(text, "one\n");
-        // An absent plugin block is simply empty.
+        // An absent plugin block is empty.
         assert!(load_plugin_files(Some(&cfg), "yara", "rules").is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);

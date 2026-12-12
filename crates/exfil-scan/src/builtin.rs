@@ -1,6 +1,5 @@
-//! The built-in security ruleset: a small, high-signal set of secret and
-//! dangerous-pattern rules used when no dataset is configured. Downloaded
-//! datasets (gitleaks etc.) supersede these once `pull`/`update` land (M2).
+//! Built-in fallback rules (secrets and dangerous patterns), used when no
+//! dataset is configured.
 
 use exfil_core::{Rule, Severity};
 

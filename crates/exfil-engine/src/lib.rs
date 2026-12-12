@@ -7,23 +7,8 @@
 //! file index) skips re-reading unchanged files, and re-scanned files have
 //! their findings replaced, not duplicated.
 //!
-//! # Rust notes
-//!
-//! This crate mixes two concurrency worlds, which is common in real programs:
-//!
-//! - The **walk** is thread-based: the `ignore` crate spins up OS threads that
-//!   each visit directory entries. Threads communicate via an **mpsc channel**
-//!   (multi-producer, single-consumer): every worker gets a clone of the
-//!   sender `tx`, and this function drains the receiver `rx`. Dropping the
-//!   last sender closes the channel, which is what ends the `while rx.recv()`
-//!   loop — no explicit "done" signal needed.
-//! - The **database** is async (tokio): persisting results happens with
-//!   `.await` after workers finish producing. Nothing here blocks the async
-//!   runtime while file I/O happens on the walker's own threads.
-//!
-//! The `move` keyword on the worker closure transfers ownership of the cloned
-//! `tx`/`host` into that closure, so each thread owns its handles outright —
-//! the compiler will not let one thread borrow another's locals.
+//! The walk runs on the `ignore` crate's threads and sends results over an
+//! mpsc channel; the store writes are async.
 
 pub mod datasets;
 pub mod plan;
@@ -43,25 +28,21 @@ use exfil_store::{FileStat, ScanRecord, Store};
 use exfil_task::Pipeline;
 use ignore::{WalkBuilder, WalkState};
 
-/// How much of a file's head to inspect for NUL bytes when deciding whether
-/// it is binary. Binary content still gets a file record either way; only
-/// `binary_safe` tasks (YARA, ClamAV signature matching) run on it — text
-/// scanners (regex, PII, IOC…) would just match compression/binary noise.
+/// How much of a file's head to check for NUL bytes when deciding whether it
+/// is binary. Binary files are still recorded, but only `binary_safe` tasks
+/// (YARA, ClamAV) run on them; text scanners would match binary noise.
 const BINARY_SNIFF_LEN: usize = 8192;
 
-/// How deep archive-within-archive expansion recurses before stopping. Bounds
-/// work on hostile nested archives (a zip inside a zip inside a zip…).
+/// Max archive-within-archive depth, to bound work on hostile nested archives.
 const MAX_EXPAND_DEPTH: u32 = 8;
 
-/// Largest file whose *content* is scanned. Scanning requires the whole file in
-/// memory and the walk is parallel, so this bounds peak memory at roughly
-/// `threads × MAX_SCAN_BYTES` instead of `threads × largest-file-in-the-tree`.
-/// Files above it are still stat'ed, hashed, and recorded — they just aren't
-/// read into memory or handed to the pipeline.
+/// Largest file whose content is scanned. Scanning reads the whole file and
+/// the walk is parallel, so this caps peak memory at about
+/// `threads × MAX_SCAN_BYTES`. Larger files are still stat'ed, hashed and
+/// recorded, just not scanned.
 const MAX_SCAN_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Chunk size for [`hash_file_streaming`]; large enough to keep syscall
-/// overhead negligible, small enough to stay off the stack and out of the way.
+/// Chunk size for [`hash_file_streaming`].
 const HASH_CHUNK: usize = 1024 * 1024;
 
 /// Result of one scan run.
@@ -77,23 +58,16 @@ pub struct Summary {
     pub unchanged: u64,
     /// Files that could not be read (permission, races); they are skipped.
     pub errors: u64,
-    /// Files that were recorded but whose *content* was never examined.
-    ///
-    /// Separate from [`errors`](Self::errors), which is about files that could
-    /// not be opened at all, and from [`skipped`](Self::skipped), which is about
-    /// files a budget never reached. These were opened, hashed and filed — they
-    /// simply were not searched, so "no findings here" is not something this
-    /// scan is entitled to say about them.
+    /// Files that were recorded but whose content was never searched (too
+    /// large, or a task failed). Not the same as [`errors`](Self::errors)
+    /// (couldn't open) or [`skipped`](Self::skipped) (budget never reached).
     pub unexamined: Unexamined,
     /// Files a [`Budget`](plan::Budget) stopped the scan before reaching.
-    ///
-    /// Non-zero means **this scan did not look at everything** — the caller
-    /// must say so rather than letting a partial run read as a clean one.
+    /// Non-zero means the scan was partial and the caller must say so.
     pub skipped: u64,
-    /// Files the walk found **on disk**, whether or not they were examined.
+    /// Files the walk found on disk, whether or not they were examined.
     ///
-    /// Counts paths, never the entries expanded out of an archive — those have
-    /// no path for a walk to have found. Both walks agree on this, so
+    /// Counts paths, not archive entries, in both walks, so
     /// [`coverage`](Self::coverage) is comparable between them.
     pub candidates: u64,
     /// The ruleset changed since the last scan, so the stat fast-path was
@@ -105,20 +79,14 @@ pub struct Summary {
     pub run: Option<String>,
 }
 
-/// Content a scan recorded but did not search, by reason.
-///
-/// A scanner's summary is a claim about a tree, and every one of these is a
-/// place where the claim is narrower than it looks. They were previously
-/// invisible: an oversize file and a file whose scanners all errored both landed
-/// in [`Summary::files`] and were reported as scanned, so "0 findings" over a
-/// tree of them read exactly like a clean result.
+/// Content a scan recorded but did not search, by reason. Without this, these
+/// files counted as scanned and "0 findings" looked like a clean result.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Unexamined {
-    /// Larger than [`MAX_SCAN_BYTES`]: stat'ed, hashed and recorded, but never
+    /// Larger than `MAX_SCAN_BYTES`: stat'ed, hashed and recorded, but never
     /// read into memory, so no scanner saw the contents.
     pub oversize: u64,
-    /// A task failed on this file. Its findings are *unknown*, not absent —
-    /// the distinction the old `Err(_) => no findings` erased.
+    /// A task failed on this file. Its findings are unknown, not absent.
     pub failed: u64,
 }
 
@@ -152,13 +120,9 @@ impl Summary {
         self.skipped > 0
     }
 
-    /// Whether this scan searched everything it set out to.
-    ///
-    /// The question `--fail-on` and any "clean tree" claim should be asking:
-    /// a budget that stopped early, a file too large to read, one whose
-    /// scanners errored, and one that could not be opened are different
-    /// reasons, but they have the same consequence — there is content this run
-    /// cannot vouch for.
+    /// Whether this scan searched everything it set out to: no budget stop,
+    /// no oversize, failed or unreadable files. This is what `--fail-on` and
+    /// any "clean tree" claim should check.
     pub fn is_complete(&self) -> bool {
         !self.is_partial() && !self.unexamined.any() && self.errors == 0
     }
@@ -177,8 +141,8 @@ impl Summary {
     }
 }
 
-/// One processed file: its metadata, any matches, an optional parsed AST, and —
-/// for files expanded from an archive — the content hash of the container.
+/// One processed file: its metadata, any matches, an optional parsed AST, and,
+/// for files expanded from an archive, the content hash of the container.
 struct FileResult {
     meta: FileMeta,
     /// Whether this file's content was searched, and if not, why.
@@ -197,16 +161,13 @@ struct FileResult {
     replaces_path: bool,
 }
 
-/// Whether a file's content was searched.
-///
-/// Carried per file rather than inferred from an empty match list, because
-/// "nothing was found" and "nothing was looked for" are different claims and
-/// only one of them supports calling a tree clean.
+/// Whether a file's content was searched. Tracked per file because "nothing
+/// found" and "nothing looked for" are different.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Examined {
     /// Content was read and handed to the pipeline.
     Yes,
-    /// Over [`MAX_SCAN_BYTES`]; recorded and hashed, never read.
+    /// Over `MAX_SCAN_BYTES`; recorded and hashed, never read.
     Oversize,
     /// A task returned an error for this file.
     Failed,
@@ -218,32 +179,23 @@ enum WalkOutcome {
     /// Read, hashed, and scanned; the container plus any expanded descendants.
     Scanned(Vec<FileResult>),
     /// Stat fast-path hit: size+mtime match the stored record, so the file was
-    /// not read. Carries the stored hashes it stands for — the file itself plus,
-    /// when it is a container, everything the last scan expanded out of it —
-    /// which keeps all of them in this scan's `includes`.
-    ///
-    /// The plural is the point. This variant used to carry a single hash while
-    /// [`Scanned`](Self::Scanned) carried a whole tree, so an unchanged archive
-    /// silently dropped its contents from the scan record and `gc` collected
-    /// them as unreferenced. Both variants now describe the same thing — a set
-    /// of file records this scan vouches for — so the two paths cannot disagree
-    /// about what a container means.
+    /// not read. Carries every stored hash it stands for (the file plus, for a
+    /// container, everything expanded from it) so they all stay in this
+    /// scan's `includes`. With only the container hash, `gc` would collect
+    /// the archive's contents.
     Unchanged { hashes: Vec<String> },
     /// The file could not be stat'ed or read.
     Error,
 }
 
 /// What the previous scan knows, consulted before deciding to re-read a file.
-///
-/// The two halves travel together because they answer one question between
-/// them: *which stored records does this path still stand for?* Consulting the
-/// stat cache without the containment edges is what let an unchanged container
-/// certify itself but not its contents.
+/// The stat cache and containment edges together say which stored records a
+/// path still stands for.
 #[derive(Debug, Default)]
 struct ScanIndex {
-    /// Absolute path → the stat row recorded for it.
+    /// Absolute path -> the stat row recorded for it.
     files: HashMap<String, FileStat>,
-    /// Container content hash → the hashes expanded out of it last scan.
+    /// Container content hash -> the hashes expanded out of it last scan.
     contained: HashMap<String, Vec<String>>,
 }
 
@@ -253,9 +205,9 @@ impl ScanIndex {
         self.files.get(&abs.display().to_string())
     }
 
-    /// Every file record an unchanged `hash` stands for: itself, plus — for a
-    /// container — everything expanded out of it, transitively. Deduplicated,
-    /// so identical nested content cannot make this loop.
+    /// Every file record an unchanged `hash` stands for: itself plus, for a
+    /// container, everything expanded out of it, transitively. Deduplicated,
+    /// so identical nested content can't loop.
     fn closure(&self, hash: &str) -> Vec<String> {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -275,9 +227,8 @@ impl ScanIndex {
 
 /// Live progress events emitted while a scan runs.
 ///
-/// The engine never prints; it reports through this channel and the caller
-/// decides how to render (plain lines, a ratatui gauge, nothing). Pass `None`
-/// to [`scan`] to skip event reporting entirely.
+/// The engine never prints; the caller renders these. Pass `None` to [`scan`]
+/// to skip them.
 #[derive(Debug, Clone)]
 pub enum ScanEvent {
     /// Total number of regular files the walk will visit (sent once, first).
@@ -290,17 +241,10 @@ pub enum ScanEvent {
 
 /// Configure the walk shared by [`scan`] and its pre-count.
 ///
-/// Every exclusion a scan applies is decided here, from one
-/// [`WalkPolicy`](plan::WalkPolicy): dotfiles are always included, ignore files
-/// are honoured only if the policy says so, the policy's directory list is
-/// skipped, and so is the store directory itself (`skip`, compared by canonical
-/// path so any `--store` location is excluded even when it sits inside the
-/// scanned tree).
-///
-/// Note what is *not* here: a default that quietly narrows the scan. The walk
-/// used to inherit the `ignore` crate's gitignore handling, which meant the
-/// files a project deliberately keeps out of git — its `.env`, its keys — were
-/// the files exfil never looked at.
+/// All exclusions come from one [`WalkPolicy`](plan::WalkPolicy): dotfiles
+/// are always included, ignore files only if the policy says so, the policy's
+/// directory list is skipped, and so is the store directory (`skip`, compared
+/// by canonical path so a `--store` inside the tree is excluded).
 fn walk_builder(root: &Path, skip: Option<&Path>, policy: &plan::WalkPolicy) -> WalkBuilder {
     let skip = skip.and_then(|p| std::fs::canonicalize(p).ok());
     let policy = policy.clone();
@@ -312,10 +256,8 @@ fn walk_builder(root: &Path, skip: Option<&Path>, policy: &plan::WalkPolicy) -> 
         .git_global(policy.respect_gitignore)
         .git_exclude(policy.respect_gitignore)
         .parents(policy.respect_gitignore)
-        // Honour the rules wherever they are found, not only inside a checkout.
-        // Asking for `.gitignore` to be respected and silently getting a full
-        // scan because the tree is an unpacked tarball is the same class of
-        // surprise this policy exists to remove.
+        // Honour ignore rules wherever they are found, not only inside a git
+        // checkout (e.g. an unpacked tarball).
         .require_git(false)
         .filter_entry(move |e| {
             let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
@@ -369,9 +311,8 @@ pub async fn scan(
 /// Walk `root` under a [`ScanPlan`]: rank candidates worst-first with the
 /// plan's model, and stop when its budget is spent.
 ///
-/// A plan with neither a model nor a budget falls through to the plain
-/// streaming walk, which is both simpler and faster — there is nothing to
-/// order and nothing to stop.
+/// With neither a model nor a budget this falls through to the plain
+/// streaming walk.
 pub async fn scan_with_plan(
     root: &Path,
     pipeline: &Pipeline,
@@ -423,9 +364,6 @@ async fn scan_streaming(
         let events = events.clone();
         let index = index.clone();
         Box::new(move |entry| {
-            // `let-else`: unwrap the happy case or bail out of this closure.
-            // `let _ =` deliberately ignores a Result we can't act on (if the
-            // receiver hung up, this thread has nothing better to do anyway).
             let Ok(entry) = entry else {
                 let _ = tx.send(WalkOutcome::Error);
                 return WalkState::Continue;
@@ -458,18 +396,16 @@ async fn scan_streaming(
     });
     drop(tx);
 
-    // Persist as results arrive (the walk has finished threads once the
-    // channel drains; recv() on a std channel is fine to call here because the
-    // senders live on rayon-style walker threads, not this async task).
+        // recv() on a std channel is fine here: the senders are walker
+        // threads, not async tasks.
     let mut summary = Summary {
         ruleset_changed,
         ..Summary::default()
     };
     let mut hashes = Vec::new();
-    // One outcome per on-disk path, which is what `candidates` counts — not
-    // `summary.files`, which also counts every entry expanded out of an archive
-    // and so made `coverage()` mean something different here than in the ranked
-    // walk that reports the same field.
+    // One outcome per on-disk path, which is what `candidates` counts. Not
+    // `summary.files`, which also counts archive entries, so `coverage()`
+    // matches the ranked walk.
     while let Ok(res) = rx.recv() {
         summary.candidates += 1;
         persist_outcome(&persist, res, &mut summary, &mut hashes).await?;
@@ -495,14 +431,9 @@ async fn scan_streaming(
     Ok(summary)
 }
 
-/// The stat cache to scan against — unless the ruleset moved since the last
-/// scan, in which case there isn't one.
-///
-/// The fast-path's promise is "this file is unchanged, so its stored findings
-/// still stand". That promise is only true for the rules that produced them:
-/// pull a new dataset and every unchanged file becomes a file those rules have
-/// never seen. Returning an empty index makes the next scan re-examine
-/// everything exactly once, after which the recorded fingerprint matches again.
+/// The stat cache to scan against, or an empty one if the ruleset changed
+/// since the last scan. Stored findings only stand for the rules that made
+/// them, so new rules mean every file is re-examined once.
 async fn stat_index(store: &Store, plan: &ScanPlan) -> (std::sync::Arc<ScanIndex>, bool) {
     let changed = if plan.ruleset.is_empty() {
         false // caller didn't say; don't invalidate on a guess
@@ -510,8 +441,7 @@ async fn stat_index(store: &Store, plan: &ScanPlan) -> (std::sync::Arc<ScanIndex
         match store.last_ruleset().await {
             Ok(Some(prev)) => prev != plan.ruleset,
             Ok(None) => false, // nothing recorded yet, so nothing to contradict
-            // A store that cannot answer must not be assumed to agree: skipping
-            // files is a claim we can no longer support, so re-examine instead.
+            // If the store can't answer, don't skip anything.
             Err(e) => {
                 eprintln!("warning: could not read the last scan's ruleset ({e:#}); re-scanning everything");
                 true
@@ -577,9 +507,9 @@ struct Candidate {
 /// Ranked, budgeted scan: enumerate and score first, then scan in value order
 /// until the budget is spent.
 ///
-/// The enumeration pass replaces `count_files` rather than adding to it — the
-/// progress total falls out of the same traversal that produces the ranking, so
-/// ranking costs no extra walk.
+///
+/// The enumeration pass replaces `count_files`, so ranking costs no extra
+/// walk.
 async fn scan_ranked(
     root: &Path,
     pipeline: &Pipeline,
@@ -601,7 +531,7 @@ async fn scan_ranked(
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
 
-    // ── Phase 1: enumerate and score (stat only, no reads) ──────────────────
+    // Phase 1: enumerate and score (stat only, no reads).
     let mut walk_errors = 0u64;
     let mut candidates: Vec<Candidate> = walk_builder(root, skip_dir, &plan.walk)
         .build()
@@ -611,12 +541,9 @@ async fn scan_ranked(
             let path = e.path().to_path_buf();
             let md = e.metadata().ok();
             let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
-            // Canonicalize once and use it for both the stat lookup and the
-            // model. The store keys files by `abs` and the model is trained on
-            // it, so scoring the walk path instead would feed the model a
-            // different token sequence for the same file — and `exfil scan
-            // ./tree` would then rank differently from `exfil scan /abs/tree`,
-            // which is behaviour changing on an input that should not matter.
+            // Canonicalize once for both the stat lookup and the model. The
+            // store keys files by `abs` and the model is trained on it, so
+            // `exfil scan ./tree` and `exfil scan /abs/tree` rank the same.
             let abs = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             let changed = is_changed(&abs, md.as_ref(), &index);
             let prior = index.get(&abs).map(|prev| prev.hash.clone());
@@ -636,10 +563,9 @@ async fn scan_ranked(
         })
         .collect();
 
-    // Changed files outrank everything: only they can produce *new* findings,
-    // and the stat index knows which they are with certainty. No prior beats a
-    // fact. Within each group, order by model value, then by path so an equal
-    // score never depends on directory iteration order.
+    // Changed files first: only they can produce new findings, and the stat
+    // index knows which they are. Then by model value, then by path so ties
+    // don't depend on directory order.
     candidates.sort_by(|a, b| {
         b.changed
             .cmp(&a.changed)
@@ -659,9 +585,8 @@ async fn scan_ranked(
     // A file-count budget can be applied up front; time and byte budgets can
     // only be enforced as the scan runs.
     let limit = match plan.budget {
-        // Confidence needs the ranked scores, so it resolves here rather than
-        // from a count: take candidates until they account for the requested
-        // share of the total expected findings.
+        // Confidence needs the ranked scores: take candidates until they
+        // cover the requested share of expected findings.
         Some(plan::Budget::Confidence(c)) => {
             let scores: Vec<f64> = candidates.iter().map(|c| c.score).collect();
             plan::confidence_limit(&scores, c)
@@ -672,7 +597,7 @@ async fn scan_ranked(
             .unwrap_or(candidates.len()),
     };
 
-    // ── Phase 2: scan in order until the budget is spent ────────────────────
+    // Phase 2: scan in order until the budget is spent.
     let (tx, rx) = mpsc::channel::<WalkOutcome>();
     let cursor = std::sync::atomic::AtomicUsize::new(0);
     let bytes_read = std::sync::atomic::AtomicU64::new(0);
@@ -710,9 +635,8 @@ async fn scan_ranked(
                     }
                     let cand = &candidates[i];
 
-                    // Enforce the budgets that can only be known mid-run. The
-                    // check is before the work, so the budget is a ceiling on
-                    // what is *started*, never exceeded by a late arrival.
+                    // Time/byte budgets, checked before starting each file so
+                    // the budget caps what is started.
                     match budget {
                         Some(plan::Budget::Time(limit)) if started.elapsed() >= limit => {
                             stop.store(true, Relaxed);
@@ -764,8 +688,7 @@ async fn scan_ranked(
         persist_outcome(&persist, res, &mut summary, &mut hashes).await?;
     }
     summary.skipped = total.saturating_sub(attempted);
-    // What the budget left unexamined still exists and still holds what the
-    // last scan found in it; only this run did not look again.
+    // Files the budget didn't reach keep what the last scan found in them.
     for (cand, reached) in candidates.iter().zip(&reached) {
         if let (false, Some(prev)) = (
             reached.load(std::sync::atomic::Ordering::Relaxed),
@@ -795,10 +718,9 @@ async fn scan_ranked(
     Ok(summary)
 }
 
-/// Whether a file differs from what the last scan recorded, by the same
-/// size+mtime test the streaming walk uses. `abs` must already be canonical —
-/// the store keys its index by canonical path. A file the store has never seen
-/// counts as changed.
+/// Whether a file differs from what the last scan recorded (size+mtime, as in
+/// the streaming walk). `abs` must be canonical, since the store keys its
+/// index that way. A file the store has never seen counts as changed.
 fn is_changed(abs: &Path, md: Option<&std::fs::Metadata>, index: &ScanIndex) -> bool {
     let Some(md) = md else {
         return true;
@@ -828,9 +750,8 @@ async fn persist_outcome(
                 persist_file_result(p, fr, summary, hashes).await?;
             }
         }
-        // One unchanged path can stand for several stored records (an archive
-        // and its entries). Counting them all is what makes a rescan's summary
-        // comparable to the first scan's, which reported the same records.
+        // One unchanged path can stand for several records (an archive and
+        // its entries). Count them all so rescans match the first scan.
         WalkOutcome::Unchanged { hashes: unchanged } => {
             summary.files += unchanged.len() as u64;
             summary.unchanged += unchanged.len() as u64;
@@ -843,12 +764,8 @@ async fn persist_outcome(
 
 /// Write one file's records into the store and count it into `summary`.
 ///
-/// The *only* place a [`FileResult`] becomes rows. There used to be two copies
-/// of this sequence — one for the local walk, one for `scan_remote` — even
-/// though the local copy's own documentation claimed it was what kept the walks
-/// persisting identically. Two copies of a write path is how a graph ends up
-/// with edges on one code path and not the other, which is precisely the shape
-/// of the bug where an unchanged archive lost its contents.
+/// The only place a [`FileResult`] becomes rows, shared by the local and
+/// remote scans so both persist the same way.
 async fn persist_file_result(
     p: &Persist<'_>,
     fr: FileResult,
@@ -875,8 +792,8 @@ async fn persist_file_result_inner(
         Examined::Oversize => summary.unexamined.oversize += 1,
         Examined::Failed => summary.unexamined.failed += 1,
     }
-    // One transaction per file. Replace, don't append: stale findings from
-    // earlier scans of this content are removed before the fresh ones go in.
+    // One transaction per file. Replace, don't append: stale findings for
+    // this content are removed before the new ones go in.
     let ast = fr.ast.as_ref().filter(|a| !a.symbols.is_empty()).map(|a| {
         (
             a.lang.as_str(),
@@ -888,9 +805,8 @@ async fn persist_file_result_inner(
         .as_ref()
         .filter(|i| !i.is_empty())
         .map(|i| serde_json::to_value(i).unwrap_or_default());
-    // A file not fully examined is stored without its mtime, so the stat
-    // fast-path never takes it as "unchanged since it was checked": the next
-    // scan examines it again instead of counting it as clean.
+    // A file not fully examined is stored without its mtime, so the next
+    // scan examines it again instead of treating it as unchanged.
     let retry;
     let meta = if matches!(fr.examined, Examined::Yes) {
         &fr.meta
@@ -924,10 +840,9 @@ async fn persist_file_result_inner(
     Ok(())
 }
 
-/// A remote filesystem the engine can scan: enumerate files under a root and
-/// read their bytes. Implemented over SSH/SFTP (see the `exfil-remote` crate)
-/// or in memory for tests. This is how a scanner runs against another host —
-/// the scanners never know the bytes came from the network.
+/// A remote filesystem the engine can scan: list files under a root and read
+/// their bytes. Implemented over SSH/SFTP (see `exfil-remote`) or in memory
+/// for tests.
 #[async_trait::async_trait]
 pub trait RemoteFs: Send + Sync {
     /// The host these files live on (stored on every file record).
@@ -946,16 +861,16 @@ pub trait RemoteFs: Send + Sync {
     }
 
     /// Whether dependency-vulnerability rules apply to `path`. False for
-    /// files that exist only in an image's earlier layers: they cannot run,
-    /// so their packages are not the image's packages — but a secret in one
-    /// is still a leak, so every other scanner still runs.
+    /// files only in an image's earlier layers: their packages aren't the
+    /// image's, but every other scanner still runs (a secret there still
+    /// leaks).
     fn dependency_checks(&self, _path: &str) -> bool {
         true
     }
 
     /// Findings the source itself has for `path`, appended after the
-    /// pipeline's (an image's OS package matches, which need the image's
-    /// distribution and so cannot come from a per-file scanner).
+    /// pipeline's (e.g. an image's OS package matches, which need the
+    /// image's distribution).
     fn extra_matches(&self, _path: &str, _content: &[u8]) -> Vec<Match> {
         Vec::new()
     }
@@ -973,10 +888,9 @@ const DEPENDENCY_RULES: [&str; 5] = [
 
 /// The record id for `content_hash` at `path`: `blake3(path \0 hash)`.
 ///
-/// Every occurrence of a file is its own record. Keyed by content alone,
-/// identical bytes at two places (two copies in a tree, two URLs serving one
-/// bundle, a file in two images) shared one record, and the last write took
-/// the other place's path and findings with it.
+/// Every occurrence of a file is its own record: keyed by content alone,
+/// identical bytes at two places would share one record and overwrite each
+/// other's path and findings.
 fn record_id(content_hash: &str, path: &str) -> String {
     let mut h = blake3::Hasher::new();
     h.update(path.as_bytes());
@@ -1040,13 +954,10 @@ pub async fn scan_remote(
         };
 
         let mut results = Vec::new();
-        // Same [`MAX_SCAN_BYTES`] rule as the local walk, so a file's treatment
-        // doesn't depend on which side of the network it sits on. Note the cap
-        // can only be applied *after* the read here: `RemoteFs` hands back a
-        // whole `Vec<u8>` with no stat to size it up front, so this bounds the
-        // scanning work but not the allocation. It is the weaker of the two
-        // guards, and mitigated by this loop being sequential — peak memory is
-        // one file, not one per walker thread.
+        // Same MAX_SCAN_BYTES rule as the local walk. Here it can only apply
+        // after the read (`RemoteFs` returns a whole `Vec<u8>`, no stat), so it
+        // bounds scanning work, not the allocation. This loop is sequential,
+        // so peak memory is one file.
         let oversize = content.len() as u64 > MAX_SCAN_BYTES;
         let processed = if oversize {
             Processed::default()
@@ -1115,9 +1026,8 @@ pub async fn scan_remote(
     Ok(summary)
 }
 
-/// Hash a file in fixed-size chunks, so a file of any size costs one
-/// [`HASH_CHUNK`] buffer rather than its own length in memory. Used for files
-/// over [`MAX_SCAN_BYTES`], which are recorded but never read whole.
+/// Hash a file in [`HASH_CHUNK`] pieces so memory stays bounded. Used for
+/// files over `MAX_SCAN_BYTES`.
 fn hash_file_streaming(path: &Path) -> Result<String> {
     use std::io::Read;
 
@@ -1134,8 +1044,9 @@ fn hash_file_streaming(path: &Path) -> Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// Process one regular file: stat it, and either take the fast path (size and
-/// mtime match the stored record — reuse it unread) or read, hash, and scan.
+/// Process one regular file: stat it, then either take the fast path (size
+/// and mtime match the stored record, so reuse it unread) or read, hash and
+/// scan.
 fn process_file(
     path: &Path,
     host: &str,
@@ -1146,7 +1057,7 @@ fn process_file(
     let mtime = exfil_core::mtime_stamp(&md).unwrap_or_default();
     let abs: PathBuf = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
-    // Stat fast-path: an unchanged file keeps its stored records and findings —
+    // Stat fast-path: an unchanged file keeps its stored records and findings,
     // and so does everything the last scan expanded out of it.
     if let Some(prev) = index.get(&abs) {
         if prev.still_matches(&md) {
@@ -1156,12 +1067,9 @@ fn process_file(
         }
     }
 
-    // Scanning needs the whole file in memory, and the walk is parallel, so an
-    // unbounded read means N threads can each hold a multi-gigabyte allocation
-    // — a VM image or database dump in the tree would take the process down.
-    // Past the cap the file is still hashed (streamed, so memory stays bounded)
-    // and still recorded, which keeps filesystem coverage complete; only its
-    // *content* goes unscanned.
+    // Parallel walk + whole-file reads: without a cap, a VM image or DB dump
+    // could take the process down. Past the cap the file is still hashed
+    // (streamed) and recorded; only its content goes unscanned.
     let oversize = md.len() > MAX_SCAN_BYTES;
     let content = if oversize {
         Vec::new()
@@ -1173,8 +1081,8 @@ fn process_file(
     } else {
         blake3::hash(&content).to_hex().to_string()
     };
-    // Keyed by where the file is as well as what it holds: the same bytes at
-    // two paths are two files, each with its own findings and stat entry.
+    // Keyed by path as well as content: the same bytes at two paths are two
+    // files, each with its own findings and stat entry.
     let abs_str = abs.display().to_string();
     let hash = record_id(&content_hash, &abs_str);
     let own = ownership(&md);
@@ -1210,9 +1118,8 @@ fn process_file(
         replaces_path: true,
     });
     expand_into(&hash, processed.expanded, host, pipeline, 1, &mut results);
-    // An entry inside it that was not fully examined leaves the container
-    // without its mtime too: otherwise the next scan would take the archive
-    // as unchanged and never get back to that entry.
+    // If an entry wasn't fully examined, drop the container's mtime too, or
+    // the next scan would skip the archive and never revisit that entry.
     if results.iter().skip(1).any(|r| r.examined != Examined::Yes) {
         if let Some(container) = results.first_mut() {
             container.meta.mtime.clear();
@@ -1234,8 +1141,8 @@ fn examined_state(oversize: bool, failed: bool) -> Examined {
 /// What running the pipeline over one file's bytes yielded.
 #[derive(Default)]
 struct Processed {
-    /// Whether a task errored. The old `Err(_) => Processed::default()` made a
-    /// failed scan and a clean file produce identical results.
+    /// Whether a task errored, so a failed scan isn't mistaken for a clean
+    /// file.
     failed: bool,
     matches: Vec<Match>,
     expanded: Vec<exfil_core::VirtualFile>,
@@ -1244,18 +1151,16 @@ struct Processed {
 }
 
 /// Run the pipeline over one file's bytes. Binary content (archives,
-/// databases, executables) runs only the binary-safe tasks — the expanders,
-/// which turn containers into inner files for re-processing, plus the
-/// binary-signature scanners (YARA, ClamAV). Text-pattern scanners are held
-/// back from it, since matching regexes against compression artifacts just
-/// produces garbage findings. Text content runs everything.
+/// databases, executables) runs only the binary-safe tasks: the expanders
+/// plus binary-signature scanners (YARA, ClamAV). Regex scanners would only
+/// match compression noise. Text content runs everything.
 ///
-/// Container-ness is decided by the content, not the filename: expanders match
-/// on extension alone, so a plain text file named `notes.db` expands to nothing
-/// and is then scanned as the text it is.
+/// Binary-ness is decided by content, not filename: expanders match on
+/// extension, so a text file named `notes.db` expands to nothing and is then
+/// scanned as text.
 fn run_pipeline(path: &Path, content: Vec<u8>, pipeline: &Pipeline) -> Processed {
-    // Binary files get a record (full VFS coverage) either way; only
-    // binary-safe tasks run on the content itself.
+    // Binary files get a record either way; only binary-safe tasks run on the
+    // content.
     let head = &content[..content.len().min(BINARY_SNIFF_LEN)];
     let is_binary = head.contains(&0);
     let result = if is_binary {
@@ -1340,7 +1245,6 @@ mod tests {
                 format!("AWS_KEY=AKIA0123456789ABCDE{}\n", i % 10),
             )
             .unwrap();
-            // Distinct content per file keeps the fixture realistic.
             std::fs::write(
                 tree.join("docs").join(format!("d{i}.md")),
                 format!("just some prose, document {i}\n"),
@@ -1350,10 +1254,6 @@ mod tests {
         (base.join("store"), tree)
     }
 
-    /// The staleness bug: without a fingerprint, `pull` a new ruleset and
-    /// rescan, and every unchanged file keeps its stat fast-path — so the new
-    /// rules never see them. The fingerprint is what makes the next scan
-    /// distrust "unchanged".
     /// A task that always fails, for exercising the failure paths.
     struct Failing;
     impl exfil_task::FileTask for Failing {
@@ -1565,8 +1465,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(store_dir.parent().unwrap());
     }
 
-    /// An empty fingerprint means "the caller didn't say", which must never be
-    /// read as a mismatch — otherwise every scan would invalidate everything.
+    /// An empty fingerprint means "unknown" and must never count as a
+    /// mismatch, or every scan would invalidate everything.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unknown_fingerprint_never_invalidates() {
         let (store_dir, tree) = ranked_tree("nofp", 3);
@@ -1674,8 +1574,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(store_dir.parent().unwrap());
     }
 
-    /// The payoff: with a model that knows `secrets/` is risky, a half-budget
-    /// scan should find substantially more than half of the findings.
+    /// With a model that knows `secrets/` is risky, a half-budget scan should
+    /// find well over half the findings.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_model_makes_a_partial_scan_find_more_than_its_share() {
         let (store_dir, tree) = ranked_tree("model", 12);
@@ -1700,8 +1600,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(summary.skipped, 12, "half of 24 files left unexamined");
-        // A blind half-scan would average 6 of the 12 secrets. Ranking should
-        // do far better than chance.
+        // A blind half-scan would average 6 of the 12 secrets.
         assert!(
             summary.matches >= 10,
             "ranked half-scan found only {} of 12 secrets",
@@ -1764,8 +1663,8 @@ mod tests {
             .await
             .unwrap();
 
-        // The changed file must be one of the two examined — a fact from the
-        // stat index outranks any model score.
+        // The changed file must be one of the two examined: the stat index
+        // outranks any model score.
         assert_eq!(
             summary.matches, 1,
             "the touched file's new secret was found"
@@ -1794,8 +1693,7 @@ mod tests {
     }
 
     /// A file whose secret was removed, and a file that was deleted, leave
-    /// nothing behind: their old findings would otherwise fail every later
-    /// `--fail-on` gate.
+    /// no findings behind (they'd fail later `--fail-on` gates).
     #[tokio::test(flavor = "multi_thread")]
     async fn fixed_and_deleted_files_drop_their_old_findings() {
         use std::io::Write;
@@ -2303,11 +2201,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn yara_still_matches_binary_content_but_regex_does_not() {
-        // A "binary" file (starts with a NUL byte) carrying both a YARA
-        // string match and a plain secret pattern the regex scanner would
-        // otherwise catch. YARA (binary_safe) must still fire; the built-in
-        // regex ruleset (not binary_safe) must not, since it's given no
-        // chance to run on binary content at all.
+        // A "binary" file (starts with a NUL byte) with both a YARA string
+        // match and a secret the regex scanner would catch. YARA (binary_safe)
+        // must fire; the built-in regex ruleset (not binary_safe) must not.
         let base = std::env::temp_dir().join(format!("exfil-engine-binary-{}", std::process::id()));
         let tree = base.join("tree");
         let store_dir = tree.join("store");
@@ -2355,11 +2251,10 @@ rule Detect_Evil {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Regression: the fast path compared mtimes truncated to whole seconds, so
-    /// an edit that kept the file's length and landed in the same second as the
-    /// previous scan was indistinguishable from no edit at all — and a rescan
-    /// certified the file unchanged forever after. Writing a live credential
-    /// over a same-length placeholder is exactly that shape.
+    /// Regression: the fast path compared mtimes truncated to whole seconds,
+    /// so a same-length edit in the same second as the previous scan looked
+    /// unchanged (e.g. a live credential written over a same-length
+    /// placeholder).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_same_size_edit_within_one_second_is_still_a_change() {
         use std::time::Duration;
@@ -2375,8 +2270,8 @@ rule Detect_Evil {
         let after = "k=AKIA0123456789ABCDEF ppppppp\n";
         assert_eq!(before.len(), after.len());
 
-        // Pin the mtime to a whole second, so the second write can land in the
-        // same second by construction rather than by racing the clock.
+        // Pin the mtime to a whole second so the second write lands in the
+        // same second deterministically.
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -2390,10 +2285,9 @@ rule Detect_Evil {
         std::fs::write(&file, before).unwrap();
         set_mtime(0);
 
-        // Not every filesystem stores sub-second mtimes (HFS+ and some network
-        // and container filesystems round to the second). Where they are not
-        // stored there is nothing for this fix to read, so the scenario cannot
-        // be constructed and asserting it would be testing the filesystem.
+        // Some filesystems (HFS+, some network and container filesystems)
+        // only store whole-second mtimes. There the scenario can't be built,
+        // so skip.
         set_mtime(400_000_000);
         let keeps_subsecond = std::fs::metadata(&file)
             .ok()
@@ -2414,7 +2308,7 @@ rule Detect_Evil {
         let first = scan(&tree, &pipeline, &store, None, None).await.unwrap();
         assert_eq!(first.matches, 0, "the placeholder holds no credential");
 
-        // Same length, same whole second — only the nanoseconds differ.
+        // Same length, same whole second; only the nanoseconds differ.
         std::fs::write(&file, after).unwrap();
         set_mtime(400_000_000);
 
@@ -2429,10 +2323,8 @@ rule Detect_Evil {
     }
 
     /// Regression: the stat fast-path returned only the container's own hash,
-    /// so an unchanged archive kept itself in the scan's `includes` while its
-    /// entries dropped out — and `gc`, which deletes files no surviving scan
-    /// references, collected the findings inside it. Two scans and a gc were
-    /// enough to lose a credential the first scan had reported.
+    /// so an unchanged archive's entries dropped out of the scan's `includes`
+    /// and `gc` deleted their findings.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unchanged_container_keeps_its_contents_in_the_scan() {
         let base = std::env::temp_dir().join(format!("exfil-engine-held-{}", std::process::id()));
@@ -2440,7 +2332,7 @@ rule Detect_Evil {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&tree).unwrap();
 
-        // A zip whose *entry* carries the secret; the archive itself is binary.
+        // A zip whose entry carries the secret; the archive itself is binary.
         let mut zip = Vec::new();
         {
             use std::io::Write;
@@ -2479,10 +2371,8 @@ rule Detect_Evil {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Regression: the walk inherited the `ignore` crate's gitignore handling,
-    /// so `.env` and `*.pem` — gitignored by every project that has any sense,
-    /// and the likeliest place a live credential sits — were never scanned, and
-    /// the run reported a clean tree anyway.
+    /// Regression: the walk used the `ignore` crate's gitignore handling, so
+    /// `.env` and `*.pem` (usually gitignored) were never scanned.
     #[tokio::test(flavor = "multi_thread")]
     async fn gitignored_files_are_scanned_unless_the_policy_says_otherwise() {
         let base = std::env::temp_dir().join(format!("exfil-engine-ignore-{}", std::process::id()));
@@ -2494,7 +2384,7 @@ rule Detect_Evil {
         std::fs::write(tree.join("key.pem"), "AWS=AKIA1111111111111111\n").unwrap();
         std::fs::write(tree.join("tracked.txt"), "AWS=AKIA2222222222222222\n").unwrap();
         // Vendored code is skipped by the default directory list, not by the
-        // ignore rules — a cost decision that survives the default flip.
+        // ignore rules.
         std::fs::write(
             tree.join("node_modules/dep/leak.env"),
             "AWS=AKIA3333333333333333\n",
@@ -2520,7 +2410,7 @@ rule Detect_Evil {
             "vendored trees stay skipped: {paths:?}"
         );
 
-        // Opting back in restores the old, narrower walk.
+        // Opting back in honours .gitignore again.
         let store2 = Store::open_findings(&base.join("s2")).await.unwrap();
         let plan = ScanPlan {
             walk: plan::WalkPolicy {
@@ -2568,8 +2458,8 @@ rule Detect_Evil {
         let store = Store::open_findings(&base.join("store")).await.unwrap();
         scan(&tree, &pipeline, &store, None, None).await.unwrap();
 
-        // Change the file's *size* (defeats the stat fast-path regardless of
-        // mtime resolution), then rescan → a second content version + scan.
+        // Change the file's size (defeats the stat fast-path regardless of
+        // mtime resolution), then rescan -> a second content version + scan.
         std::fs::write(
             tree.join("a.env"),
             "AWS=AKIA9999999999999999 plus extra bytes to change size\n",
@@ -2592,8 +2482,8 @@ rule Detect_Evil {
         assert_eq!((files_after, scans_after), (1, 1));
         let found = store.search_findings("").await.unwrap();
         assert_eq!(found.len(), 1);
-        // The surviving finding is the new one — identified by its redacted
-        // form, since the store deliberately does not keep the raw credential.
+        // The surviving finding is the new one, identified by its redacted
+        // form (the store doesn't keep the raw credential).
         assert!(
             found[0].snippet.contains("AKIA••••••••••••9999"),
             "{}",
@@ -2679,11 +2569,9 @@ rule Detect_Evil {
 
     #[test]
     fn streamed_hash_matches_the_in_memory_hash() {
-        // Oversize files get their hash from `hash_file_streaming` while every
-        // other file gets it from `blake3::hash`. If the two ever disagreed,
-        // the stat fast-path and container links would silently break, so pin
-        // them together — including at the chunk boundary, where a bug in the
-        // read loop would show up first.
+        // Oversize files are hashed by `hash_file_streaming`, others by
+        // `blake3::hash`. They must agree or the fast-path and container links
+        // break, so check them, including at the chunk boundary.
         let base = std::env::temp_dir().join(format!("exfil-engine-hash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
@@ -2696,8 +2584,7 @@ rule Detect_Evil {
             ("one-chunk-plus-1", HASH_CHUNK + 1),
             ("several-chunks", HASH_CHUNK * 3 + 7),
         ] {
-            // Non-repeating bytes, so a chunk read out of order would change
-            // the digest rather than cancel out.
+            // Non-repeating bytes, so out-of-order chunks change the digest.
             let content: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
             let path = base.join(name);
             std::fs::write(&path, &content).unwrap();
@@ -2713,8 +2600,8 @@ rule Detect_Evil {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn oversize_files_are_recorded_and_hashed_but_not_scanned() {
-        // A sparse file just over MAX_SCAN_BYTES: it costs no real disk, but
-        // the engine sees the full length and must take the streaming path.
+        // A sparse file just over MAX_SCAN_BYTES: no real disk use, but the
+        // engine sees the full length and takes the streaming path.
         let base =
             std::env::temp_dir().join(format!("exfil-engine-oversize-{}", std::process::id()));
         let tree = base.join("tree");
@@ -2725,16 +2612,14 @@ rule Detect_Evil {
         let file = std::fs::File::create(&big).unwrap();
         file.set_len(MAX_SCAN_BYTES + 1).unwrap();
         drop(file);
-        // A normal-size file alongside it, to prove the cap is per file and
-        // does not poison the rest of the scan.
+        // A normal-size file alongside it: the cap is per file.
         std::fs::write(tree.join("small.txt"), b"AWS_KEY=AKIA0123456789ABCDEF\n").unwrap();
 
         let pipeline = default_pipeline().unwrap();
         let store = Store::open_findings(&base.join("store")).await.unwrap();
         let summary = scan(&tree, &pipeline, &store, None, None).await.unwrap();
 
-        // Both files are recorded — coverage stays complete — and neither is
-        // an error.
+        // Both files are recorded and neither is an error.
         assert_eq!(summary.files, 2, "oversize file still gets a record");
         assert_eq!(summary.errors, 0, "oversize is not an error");
 
@@ -2744,8 +2629,8 @@ rule Detect_Evil {
         assert_eq!(found.len(), 1);
         assert!(found[0].path.contains("small.txt"), "{:?}", found[0].path);
 
-        // The oversize file's stored hash is the real digest of its contents,
-        // not a placeholder — a rescan depends on it.
+        // The oversize file's stored hash is the real digest (rescans rely on
+        // it).
         let expected = hash_file_streaming(&big).unwrap();
         let index = store.file_index().await.unwrap();
         let abs = std::fs::canonicalize(&big).unwrap().display().to_string();
@@ -2762,10 +2647,9 @@ rule Detect_Evil {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn text_file_with_a_container_extension_is_still_scanned() {
-        // Expanders match on filename alone, so a plain text file named
-        // `notes.db` (or `.zip`, …) looks like a container. It expands to
-        // nothing — and must then be scanned as the text it is, rather than
-        // silently going unscanned because its name implied a container.
+        // Expanders match on filename, so a text file named `notes.db` looks
+        // like a container. It expands to nothing and must still be scanned as
+        // text.
         let base =
             std::env::temp_dir().join(format!("exfil-engine-fake-db-{}", std::process::id()));
         let tree = base.join("tree");
@@ -3041,10 +2925,8 @@ rule Detect_Evil {
 
         let _ = std::fs::remove_dir_all(store_dir.parent().unwrap());
     }
-    /// A scan must rank the same way whether the user typed a relative or an
-    /// absolute root. The model is trained on the store's canonical `abs`
-    /// paths, so scoring the walk path instead fed it a different token
-    /// sequence for the same file — and the budget then cut somewhere else.
+    /// A scan must rank the same way for a relative or an absolute root: the
+    /// model is trained on canonical `abs` paths.
     #[tokio::test(flavor = "multi_thread")]
     async fn ranking_does_not_depend_on_how_the_root_was_typed() {
         let (store_dir, tree) = ranked_tree("relpath", 8);

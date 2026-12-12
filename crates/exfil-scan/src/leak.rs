@@ -1,13 +1,10 @@
 //! Breach / leak checking: flag emails that appear in a breach corpus.
 //!
-//! An `Indicators → Matches` checker that reuses the emails the
-//! [`IndicatorExtractor`](crate::indicator) already pulled from a file and looks
-//! each one up in a locally-loaded breach list — so it stays **offline** (no
-//! HaveIBeenPwned API call). A breach feed supplies entries as [`Rule`]s whose
-//! pattern is `breach-email:<value>`, where `<value>` is either the lowercased
-//! address or its SHA-1 hex (privacy-preserving corpora ship hashes). For each
-//! observed email the checker tests both the plaintext and `sha1(email)`, so a
-//! hashed feed matches a plaintext observation and vice versa.
+//! An offline `Indicators -> Matches` checker: looks up extracted emails in a
+//! local breach list. Feed entries are [`Rule`]s with pattern
+//! `breach-email:<value>`, where `<value>` is the lowercased address or its
+//! SHA-1 hex. Each email is checked both ways, so plaintext and hashed feeds
+//! both match.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -17,8 +14,8 @@ use exfil_core::{Match, Rule, Severity, Snippet};
 use exfil_task::{Artifact, ArtifactKind, FileTask, Indicators};
 use sha1::{Digest, Sha1};
 
-/// Parse a rule pattern as a breach entry: `breach-email:<email|sha1>`. Shared
-/// with the regex scanner, which skips these. The value is lowercased.
+/// Parse a `breach-email:<email|sha1>` pattern, lowercased. The regex scanner
+/// uses it to skip these.
 pub fn is_breach_ioc(pattern: &str) -> Option<String> {
     let (scheme, value) = pattern.split_once(':')?;
     if !scheme.eq_ignore_ascii_case("breach-email") {
@@ -28,7 +25,7 @@ pub fn is_breach_ioc(pattern: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_ascii_lowercase())
 }
 
-/// SHA-1 hex of a value (how hashed breach corpora key their entries).
+/// SHA-1 hex of a value, as hashed breach corpora key entries.
 fn sha1_hex(value: &str) -> String {
     let mut h = Sha1::new();
     h.update(value.as_bytes());
@@ -149,8 +146,7 @@ mod tests {
 
     #[test]
     fn matches_hashed_feed() {
-        // A privacy-preserving feed ships sha1(email); a plaintext observation
-        // still matches.
+        // A hashed feed still matches a plaintext email.
         let hash = sha1_hex("victim@example.org");
         let s = LeakScanner::new(&[rule(&format!("breach-email:{hash}"))]);
         let m = s.analyze(&ind(&["victim@example.org"]), "f");

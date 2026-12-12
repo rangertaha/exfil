@@ -1,23 +1,16 @@
 //! DNS resolution checks over extracted domains.
 //!
-//! This is an *online* enrichment (it queries the system resolver), kept out of
-//! the default offline pipeline and driven instead by the `check dns` command
-//! over domains already stored in the graph. For each domain it resolves the
-//! A/AAAA records and flags a domain that resolves to a **private, loopback, or
-//! otherwise reserved** address — a signal of DNS rebinding, internal-service
-//! exposure, or a sinkholed/parked domain.
+//! Online, so not in the offline pipeline: `check dns` runs it over domains
+//! in the graph. Flags domains resolving to private, loopback, or other
+//! reserved addresses (DNS rebinding, internal exposure, sinkholed/parked).
 //!
-//! Resolution uses the standard library (`ToSocketAddrs`), so there is no async
-//! runtime or extra dependency here; the caller runs it off the async thread.
-//! WHOIS enrichment (registration age) is a planned companion that needs a
-//! port-43 round-trip and is not implemented yet.
+//! Uses blocking `ToSocketAddrs`; the caller runs it off the async thread.
 
 use std::net::{IpAddr, ToSocketAddrs};
 
 use exfil_core::{Match, Severity};
 
-/// Resolve a domain's IP addresses via the system resolver. Returns an empty
-/// vec if it does not resolve (or on error).
+/// Resolve a domain via the system resolver. Empty on failure.
 pub fn resolve(domain: &str) -> Vec<IpAddr> {
     // ToSocketAddrs needs a port; any works for a name lookup.
     match (domain, 0u16).to_socket_addrs() {
@@ -26,8 +19,8 @@ pub fn resolve(domain: &str) -> Vec<IpAddr> {
     }
 }
 
-/// Whether an address is private, loopback, link-local, or otherwise not a
-/// normal public destination — the interesting case for a public domain.
+/// Whether an address is private, loopback, link-local, or otherwise not
+/// public.
 pub fn is_reserved(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {

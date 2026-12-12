@@ -1,28 +1,22 @@
-//! Taint analysis: flag when *untrusted input* reaches a *dangerous sink*.
+//! Taint analysis: flag untrusted input reaching a dangerous sink.
 //!
-//! Where [`DangerousCallScanner`](crate::ast::DangerousCallScanner) flags any
-//! call to a sink, taint tracking asks the sharper question — does attacker-
-//! controlled data actually flow into it? That is a higher-confidence finding
-//! and the classic command/code-injection bug.
+//! Unlike [`DangerousCallScanner`](crate::ast::DangerousCallScanner), which
+//! flags any sink call, this needs untrusted data to flow into it.
 //!
-//! This is an `Ast → Matches` task: it consumes the call and assignment facts
-//! the [`AstExtractor`](crate::ast::AstExtractor) already extracted, so it adds
-//! no extra parse. The analysis is intra-file and flow-insensitive to keep it
-//! cheap and predictable:
+//! An `Ast -> Matches` task over the
+//! [`AstExtractor`](crate::ast::AstExtractor)'s output. Intra-file and
+//! flow-insensitive:
 //!
-//! 1. **Sources** — calls like `input()`, `os.getenv(...)`, `request.args.get`,
-//!    `process.argv`/`process.env` accessors produce tainted data.
-//! 2. **Propagation** — a variable assigned from a source, or from another
-//!    tainted variable, becomes tainted (a single forward pass over
-//!    assignments in source order).
-//! 3. **Sinks** — a call to `os.system`, `eval`, `exec`, `subprocess.*`, or
-//!    `child_process.exec` is flagged when a tainted variable is passed to it,
-//!    or when a source call is nested directly in its arguments
-//!    (`os.system(input())`).
+//! 1. Sources: calls like `input()`, `os.getenv(...)`, `request.args.get`,
+//!    `process.argv`/`process.env`.
+//! 2. Propagation: one forward pass over assignments; a variable assigned
+//!    from a source or tainted variable is tainted.
+//! 3. Sinks: `os.system`, `eval`, `exec`, `subprocess.*`,
+//!    `child_process.exec`, flagged when passed a tainted variable or a
+//!    nested source call (`os.system(input())`).
 //!
-//! Limitations (documented, not bugs): no cross-function or cross-file flow,
-//! and subscript sources like `sys.argv[1]` are not yet modeled — only call
-//! expressions are. False negatives are preferred over noise.
+//! No cross-function or cross-file flow, and subscript sources like
+//! `sys.argv[1]` aren't modeled. False negatives are preferred over noise.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -74,8 +68,8 @@ struct TaintSink {
 fn taint_sink(callee: &str) -> Option<TaintSink> {
     let last = callee.rsplit('.').next().unwrap_or(callee);
     let sink = |rule, cwe, what| TaintSink { rule, cwe, what };
-    // Cross-language command-execution sinks (Go/Rust/C#/C), whose last
-    // component isn't `exec`/`system`, matched on the full callee first.
+    // Go/Rust/C#/C exec sinks don't end in `exec`/`system`, so match the
+    // full callee first.
     if callee.contains("exec.Command")
         || callee.contains("Command::new")
         || callee.contains("process::Command")
@@ -101,8 +95,7 @@ fn taint_sink(callee: &str) -> Option<TaintSink> {
             "CWE-78",
             "shell command execution",
         )),
-        // `run` and `call` are too common a name alone; under `subprocess.`
-        // they are the everyday way to start a process.
+        // `run` and `call` only count under `subprocess.`.
         ("subprocess.run" | "subprocess.call", _)
         | (_, "popen" | "Popen" | "check_output" | "check_call") => Some(sink(
             "taint-command-injection",
@@ -125,8 +118,8 @@ pub struct TaintScanner;
 impl TaintScanner {
     /// Run the taint analysis over an already-parsed [`Ast`].
     fn analyze(ast: &Ast, path: &str) -> Vec<Match> {
-        // 1–2. Forward pass: a target is tainted if its RHS calls a source or
-        // references an already-tainted variable.
+        // 1-2. Forward pass: a target is tainted if its RHS calls a source or
+        // references a tainted variable.
         let mut tainted: HashSet<&str> = HashSet::new();
         for a in &ast.assigns {
             let from_source = a.rhs_calls.iter().any(|c| is_source(c));
@@ -291,7 +284,7 @@ mod tests {
 
     #[test]
     fn python_subprocess_and_exec_sinks() {
-        // subprocess.check_output → "subprocess execution" sink.
+        // subprocess.check_output -> "subprocess execution" sink.
         let sub = taint(
             "s.py",
             "import subprocess\nx = input()\nsubprocess.check_output(x)\n",
@@ -300,7 +293,7 @@ mod tests {
             sub.iter().any(|m| m.rule == "taint-command-injection"),
             "{sub:?}"
         );
-        // exec(tainted) → code-injection sink.
+        // exec(tainted) -> code-injection sink.
         let ev = taint("s.py", "x = input()\nexec(x)\n");
         assert!(
             ev.iter().any(|m| m.rule == "taint-code-injection"),

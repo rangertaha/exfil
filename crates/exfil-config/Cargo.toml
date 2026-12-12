@@ -9,9 +9,8 @@ serde = { workspace = true }
 anyhow = { workspace = true }
 toml = "0.8"
 dirs = "5"
-# Root/elevation detection. rustix is a safe, maintained syscall wrapper and
-# is already in the tree; the previous `is-root` crate pulled in `users`, which
-# is unmaintained and carries three RUSTSEC advisories.
+# Root detection. Not `is-root`: it pulls in `users`, which is unmaintained
+# and has RUSTSEC advisories.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }
 

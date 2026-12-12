@@ -1,5 +1,5 @@
-# exfil — Extra File Lang Lookup
-# Offline, cross-platform, plugin-based filesystem analysis & SAST engine.
+# exfil: Extra File Lang Lookup
+# Offline, cross-platform, plugin-based filesystem analysis and SAST engine.
 [workspace]
 resolver = "2"
 members = ["crates/*"]

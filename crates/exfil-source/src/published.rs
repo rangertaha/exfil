@@ -2,7 +2,7 @@
 //! the `datasets` workflow uploads them to the rolling `datasets` release.
 //!
 //! Nothing is installed unless the manifest's ed25519 signature verifies
-//! against a public key compiled into exfil **and** each file's sha256 matches
+//! against a public key compiled into exfil and each file's sha256 matches
 //! the manifest. Each dataset installs or fails on its own; where its files
 //! go is decided here from its name, never by the manifest.
 
@@ -193,9 +193,9 @@ pub async fn fetch_manifest(base: &str, keys: &[&str]) -> Result<Manifest> {
     if keys.is_empty() {
         bail!("this exfil was built with no dataset signing keys, so it trusts no published build");
     }
-    // A release swaps the manifest and then its signature, so a client can
-    // land between the two (a 404, or a new manifest beside the old
-    // signature): one more try, a moment later, gets the finished pair.
+    // A release swaps the manifest and then its signature, so a client can land
+    // between the two (a 404, or a new manifest beside the old signature). One
+    // retry a moment later gets the finished pair.
     match fetch_manifest_once(base, keys).await {
         Ok(m) => Ok(m),
         Err(_) => {
@@ -274,7 +274,7 @@ pub fn destination(catalog: &Path, name: &str, role: &str) -> Option<PathBuf> {
     }
 }
 
-/// One installed dataset: the build it came from and its role → sha256.
+/// One installed dataset: the build it came from and its role -> sha256.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Recorded {
     /// The manifest's `built` (RFC 3339, UTC), so an older build is refused.
@@ -283,7 +283,7 @@ struct Recorded {
     files: HashMap<String, String>,
 }
 
-/// The record of what is installed: dataset → what was installed.
+/// The record of what is installed: dataset -> what was installed.
 type Record = HashMap<String, Recorded>;
 
 fn record_path(catalog: &Path) -> PathBuf {
@@ -469,7 +469,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    /// A served directory: file name → bytes, with a count of requests.
+    /// A served directory: file name -> bytes, with a count of requests.
     #[derive(Clone, Default)]
     struct Site {
         files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
@@ -517,7 +517,6 @@ mod tests {
         }
     }
 
-    /// Publish `datasets` (name → [(role, file, bytes)]) to `site`, signed.
     /// A dataset to publish: its name and its (role, file name, bytes).
     type Fixture<'a> = (&'a str, Vec<(&'a str, &'a str, &'a [u8])>);
 

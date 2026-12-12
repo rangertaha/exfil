@@ -1,18 +1,8 @@
-//! Run-level orchestration: the coarse pipeline that sequences a whole
-//! invocation — **fetch → scan → report** — above the per-file task DAG.
+//! Run-level stages: fetch -> scan -> report, above the per-file task DAG.
 //!
-//! Where a [`Pipeline`](exfil_task::Pipeline) wires per-file plugins by their
-//! artifact types, a [`RunStage`] is a whole phase of a run. Stages share the
-//! graph through [`RunCtx`] and communicate *through* it: the scan stage writes
-//! findings, the report stage reads them back. That is the "plugins get a graph
-//! interface" model — no stage calls another directly.
-//!
-//! # Rust notes
-//!
-//! `RunStage` uses `#[async_trait]` because a plain `async fn` in a trait
-//! isn't yet usable behind `dyn` (the object-safety rules don't cover the
-//! hidden future type). The macro rewrites each `async fn` to return a boxed
-//! future, which *is* object-safe, so `Box<dyn RunStage>` works.
+//! A [`Pipeline`](exfil_task::Pipeline) wires per-file plugins; a [`RunStage`]
+//! is a whole phase of a run. Stages don't call each other: they share the
+//! graph through [`RunCtx`] (scan writes findings, report reads them).
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -59,11 +49,9 @@ pub async fn run_stages(stages: &[Box<dyn RunStage>], ctx: &RunCtx) -> Result<()
     Ok(())
 }
 
-/// **Fetch** stage: refresh datasets/rules from configured sources.
+/// Fetch stage: refresh datasets/rules from configured sources.
 ///
-/// Sources and the `update` pipeline are a later milestone, so today this is a
-/// declared-but-empty stage: it logs that nothing is configured and returns,
-/// keeping the fetch → scan → report shape in place for when sources land.
+/// No sources exist yet, so this is a no-op.
 pub struct FetchStage;
 
 #[async_trait]
@@ -73,13 +61,11 @@ impl RunStage for FetchStage {
     }
 
     async fn run(&self, _ctx: &RunCtx) -> Result<()> {
-        // No sources yet (M2). The stage exists so the orchestration graph is
-        // complete and fetching slots in without reshaping the run.
         Ok(())
     }
 }
 
-/// **Scan** stage: walk `root` with the task `pipeline`, writing files and
+/// Scan stage: walk `root` with the task `pipeline`, writing files and
 /// findings into the shared graph.
 pub struct ScanStage {
     /// Directory tree to scan.
@@ -109,7 +95,7 @@ impl RunStage for ScanStage {
     }
 }
 
-/// **Report** stage: read findings back from the graph and render them with
+/// Report stage: read findings back from the graph and render them with
 /// the chosen reporter into the shared sink.
 pub struct ReportStage {
     /// Reporter format name (`text`/`json`/`markdown`).
@@ -148,13 +134,11 @@ pub async fn gather_analysis(store: &Store, query: &str) -> Result<Analysis> {
     })
 }
 
-/// Convenience: render a report for `query` in `format` to `sink` over an
-/// already-open `store`. Used by the `analyze` CLI command (the caller opens
-/// the store so the `[database]` config is honored).
+/// Render a report for `query` in `format` to `sink` over an open `store`.
+/// Used by `analyze` (the caller opens the store so `[database]` applies).
 ///
-/// `width` fits the `text` report to a window, and is `None` everywhere the
-/// output is not going to a terminal. The other formats are documents or
-/// machine interfaces and are always rendered in full.
+/// `width` fits the `text` report to a terminal; `None` when not on a
+/// terminal. Other formats ignore it.
 pub async fn analyze(
     store: &Store,
     query: &str,
@@ -239,14 +223,13 @@ mod tests {
         assert_eq!(FetchStage.name(), "fetch");
         FetchStage.run(&ctx).await.unwrap();
 
-        // Seed then use the analyze() convenience over a text sink.
         exfil_engine_scan(&tree, &store, &store_dir).await;
         let mut buf: Vec<u8> = Vec::new();
         analyze(&store, "", "text", None, &mut buf).await.unwrap();
         let out = String::from_utf8(buf).unwrap();
         assert!(out.contains("finding(s) across"), "{out}");
 
-        // Unknown format errors through the convenience path too.
+        // Unknown format errors here too.
         let mut sink = Vec::new();
         let err = analyze(&store, "", "xml", None, &mut sink)
             .await

@@ -1,16 +1,12 @@
-//! The other path scorer: a finding-rate prior over the parent directory.
+//! A path scorer based on the finding rate of the parent directory.
 //!
-//! Deliberately the simplest thing that could work — no sequence, no hidden
-//! states, no calibration. Just "how often did files in a directory of this
-//! name carry a finding", Laplace-smoothed, falling back to the corpus base
-//! rate for a directory it has never seen.
+//! How often files in a directory of this name had a finding, Laplace-smoothed,
+//! falling back to the corpus base rate for unseen directories. No sequence,
+//! no hidden states, no calibration.
 //!
-//! It exists for two reasons, and only one of them is benchmarking. It is the
-//! bar [`eval`](crate::eval) holds the sequence model to: thirty lines that
-//! capture a surprising amount, so if the HMM cannot clearly beat this, the
-//! sequence modelling is not paying for itself. And on the corpora where it
-//! *does* tie, it is the model you should actually be scanning with — which is
-//! why it implements [`PathScorer`] rather than hiding inside the harness.
+//! It's the baseline [`eval`](crate::eval) holds the HMM to: if the HMM can't
+//! clearly beat it, the sequence model isn't worth it. Where they tie, this is
+//! the one to scan with, so it implements [`PathScorer`].
 
 use std::collections::BTreeMap;
 
@@ -22,7 +18,7 @@ use crate::tokens::tokenize;
 /// A finding rate per parent-directory name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirPrior {
-    /// Directory name → smoothed finding rate.
+    /// Directory name -> smoothed finding rate.
     pub rate: BTreeMap<String, f64>,
     /// Corpus-wide finding rate, used for unseen directories.
     pub base: f64,
@@ -35,8 +31,8 @@ pub struct DirPrior {
 }
 
 impl DirPrior {
-    /// Fit the prior to `(path, produced_a_finding)` pairs — the same corpus
-    /// [`train`](crate::train) takes, so the two are directly comparable.
+    /// Fit the prior to `(path, produced_a_finding)` pairs, the same corpus
+    /// [`train`](crate::train) takes.
     pub fn fit(samples: &[(String, bool)]) -> Self {
         let mut hits: BTreeMap<String, f64> = BTreeMap::new();
         let mut totals: BTreeMap<String, f64> = BTreeMap::new();
@@ -90,15 +86,13 @@ impl PathScorer for DirPrior {
         &self.ruleset
     }
 
-    /// A smoothed frequency *is* a probability — it was never a likelihood
-    /// ratio, so there is nothing to rescale. This scorer is calibrated by
-    /// construction, which is the one thing it has over the sequence model.
+    /// A smoothed frequency is already a probability, so it's calibrated by
+    /// construction.
     fn has_calibration(&self) -> bool {
         true
     }
 
-    /// One directory decided the whole score, so the attribution is exact
-    /// rather than apportioned.
+    /// One directory decides the whole score, so the attribution is exact.
     fn explain(&self, path: &str) -> Vec<(String, f64)> {
         let dir = parent(path);
         let p = self.score(path).clamp(1e-9, 1.0 - 1e-9);
@@ -106,7 +100,7 @@ impl PathScorer for DirPrior {
     }
 }
 
-/// The last directory component of a path — what the prior keys on.
+/// The last directory component of a path, which the prior keys on.
 pub fn parent(path: &str) -> String {
     let t = tokenize(path);
     // tokenize replaces the leaf with its extension, so the component before it

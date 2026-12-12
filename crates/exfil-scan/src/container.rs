@@ -1,40 +1,19 @@
-//! What every container expander shares: the bounds on what one container may
-//! yield, and the accounting that enforces them.
+//! Shared limits and accounting for container expanders, which emit
+//! `container!inner` virtual files.
 //!
-//! An expander's own job is format-specific — walking a zip's central
-//! directory, an ISO's directory records, a database's tables. What follows
-//! that walk is not: each one emits `container!inner` virtual files, and each
-//! one has to stop before a hostile container turns into unbounded work. That
-//! second half lived three times over, and the three copies did not agree.
-//!
-//! # Why one implementation matters here
-//!
-//! The zip expander used to cap by *central-directory index* — it looked at the
-//! first `max_entries` records, whatever they were. The tar expander capped by
-//! *files emitted*. Same limit, same name, two meanings, and the zip reading was
-//! a detection hole: 10,000 empty directory entries cost nothing to author, and
-//! everything after them was never expanded. A payload placed at entry 10,001
-//! of a 600 KB archive was simply invisible to the scanner.
-//!
-//! So [`Emitter`] defines the meaning once, and every expander drives it:
-//!
-//! - [`Limits::max_files`] counts **files emitted**, never entries inspected.
-//!   Directories, skipped entries, and unreadable ones cost nothing, so no
-//!   amount of padding can push real content out of the budget.
-//! - [`Limits::max_file_bytes`] bounds a single emitted file. A container's
-//!   own policy decides whether an oversize entry is skipped ([`Emitter::push`])
-//!   or clamped ([`Emitter::push_clamped`]) — a truncated table is still
-//!   readable text, a truncated compressed member usually is not — but both
-//!   spend the budget through the same accounting.
+//! - [`Limits::max_files`] counts files emitted, never entries inspected.
+//!   Otherwise padding a zip with empty directory entries hides whatever
+//!   comes after them.
+//! - [`Limits::max_file_bytes`] bounds one emitted file. Oversize entries are
+//!   skipped ([`Emitter::push`]) or clamped ([`Emitter::push_clamped`]),
+//!   depending on whether a prefix is still readable.
 //! - [`Limits::max_total_bytes`] bounds the whole container's output, and is
-//!   the one cap that ends the walk rather than skipping an entry.
+//!   the only cap that ends the walk.
 
 use exfil_core::VirtualFile;
 
-/// Whether an expander should keep walking its container.
-///
-/// Returned by every [`Emitter`] push so the caller's loop reads as
-/// `if emitter.push(..).is_stop() { break }` regardless of format.
+/// Whether an expander should keep walking its container. Returned by every
+/// [`Emitter`] push.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flow {
     /// Budget remains; keep going.
@@ -50,18 +29,12 @@ impl Flow {
     }
 }
 
-/// Bounds on the work one container may cause.
-///
-/// Every expander embeds this for the caps they have in common and keeps only
-/// its genuinely format-specific knobs (an ISO's directory depth, a database's
-/// rows per table) beside it.
+/// Bounds on the work one container may cause. Format-specific caps live
+/// next to this in each expander.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Largest container this task will look at at all.
-    ///
-    /// Unlike the others this bounds the *input*. Some formats cannot be read
-    /// without first staging the whole thing (SQLite cannot open a memory
-    /// buffer), so refusing early is the only bound that helps.
+    /// Largest container this task will look at. Bounds the input, since
+    /// some formats (SQLite) must be staged whole before reading.
     pub max_input_bytes: usize,
     /// Most files emitted from one container.
     pub max_files: usize,
@@ -82,10 +55,8 @@ impl Default for Limits {
     }
 }
 
-/// Accumulates the virtual files one container yields, enforcing [`Limits`].
-///
-/// Owns the `container!inner` path convention too, so the display path an
-/// expanded file carries is built in one place rather than per format.
+/// Collects the virtual files one container yields, enforcing [`Limits`].
+/// Also builds the `container!inner` paths.
 #[derive(Debug)]
 pub struct Emitter {
     container: String,
@@ -105,26 +76,22 @@ impl Emitter {
         }
     }
 
-    /// The bounds in force, for the format-specific checks an expander makes
-    /// before it has the bytes to offer (reading only `max_file_bytes` from a
-    /// stream, say, rather than reading everything and discarding it).
+    /// The bounds in force, for checks made before reading an entry's bytes.
     pub fn limits(&self) -> Limits {
         self.limits
     }
 
-    /// Whether no further file can be accepted, so a caller mid-walk can stop
-    /// without building content it is about to throw away.
+    /// Whether no further file can be accepted.
     pub fn is_full(&self) -> bool {
         self.files.len() >= self.limits.max_files || self.bytes >= self.limits.max_total_bytes
     }
 
     /// Offer one entry, skipping it whole if it exceeds [`Limits::max_file_bytes`].
     ///
-    /// For formats where a partial entry is not meaningful — half a deflate
-    /// stream is not half a file.
+    /// For formats where a partial entry is useless, like a deflate stream.
     pub fn push(&mut self, inner: &str, content: Vec<u8>) -> Flow {
         if content.len() > self.limits.max_file_bytes {
-            // Skipped, not stopped: one fat entry must not hide its siblings.
+            // Skip, don't stop: one fat entry must not hide its siblings.
             return self.flow();
         }
         self.accept(inner, content)
@@ -133,9 +100,8 @@ impl Emitter {
     /// Offer one entry, clamping it to [`Limits::max_file_bytes`] rather than
     /// dropping it.
     ///
-    /// For formats where a prefix is still worth scanning — a flattened table
-    /// or an ISO member is readable text either way, and the secret is as likely
-    /// to be in the first megabyte as anywhere.
+    /// For formats where a prefix is still worth scanning (flattened tables,
+    /// ISO members).
     pub fn push_clamped(&mut self, inner: &str, mut content: Vec<u8>) -> Flow {
         content.truncate(self.limits.max_file_bytes);
         self.accept(inner, content)
@@ -146,8 +112,7 @@ impl Emitter {
         if self.files.len() >= self.limits.max_files {
             return Flow::Stop;
         }
-        // Checked before pushing, so the total is a ceiling on what is kept
-        // rather than something the last entry is allowed to overshoot.
+        // Checked before pushing so the last entry can't overshoot the total.
         if self.bytes + content.len() > self.limits.max_total_bytes {
             return Flow::Stop;
         }
@@ -197,8 +162,8 @@ mod tests {
         assert_eq!(files[0].content, b"k=1");
     }
 
-    /// The evasion this type exists to prevent: entries that emit nothing must
-    /// not consume the file budget, or padding hides the payload behind it.
+    /// Entries that emit nothing must not consume the file budget, or padding
+    /// hides the payload behind it.
     #[test]
     fn skipped_entries_do_not_spend_the_file_budget() {
         let mut e = Emitter::new("c", limits());
@@ -229,8 +194,7 @@ mod tests {
         let mut e = Emitter::new("c", limits());
         assert_eq!(e.push("a", vec![b'x'; 9]), Flow::Continue);
         assert_eq!(e.push("b", vec![b'x'; 9]), Flow::Continue);
-        // 9 + 9 + 9 would exceed the 20-byte total, so the third is refused
-        // rather than admitted and counted afterwards.
+        // 9 + 9 + 9 exceeds the 20-byte total, so the third is refused.
         assert_eq!(e.push("c", vec![b'x'; 9]), Flow::Stop);
         let files = e.finish();
         assert_eq!(files.len(), 2);

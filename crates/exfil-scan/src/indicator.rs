@@ -1,17 +1,12 @@
-//! Indicator extraction: pull observables — emails, domains, IPs, URLs, and
-//! file hashes — out of a file's content.
+//! Indicator extraction: emails, domains, IPs, URLs and file hashes from a
+//! file's content.
 //!
-//! Unlike the scanners, this task produces no findings on its own. It is the
-//! `Bytes → Indicators` producer whose output feeds the graph (so you can see
-//! and navigate what a file references) and future *checker* plugins that
-//! consume `Indicators → Matches` (DNS, whois, network-IOC, breach-leak,
-//! domain-typosquat). Extracting once and letting many checkers reuse the
-//! result is the same "parse once, analyze many" idea as the AST chain.
+//! Produces no findings itself. The `Bytes -> Indicators` output feeds the
+//! graph and the `Indicators -> Matches` checkers (DNS, whois, network IOC,
+//! breach, typosquat).
 //!
-//! Extraction is deliberately conservative and normalized: values are
-//! lowercased where case-insensitive (domains, emails, hashes), de-duplicated,
-//! and each list is capped so a pathological file can't produce an unbounded
-//! blob.
+//! Values are lowercased where case-insensitive, de-duplicated, and each list
+//! is capped.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -61,7 +56,7 @@ fn collect(re: &Regex, text: &str, norm: impl Fn(&str) -> Option<String>) -> Vec
     set.into_iter().collect()
 }
 
-/// True if every dotted octet of an IPv4 candidate is 0–255.
+/// True if every dotted octet of an IPv4 candidate is 0-255.
 fn valid_ipv4(s: &str) -> bool {
     let octets: Vec<&str> = s.split('.').collect();
     octets.len() == 4 && octets.iter().all(|o| o.parse::<u8>().is_ok())
@@ -76,8 +71,7 @@ pub fn extract(content: &[u8]) -> Indicators {
     let urls = collect(&p.url, &text, |s| Some(s.to_string()));
     let ips = collect(&p.ipv4, &text, |s| valid_ipv4(s).then(|| s.to_string()));
     let hashes = collect(&p.hash, &text, |s| Some(s.to_ascii_lowercase()));
-    // A domain that is really an IPv4 (all-numeric labels) is dropped — it is
-    // already captured as an IP.
+    // All-numeric "domains" are IPv4s, already captured as IPs.
     let domains = collect(&p.domain, &text, |s| {
         let low = s.to_ascii_lowercase();
         (!valid_ipv4(&low)).then_some(low)

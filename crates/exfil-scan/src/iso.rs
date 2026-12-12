@@ -1,19 +1,10 @@
 //! ISO 9660 disc-image expansion: a [`FileTask`] that turns a `.iso`'s
-//! directory tree into [`VirtualFile`]s, so every other scanner sees what is
-//! *on* the disc without knowing anything about disc images — the same
-//! `Bytes → Files` seam [`ArchiveExpander`](crate::ArchiveExpander) uses for
-//! zip/tar and [`SqliteExpander`](crate::SqliteExpander) uses for databases.
+//! directory tree into [`VirtualFile`]s. Same `Bytes -> Files` edge as
+//! [`ArchiveExpander`](crate::ArchiveExpander) and
+//! [`SqliteExpander`](crate::SqliteExpander).
 //!
-//! Disc images are exactly the kind of thing a secret hides in and a scanner
-//! walks straight past: installer media, appliance images, forensic captures,
-//! "here is the whole environment" hand-offs. Expanding one means an
-//! `AKIA…` in `/boot/grub/grub.cfg` inside `appliance.iso` is found by the
-//! ordinary regex scanner, and `contained_in` records which image it came from.
-//!
-//! The reader is written here rather than pulled in: ISO 9660 is a small,
-//! stable, 1988 format, and the alternative crates are either C bindings
-//! (against this project's pure-Rust rule) or carry licences that would have to
-//! be reconciled with GPL-3.0. Roughly:
+//! Hand-written reader: the format is small and stable, and the existing
+//! crates are C bindings or have licences that don't fit GPL-3.0. Layout:
 //!
 //! ```text
 //!   byte 0x8000 ── volume descriptors, one per 2048-byte sector
@@ -29,13 +20,10 @@
 //!
 //! # Safety
 //!
-//! An arbitrary `.iso` is untrusted input. It is sniffed by magic rather than
-//! trusted by extension, every offset is bounds-checked against the image
-//! before use, directory recursion is depth- and visit-capped, and a directory
-//! extent that points back at itself (or at an ancestor) cannot loop forever.
-//! [`Limits`] bounds the output the same way the archive and database
-//! expanders do. A malformed image yields the files that could be read, not an
-//! error that fails the scan.
+//! Detected by magic, not extension. Every offset is bounds-checked,
+//! recursion is depth- and visit-capped (so cyclic extents can't loop), and
+//! [`Limits`] bounds the output. A malformed image yields whatever files could
+//! be read, not an error.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -47,7 +35,7 @@ use exfil_task::{Artifact, ArtifactKind, FileTask};
 /// ISO 9660 logical sector size. Fixed by the standard.
 const SECTOR: usize = 2048;
 
-/// Volume descriptors begin here — sector 16.
+/// Volume descriptors begin here (sector 16).
 const VOLUME_DESCRIPTOR_START: usize = 16 * SECTOR;
 
 /// The magic every volume descriptor carries at offset 1.
@@ -59,8 +47,8 @@ const ROOT_RECORD_OFFSET: usize = 156;
 /// Directory-record flag bit marking an entry as a directory.
 const FLAG_DIRECTORY: u8 = 0x02;
 
-/// Offset of the escape sequences in a supplementary volume descriptor, which
-/// is how a Joliet directory tree announces itself.
+/// Offset of the escape sequences in a supplementary volume descriptor
+/// (these mark a Joliet tree).
 const ESCAPE_SEQUENCE_OFFSET: usize = 88;
 
 /// The three UCS-2 escape sequences Joliet may use (levels 1, 2 and 3).
@@ -94,9 +82,9 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// The bounds an image shares with every other container, for the
-    /// [`Emitter`](crate::container::Emitter) that enforces them. Only
-    /// [`max_depth`](Self::max_depth) is specific to a directory tree.
+    /// The shared container bounds, for the
+    /// [`Emitter`](crate::container::Emitter). Excludes
+    /// [`max_depth`](Self::max_depth).
     fn shared(&self) -> crate::container::Limits {
         crate::container::Limits {
             max_input_bytes: self.max_input_bytes,
@@ -115,8 +103,8 @@ pub struct IsoExpander {
 }
 
 impl IsoExpander {
-    /// Whether the path looks like a disc image by name. Extension gating only
-    /// decides whether to *look*; [`is_iso`] decides whether to believe it.
+    /// Whether the path looks like a disc image by name. [`is_iso`] makes the
+    /// real decision.
     fn has_iso_extension(path: &Path) -> bool {
         matches!(
             path.extension()
@@ -128,11 +116,8 @@ impl IsoExpander {
     }
 }
 
-/// Whether `bytes` really is an ISO 9660 image, by the `CD001` magic on a
-/// volume descriptor rather than by its name.
-///
-/// Disc images are routinely misnamed, and `.img` especially is used for half a
-/// dozen unrelated formats, so the extension is never trusted on its own.
+/// Whether `bytes` is an ISO 9660 image, by the `CD001` magic. `.img` is used
+/// by many unrelated formats, so names aren't trusted.
 pub fn is_iso(bytes: &[u8]) -> bool {
     volume_descriptors(bytes).any(|(kind, _)| kind == 1)
 }
@@ -169,10 +154,8 @@ fn le_u32(b: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
 }
 
-/// Parse one directory record from the front of `b`.
-///
-/// Returns `None` for a zero-length record, which marks the end of the records
-/// in a sector.
+/// Parse one directory record from the front of `b`. `None` for a
+/// zero-length record (end of the sector's records).
 fn parse_record(b: &[u8], ucs2: bool) -> Option<Record> {
     let len = *b.first()? as usize;
     if len < 33 || len > b.len() {
@@ -185,8 +168,7 @@ fn parse_record(b: &[u8], ucs2: bool) -> Option<Record> {
     let name_len = *b.get(32)? as usize;
     let raw = b.get(33..33 + name_len)?;
 
-    // Identifiers 0x00 and 0x01 are "." and ".." — never emitted, never
-    // followed, which is also what stops the walk climbing out of the tree.
+    // Identifiers 0x00 and 0x01 are "." and "..": never emitted or followed.
     if raw == [0x00] || raw == [0x01] {
         return Some(Record {
             len,
@@ -219,10 +201,8 @@ fn parse_record(b: &[u8], ucs2: bool) -> Option<Record> {
     })
 }
 
-/// Decode a Joliet identifier: UCS-2, big-endian, as the standard specifies.
-///
-/// Unpaired surrogates are replaced rather than rejected — a malformed name on
-/// an untrusted disc should not cost us the file's contents.
+/// Decode a Joliet identifier (UCS-2 big-endian). Unpaired surrogates are
+/// replaced, so a bad name doesn't lose the file.
 fn decode_ucs2(raw: &[u8]) -> String {
     let units: Vec<u16> = raw
         .as_chunks::<2>()
@@ -245,12 +225,11 @@ struct Walk<'a> {
     image: &'a [u8],
     /// Output accounting, shared with every other container expander.
     out: crate::container::Emitter,
-    /// Deepest directory nesting to follow — the one bound specific to a tree.
+    /// Deepest directory nesting to follow.
     max_depth: usize,
     /// Whether identifiers in this tree are Joliet UCS-2 rather than ASCII.
     ucs2: bool,
-    /// Extents already descended into, so a self-referential or cyclic image
-    /// cannot loop forever.
+    /// Extents already visited, so cyclic images can't loop.
     seen: HashSet<u32>,
 }
 
@@ -263,9 +242,8 @@ impl Walk<'_> {
             return;
         };
 
-        // Records never straddle a sector boundary: a sector is padded out with
-        // zeros once the next record won't fit, so each sector is walked from
-        // its own start.
+        // Records never straddle sectors (the rest is zero-padded), so walk
+        // each sector from its start.
         for sector in dir.chunks(SECTOR) {
             let mut off = 0usize;
             while off < sector.len() {
@@ -287,8 +265,8 @@ impl Walk<'_> {
                 if rec.is_dir {
                     self.descend(rec.extent, rec.size, &child, depth + 1);
                 } else if let Some(data) = extent_bytes(self.image, rec.extent, rec.size) {
-                    // Clamped, not skipped: an ISO member is stored uncompressed,
-                    // so a prefix of an oversize one is still readable content.
+                    // Clamped, not skipped: members are uncompressed, so a
+                    // prefix is still readable.
                     if self.out.push_clamped(&child, data.to_vec()).is_stop() {
                         return;
                     }
@@ -306,12 +284,9 @@ fn is_joliet(svd: &[u8]) -> bool {
 
 /// Expand every file in an ISO 9660 image, as `container!path/within/disc`.
 ///
-/// Prefers the **Joliet** tree when the image has one. Plain ISO 9660 folds
-/// names to uppercase 8.3, which is not merely ugly — it changes what the other
-/// scanners see. `package.json` becomes `PACKAGE.JSO`, and the supply-chain
-/// scanner, which matches on the manifest's name, walks straight past it.
-/// Joliet carries the real names, so reading it is what makes the rest of the
-/// pipeline behave the same on a disc as on a directory.
+/// Prefers the Joliet tree when present. Plain ISO 9660 folds names to
+/// uppercase 8.3 (`package.json` -> `PACKAGE.JSO`), which breaks scanners
+/// that match on file names.
 pub fn expand(image: &[u8], container: &str, limits: Limits) -> Vec<VirtualFile> {
     if image.len() > limits.max_input_bytes {
         return Vec::new();
@@ -360,8 +335,7 @@ impl FileTask for IsoExpander {
         Self::has_iso_extension(path)
     }
 
-    /// A disc image is binary by nature — reading it is exactly this task's
-    /// job, so it must not be held back from binary content.
+    /// Disc images are binary.
     fn binary_safe(&self) -> bool {
         true
     }
@@ -370,8 +344,7 @@ impl FileTask for IsoExpander {
         let Artifact::Bytes(bytes) = input else {
             anyhow::bail!("iso-expand: expected Bytes input");
         };
-        // `.img` in particular names half a dozen unrelated formats, so a
-        // name match is only permission to look at the magic.
+        // A name match only means: check the magic.
         if !is_iso(bytes) {
             return Ok(Artifact::Files(Vec::new()));
         }
@@ -391,8 +364,7 @@ mod tests {
     /// a root directory holding one file and one subdirectory, and that
     /// subdirectory holding a second file.
     ///
-    /// Hand-built rather than shelled out to `genisoimage`, so the test runs
-    /// anywhere and pins the parser against a known byte layout.
+    /// Hand-built so the test needs no `genisoimage`.
     fn build_iso() -> Vec<u8> {
         const ROOT_LBA: u32 = 20;
         const SUB_LBA: u32 = 21;
@@ -403,7 +375,7 @@ mod tests {
 
         let mut img = vec![0u8; 24 * SECTOR];
 
-        // ── primary volume descriptor at sector 16 ──
+        // primary volume descriptor at sector 16
         let pvd = VOLUME_DESCRIPTOR_START;
         img[pvd] = 1;
         img[pvd + 1..pvd + 6].copy_from_slice(MAGIC);
@@ -411,12 +383,12 @@ mod tests {
         let root = record(ROOT_LBA, SECTOR as u32, true, &[0x00]);
         img[pvd + ROOT_RECORD_OFFSET..pvd + ROOT_RECORD_OFFSET + root.len()].copy_from_slice(&root);
 
-        // ── terminator so the descriptor scan stops ──
+        // terminator so the descriptor scan stops
         let term = VOLUME_DESCRIPTOR_START + SECTOR;
         img[term] = 255;
         img[term + 1..term + 6].copy_from_slice(MAGIC);
 
-        // ── root directory ──
+        // root directory
         let mut dir = Vec::new();
         dir.extend(record(ROOT_LBA, SECTOR as u32, true, &[0x00]));
         dir.extend(record(ROOT_LBA, SECTOR as u32, true, &[0x01]));
@@ -425,7 +397,7 @@ mod tests {
         img[ROOT_LBA as usize * SECTOR..ROOT_LBA as usize * SECTOR + dir.len()]
             .copy_from_slice(&dir);
 
-        // ── subdirectory ──
+        // subdirectory
         let mut sub = Vec::new();
         sub.extend(record(SUB_LBA, SECTOR as u32, true, &[0x00]));
         sub.extend(record(ROOT_LBA, SECTOR as u32, true, &[0x01]));
@@ -437,7 +409,7 @@ mod tests {
         ));
         img[SUB_LBA as usize * SECTOR..SUB_LBA as usize * SECTOR + sub.len()].copy_from_slice(&sub);
 
-        // ── file contents ──
+        // file contents
         img[FILE_A_LBA as usize * SECTOR..FILE_A_LBA as usize * SECTOR + file_a.len()]
             .copy_from_slice(file_a);
         img[FILE_B_LBA as usize * SECTOR..FILE_B_LBA as usize * SECTOR + file_b.len()]
@@ -507,8 +479,7 @@ mod tests {
     #[test]
     fn a_cyclic_image_cannot_loop_forever() {
         let mut img = build_iso();
-        // Point the SUB directory's extent back at the root: a naive walker
-        // would recurse until the stack ran out.
+        // Point SUB's extent back at the root.
         let sub_rec = ROOT_LBA_OFFSET + 34 + 34 + (33 + 9 + 1); // ., .., KEY.ENV
         img[sub_rec + 2..sub_rec + 6].copy_from_slice(&20u32.to_le_bytes());
         let files = expand(&img, "disc.iso", Limits::default());
@@ -571,10 +542,8 @@ mod tests {
 mod real_image_tests {
     use super::*;
 
-    /// A hand-built fixture only proves the parser agrees with itself. This
-    /// runs against an image produced by `genisoimage`, when it is available,
-    /// so the parser is pinned against a real-world writer rather than my own
-    /// understanding of the spec.
+    /// Checks the parser against a real `genisoimage` image, when the tool is
+    /// available.
     #[test]
     fn parses_an_image_written_by_genisoimage() {
         let Ok(out) = std::process::Command::new("genisoimage")
@@ -594,8 +563,7 @@ mod real_image_tests {
         let files = expand(&out.stdout, "src.iso", Limits::default());
         assert!(!files.is_empty(), "no files extracted from a real image");
 
-        // The crate's own sources are on that disc; find one and check the
-        // bytes survived the round trip intact.
+        // The crate's sources are on the disc; check one round-tripped.
         let iso_rs = files
             .iter()
             .find(|f| f.path.to_ascii_lowercase().contains("iso.rs"))

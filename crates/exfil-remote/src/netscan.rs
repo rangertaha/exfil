@@ -1,19 +1,16 @@
-//! IP-range / port sweep — the [`TcpFs`](crate::TcpFs) banner grabber applied
+//! IP-range / port sweep: the [`TcpFs`](crate::TcpFs) banner grabber applied
 //! across a host range and port list.
 //!
 //! [`expand_targets`] turns a host spec (a single IP, or an IPv4 CIDR like
 //! `10.0.0.0/28`) and a port spec (`22,80,443`, ranges `8000-8010`, or the named
 //! set `common`) into a flat list of `host:port` strings. `common` takes the
-//! first `top-ports` entries of [`COMMON_PORTS`] — how many is this plugin's
-//! `top-ports` setting (published as [`PLUGIN_SCHEMA`], default 100; override
-//! with `exfil plugin config scan`). Feeding the expanded list to [`TcpFs`](crate::TcpFs) and
-//! [`scan_remote`](exfil_engine::scan_remote) means closed ports simply error
-//! (and are counted as unreachable) while open ports have their banners
-//! grabbed and scanned — a port scan with service banners, reusing the
-//! existing pipeline.
+//! first `top-ports` entries of [`COMMON_PORTS`] (setting published as
+//! [`PLUGIN_SCHEMA`], default 100, set with `exfil plugin config scan`).
+//! Closed ports error and count as unreachable; open ports have their banners
+//! grabbed and scanned.
 //!
 //! Active reconnaissance; only sweep ranges you are authorized to test. The
-//! expansion is bounded to keep an accidental `/8` from generating millions of
+//! expansion is capped so an accidental `/8` can't generate millions of
 //! targets.
 
 use std::net::Ipv4Addr;
@@ -27,18 +24,15 @@ const MAX_TARGETS: usize = 65_536;
 
 /// TCP ports worth sweeping first, most interesting first.
 ///
-/// These are IANA service assignments — facts, not authorship — ordered here by
-/// what a security scan actually wants to see: the ways in (web, remote access,
-/// file shares), then the things worth reaching once inside (databases,
-/// directories, admin and monitoring surfaces), then the long tail.
+/// IANA service assignments, ordered by what a security scan wants to see:
+/// ways in (web, remote access, file shares), then what is worth reaching once
+/// inside (databases, directories, admin and monitoring), then the long tail.
 ///
-/// Deliberately **not** a frequency ranking. An observed-frequency ordering is
-/// somebody's measurement and carries their licence with it; this ordering is
-/// our own editorial judgement about relevance, which is both licence-clean and
-/// a better fit for a tool that grabs banners rather than counting open ports.
+/// Not a frequency ranking: those are someone's measurement and carry their
+/// licence.
 pub const COMMON_PORTS: &[u16] = &[
-    // Web and web-adjacent — the most common way in, and the most likely to
-    // hand back a revealing banner.
+    // Web: the most common way in, and the most likely to return a revealing
+    // banner.
     80, 443, 8080, 8443, 8000, 8888, 8008, 8081, 8181, 8090, 3000, 5000, 9000, 4200, 4443, 7001,
     7080, 9090, 9443, 10000, 8085, 8086, 8161, 2375, 2376,
     // Remote access and management.
@@ -46,7 +40,7 @@ pub const COMMON_PORTS: &[u16] = &[
     // File transfer and sharing.
     21, 20, 445, 139, 137, 138, 2049, 111, 873, 989, 990, 115, 69, 548, 427, // Mail.
     25, 110, 143, 465, 587, 993, 995, 24, 209, 1109,
-    // Databases and caches — high value, frequently exposed by accident.
+    // Databases and caches: high value, often exposed by accident.
     3306, 5432, 1433, 1521, 1830, 27017, 27018, 27019, 6379, 11211, 9042, 7000, 7199, 5984, 8529,
     9200, 9300, 2483, 2484, 50000, 3050, 5433, 26257, // Directory, auth and identity.
     389, 636, 88, 464, 749, 3268, 3269, 1812, 1813, 1645, 1646, 49, 750,
@@ -107,10 +101,8 @@ pub const COMMON_PORTS: &[u16] = &[
 
 /// [`COMMON_PORTS`] with duplicates removed, order preserved.
 ///
-/// The grouped literal above is organised for a human reader, so the same port
-/// can legitimately appear under two headings (3389 is both remote access and
-/// well-known; 8081 is both web and CI). Sweeping a host twice on one port is
-/// wasted work and a duplicated finding, so dedupe once at startup.
+/// The grouped list repeats some ports under two headings (3389, 8081);
+/// probing a port twice wastes time and duplicates findings.
 static RANKED_PORTS: LazyLock<Vec<u16>> = LazyLock::new(|| {
     let mut seen = std::collections::HashSet::new();
     COMMON_PORTS
@@ -132,9 +124,8 @@ pub const PLUGIN_SCHEMA: PluginSchema = PluginSchema {
     }],
 };
 
-/// The first `n` ports of [`COMMON_PORTS`], deduplicated.
-/// Clamped to the list's length — asking for more than that just
-/// returns the whole list.
+/// The first `n` ports of [`COMMON_PORTS`], deduplicated, clamped to the
+/// list's length.
 pub fn top_ports(n: usize) -> Vec<u16> {
     RANKED_PORTS.iter().take(n).copied().collect()
 }
@@ -191,10 +182,8 @@ fn expand_ports(spec: &str, top_n: usize) -> Result<Vec<u16>> {
     if spec.eq_ignore_ascii_case("common") {
         let ports = top_ports(top_n);
         if ports.is_empty() {
-            // top_n == 0: same "nothing to sweep" case as an explicitly empty
-            // spec below — bail instead of silently returning zero targets,
-            // which would otherwise look identical to "swept it, found
-            // nothing" rather than "misconfigured".
+            // top_n == 0: bail like an empty spec below, so a misconfiguration
+            // doesn't look like "swept it, found nothing".
             bail!("top-ports is 0; nothing to sweep");
         }
         return Ok(ports);
@@ -308,8 +297,8 @@ mod tests {
 
     #[test]
     fn common_with_zero_top_n_errors_instead_of_sweeping_nothing() {
-        // top_n=0 must bail, not silently return zero targets — a caller
-        // can't otherwise tell "misconfigured" from "swept it, found nothing".
+        // top_n=0 must bail: zero targets would look like "swept it, found
+        // nothing".
         assert!(expand_targets("127.0.0.1", "common", 0).is_err());
     }
 
@@ -334,7 +323,7 @@ mod tests {
 
     #[test]
     fn total_size_and_empty_ports_are_rejected() {
-        // Host count is at the cap but hosts × ports exceeds it → total bail.
+        // Host count is at the cap but hosts × ports exceeds it: bail.
         assert!(expand_targets("10.1.0.0/16", "80,443", 100).is_err());
         // A ports spec that yields no ports is rejected.
         assert!(expand_targets("127.0.0.1", "", 100).is_err());

@@ -2,10 +2,10 @@
 //!
 //! OSV ranges are only meaningful under the ordering of the ecosystem they
 //! were published for: `1.0a1 < 1.0` in Python, `1.0.0-alpha < 1.0.0` in
-//! npm, `1.0.0.pre < 1.0.0` in Ruby. A wrong comparator silently turns a
-//! vulnerable version into a clean one (or the reverse), so every comparator
-//! here refuses — returns `None` — on input it does not understand, and the
-//! caller then does not match at all rather than guess.
+//! npm, `1.0.0.pre < 1.0.0` in Ruby. A wrong comparator turns a vulnerable
+//! version into a clean one (or the reverse), so every comparator here
+//! returns `None` on input it does not understand and the caller skips the
+//! match instead of guessing.
 
 use std::cmp::Ordering;
 
@@ -477,9 +477,9 @@ enum NuGetPre {
 /// A NuGet version normalized for ordering (`NuGetVersion` semantics): up to
 /// four numeric release parts (missing ones count as 0), then a prerelease
 /// label as dot-separated identifiers. Build metadata (`+sha`) carries no
-/// ordering and is dropped. Prerelease identifiers compare case-insensitively
-/// — numeric ones numerically, and a numeric identifier sorts before an
-/// alphanumeric one (the SemVer rule NuGet follows).
+/// ordering and is dropped. Prerelease identifiers compare case-insensitively,
+/// numeric ones numerically, and a numeric identifier sorts before an
+/// alphanumeric one (SemVer).
 fn nuget_of(v: &str) -> Option<([u64; 4], Vec<NuGetPre>)> {
     let v = v.trim();
     let v = v.strip_prefix(['v', 'V']).unwrap_or(v);
@@ -558,7 +558,7 @@ enum MvnItem {
 
 impl MvnItem {
     /// Maven's `isNull`: a zero integer, the release qualifier, or an empty
-    /// list — the value a shorter version is padded with, so `1 == 1.0`.
+    /// list. A shorter version is padded with it, so `1 == 1.0`.
     fn is_null(&self) -> bool {
         match self {
             MvnItem::Int(d) => d.is_empty(),

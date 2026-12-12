@@ -1,15 +1,11 @@
 //! Log parsing: recognize security-relevant events in log files by pattern.
 //!
-//! A [`LogScanner`] applies a library of named patterns (auth failures, invalid
-//! users, privilege use, accepted logins) to log lines and emits a [`Match`]
-//! per event, tagged with the event type and any captured field (user, source
-//! IP) in the snippet. It is a `Bytes → Matches` [`Scanner`](crate::Scanner),
-//! fully offline.
+//! [`LogScanner`] matches named patterns (auth failures, invalid users,
+//! privilege use, accepted logins) against log lines and emits a [`Match`]
+//! per event, with captured fields (user, source IP) in the snippet.
 //!
-//! It targets log files only — by extension (`.log`) or well-known names
-//! (`auth.log`, `secure`, `syslog`, `messages`) — so it never fires on source
-//! code or config. This is the pattern-detection core; mapping the captured
-//! fields onto a normalized event model (Splunk-CIM style) is a later step.
+//! Only log files: `.log` or well-known names (`auth.log`, `secure`,
+//! `syslog`, `messages`).
 
 use std::path::Path;
 
@@ -120,10 +116,8 @@ impl Scanner for LogScanner {
         let mut matches = Vec::new();
         for (idx, line) in text.lines().enumerate() {
             for p in &self.patterns {
-                // One finding per suspicious line: the finding is "this line is
-                // suspicious", not "this token is". Locating the match anyway is
-                // what lets the snippet be windowed around it rather than being
-                // the whole line, however long that line turns out to be.
+                // One finding per line. The match position is only used to
+                // window the snippet on long lines.
                 if let Some(m) = p.re.find(line) {
                     let col = line[..m.start()].chars().count() as u32 + 1;
                     matches.push(Match {

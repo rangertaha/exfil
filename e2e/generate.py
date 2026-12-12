@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Materialize `e2e/files/`: a scan-target tree covering the engine's edge cases.
 
-The tree is a single chain 20 folders deep — each level nests inside the one
+The tree is a single chain 20 folders deep. Each level nests inside the one
 above it and carries its own family of edge cases:
 
     files/01-secrets/02-pii/03-binary/.../20-leaf/
@@ -9,7 +9,7 @@ above it and carries its own family of edge cases:
 so a scan of `e2e/files` exercises deep recursion and every fixture family at
 once, and a scan of any intermediate level exercises the remainder.
 
-Everything here is fake — the "secrets" are syntactically valid but inert
+Everything here is fake. The "secrets" are syntactically valid but inert
 (non-existent keys, RFC 5737 documentation IPs, RFC 2606 example domains, the
 standard 4111... test card). Nothing is a real credential.
 
@@ -37,10 +37,9 @@ import warnings
 import zipfile
 from pathlib import Path
 
-# Fake credentials: the correct *shape* for each rule, none of them real keys.
-# The token literals are split so this file doesn't itself trip a credential
-# scanner (GitHub push protection blocks a literal `xoxb-`/`ghp_` prefix even in
-# an obviously synthetic fixture). The generated fixtures are byte-identical.
+# Fake credentials: the right shape for each rule, none of them real. Token
+# literals are split so GitHub push protection doesn't block this file on a
+# literal `xoxb-`/`ghp_` prefix. The generated fixtures are unaffected.
 AWS_KEY = "AKIA0123456789ABCDEF"
 GITHUB_TOKEN = "ghp_" + "0123456789abcdefghijklmnopqrstuvwxyzAB"
 SLACK_TOKEN = "xoxb" + "-0123456789-0123456789-abcdefghijklmnop"
@@ -135,7 +134,7 @@ def level_01_secrets(d: Path) -> None:
 
 
 def level_02_pii(d: Path) -> None:
-    """PII detectors: email, SSN, credit card, phone, IBAN — with negatives."""
+    """PII detectors: email, SSN, credit card, phone, IBAN, with negatives."""
     write(d / "email.txt", "contact: alice@example.com, bob@example.org\n")
     write(d / "ssn.txt", "SSN: 123-45-6789\n")
     # 4111111111111111 passes Luhn; 4111111111111112 does not.
@@ -450,8 +449,7 @@ def level_12_permissions(d: Path) -> None:
         noexec.chmod(0o000)
     except OSError:
         pass
-    # A FIFO: not a regular file, so it must be skipped rather than read — a
-    # read would block forever.
+    # A FIFO must be skipped: reading it would block forever.
     fifo = d / "a-fifo"
     if not fifo.exists():
         try:
@@ -504,9 +502,8 @@ def level_15_nested_containers(d: Path) -> None:
     secret = SECRET_LINE.encode()
     inner = zip_bytes({"secret.txt": secret})
     write(d / "nested-2.zip", zip_bytes({"inner.zip": inner}))
-    # MAX_EXPAND_DEPTH is 8. These two straddle it: the payload in nested-6 is
-    # inside the cap and must be found, the one in nested-12 is past it and
-    # must not be — which is the cap working, not a miss.
+    # MAX_EXPAND_DEPTH is 8. The payload in nested-6 must be found; the one
+    # in nested-12 is past the cap and must not be.
     for wraps in (6, 12):
         deep = zip_bytes({"payload.txt": secret})
         for i in range(wraps):
@@ -546,15 +543,13 @@ def level_16_limits(d: Path, large_mb: int) -> None:
     # expander's per-entry and total caps.
     write(d / "compression-ratio.zip", zip_bytes({"zeros.bin": b"\x00" * (50 * 1024 * 1024)}))
     # A sparse file: large apparent size, few allocated blocks. Its head is all
-    # NULs, so it also reads as binary — the secret at the end must NOT be
-    # found, because the text scanners never see binary content.
+    # NULs, so it reads as binary and the secret at the end must NOT be found.
     with open(d / "sparse.bin", "wb") as fh:
         fh.seek(8 * 1024 * 1024)
         fh.write(SECRET_LINE.encode())
     # Just over MAX_SCAN_BYTES (512 MiB), with the secret at the end. Sparse,
-    # so it costs ~4 KiB of disk. The engine must record and hash it but skip
-    # content scanning, so this secret is the one that must NOT be found —
-    # finding it means the cap is not being applied.
+    # so ~4 KiB on disk. The engine records and hashes it but must not scan
+    # the content, so this secret must NOT be found.
     over_cap = 512 * 1024 * 1024 + 1024
     with open(d / "over-scan-cap.bin", "wb") as fh:
         fh.truncate(over_cap)
@@ -566,7 +561,7 @@ def level_17_network(d: Path) -> None:
     """Network indicators: IPs, domains, and URLs for the IOC scanners.
 
     Addresses are RFC 5737/3849 documentation ranges and RFC 2606 example
-    domains — never routable, never a real host.
+    domains, never routable, never a real host.
     """
     write(d / "ipv4.txt", "peers: 192.0.2.1, 198.51.100.7, 203.0.113.42\n")
     write(d / "ipv6.txt", "peer: 2001:db8::1 and 2001:db8:85a3::8a2e:370:7334\n")

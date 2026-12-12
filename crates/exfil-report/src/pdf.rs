@@ -1,23 +1,14 @@
 //! PDF report rendering.
 //!
-//! A paginated, monospaced-layout report: a summary, the per-severity tally,
-//! the directory hotspots, then the findings worst-first. It exists for the
-//! case the other formats do not serve — handing a scan's result to someone
-//! who will read it rather than parse it, in a file that looks the same
-//! everywhere it is opened.
+//! A paginated report: summary, per-severity tally, directory hotspots, then
+//! findings worst-first. For handing results to someone who reads rather than
+//! parses them.
 //!
-//! Text is set in the base-14 `Helvetica`, which every PDF reader is required
-//! to have. That is what keeps the output a few kilobytes instead of a few
-//! hundred: no font is embedded, so no glyph data travels with the file, and
-//! no font file has to be found at build time.
+//! Text uses base-14 `Helvetica`, which every PDF reader must have, so no font
+//! is embedded and the file stays a few kilobytes.
 //!
-//! # Rust notes
-//!
-//! `printpdf` models a page as a flat `Vec<Op>` — a list of PDF operators —
-//! rather than as a document tree. So the layout here is explicit: track a `y`
-//! cursor down the page, and start a new page when it runs out. That is more
-//! code than a layout engine would need, but it is all in one place and it
-//! never surprises.
+//! `printpdf` models a page as a flat `Vec<Op>`, so layout is manual: track a
+//! `y` cursor down the page and start a new page when it runs out.
 
 use exfil_core::Severity;
 use printpdf::{
@@ -27,7 +18,7 @@ use printpdf::{
 
 use crate::{fit, Analysis, HOTSPOT_LIMIT};
 
-/// A4, the size the rest of the world prints on.
+/// A4.
 const PAGE_W: f32 = 210.0;
 const PAGE_H: f32 = 297.0;
 /// Margins, and where the text starts and stops.
@@ -40,12 +31,11 @@ const BODY_PT: f32 = 9.0;
 const HEAD_PT: f32 = 16.0;
 
 /// Characters that fit on one body line at [`BODY_PT`]. Helvetica is
-/// proportional, so this is an approximation chosen to be safe for the
-/// widest realistic content rather than exact.
+/// proportional, so this is a safe approximation for wide content.
 const COLS: usize = 96;
 
-/// Severity colours, matching the terminal's meaning: red for the worst,
-/// cooling to grey for unrated.
+/// Severity colours, matching the terminal: red for the worst, down to grey
+/// for unrated.
 fn severity_rgb(sev: Option<Severity>) -> (f32, f32, f32) {
     match sev {
         Some(Severity::Critical) => (0.70, 0.05, 0.05),
@@ -68,11 +58,9 @@ fn rgb(r: f32, g: f32, b: f32) -> Color {
 
 /// Render `s` in the single-byte encoding the base-14 fonts use.
 ///
-/// The characters this tool actually emits above U+00FF are the ellipsis `fit`
-/// uses to mark an elision and the bullet the PII masks use, and both *carry
-/// meaning* — dropping them makes a truncated value look whole. They get ASCII
-/// stand-ins; anything else unrepresentable becomes `?`, which at least shows
-/// that something was there.
+/// The ellipsis `fit` uses for elision and the bullet in PII masks get ASCII
+/// stand-ins, since dropping them makes a truncated value look whole. Anything
+/// else outside Latin-1 becomes `?`.
 fn latin1(s: &str) -> String {
     s.chars()
         .map(|c| match c {
@@ -118,12 +106,9 @@ impl Writer {
             Op::SetFillColor {
                 col: rgb(col.0, col.1, col.2),
             },
-            // PDF strings are not UTF-8 and the base-14 fonts are single-byte
-            // encoded, so anything outside Latin-1 cannot be represented.
-            // Transliterate rather than drop: silently deleting the `…` that
-            // `fit` inserts turns a truncated path into one that reads as
-            // complete, which is worse than either the right glyph or an
-            // obviously wrong one.
+            // PDF strings aren't UTF-8 and the base-14 fonts are single-byte, so
+            // transliterate anything outside Latin-1. Dropping the `…` from `fit`
+            // would make a truncated path look complete.
             Op::ShowText {
                 items: vec![TextItem::Text(latin1(text))],
             },
@@ -223,8 +208,7 @@ fn layout(a: &Analysis) -> Vec<PdfPage> {
         w.body("    none");
     }
     for m in &a.findings {
-        // Reuse the terminal layout: the same elision rules, at the width a
-        // page holds. One layout decision, two media.
+        // Same elision rules as the terminal, at the width a page holds.
         w.line(
             &format!("    {}", fit::fitted_line(m, COLS)),
             BODY_PT,
@@ -294,7 +278,7 @@ mod tests {
     #[test]
     fn non_latin1_characters_are_dropped_not_mangled() {
         // Base-14 fonts are single-byte encoded; a snippet from a UTF-8 source
-        // file can carry anything. Better absent than wrong.
+        // file can carry anything.
         let mut m = hit("pii-email", Severity::Medium);
         m.snippet = Snippet::verbatim("住所 café");
         let a = Analysis {
@@ -310,8 +294,8 @@ mod tests {
 mod dump {
     use super::*;
     use exfil_core::{Match, Snippet};
-    /// Not a test of behaviour — a hook to eyeball a real file when changing
-    /// the layout. Ignored so it never runs in CI.
+    /// Not a behaviour test: writes a real file to eyeball when changing the
+    /// layout. Ignored so it never runs in CI.
     #[test]
     #[ignore]
     fn write_a_sample_pdf() {

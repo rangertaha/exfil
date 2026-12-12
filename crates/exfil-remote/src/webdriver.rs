@@ -1,15 +1,12 @@
-//! WebDriver-rendered crawling as a [`RemoteFs`] source — for dynamic sites.
+//! WebDriver-rendered crawling as a [`RemoteFs`] source, for dynamic sites.
 //!
 //! Where [`WebFs`](crate::web::WebFs) fetches raw HTTP, [`WebDriverFs`] drives a
-//! real headless browser over the WebDriver protocol (geckodriver/chromedriver),
-//! so JavaScript-rendered, single-page, and dynamically-loaded sites are
-//! traversed as a browser sees them — content a plain HTTP crawl never observes.
-//! Each rendered page's post-JavaScript HTML flows through the normal pipeline.
+//! headless browser over WebDriver (geckodriver/chromedriver) and scans each
+//! page's post-JavaScript HTML.
 //!
-//! exfil connects to an already-running WebDriver server (its URL is a
-//! parameter); it does not launch or manage the browser process. Crawling is
-//! bounded (page/depth caps, same host) and best-effort, like `WebFs`. Online —
-//! only crawl sites you are authorized to.
+//! exfil connects to an already-running WebDriver server; it does not launch
+//! the browser. Crawling is bounded (page/depth caps, same host) and
+//! best-effort, like `WebFs`. Online: only crawl sites you are authorized to.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -159,7 +156,7 @@ fn install_crypto_provider() {
     });
 }
 
-/// Capabilities requesting headless Firefox *and* Chrome; a driver ignores the
+/// Capabilities requesting headless Firefox and Chrome; a driver ignores the
 /// options block for the browser it doesn't run.
 fn headless_caps() -> Map<String, Value> {
     let mut caps = Map::new();
@@ -263,7 +260,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_error_when_no_driver() {
-        // No WebDriver server on this port → a clear connection error, not a hang.
+        // No WebDriver server on this port: a clear connection error, not a hang.
         let err = WebDriverFs::crawl("http://127.0.0.1:5999", "http://x.test/", 1, 0)
             .await
             .unwrap_err();

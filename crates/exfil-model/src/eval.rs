@@ -1,30 +1,19 @@
-//! Does the model actually help? Recall-at-budget, measured out of sample.
+//! Recall-at-budget, measured out of sample.
 //!
-//! Ranked scanning makes one claim: *at N% of the work, you recover far more
-//! than N% of the findings*. That claim is cheap to check and easy to fool
-//! yourself about, so this module measures it honestly:
+//! Ranked scanning claims that at N% of the work you recover more than N% of
+//! the findings. This checks it:
 //!
-//! - **Out of sample.** Paths are split into train and test. Scoring the paths
-//!   a model was fitted on flatters it — the model has already seen those
-//!   labels, and the number you get back is a memorisation score, not a
-//!   prediction one.
-//! - **Against a real baseline.** "Better than random" is a low bar. The bar
-//!   that matters is a *frequency prior over the parent directory* — thirty
-//!   lines, no sequence modelling, and it captures a surprising amount. If the
-//!   HMM doesn't clearly beat it, the sequence modelling isn't paying for
-//!   itself and should go.
-//! - **Against random.** At budget *b*, blind selection recovers *b* of the
-//!   findings. That is the floor; anything at or below it means the model is
-//!   contributing nothing.
+//! - Out of sample: paths are split into train and test. Scoring training
+//!   paths measures memorisation, not prediction.
+//! - Against a parent-directory frequency prior. If the HMM doesn't clearly
+//!   beat it, the sequence model isn't worth keeping.
+//! - Against random: at budget *b*, blind selection recovers *b* of the
+//!   findings.
 //!
-//! No new scanning is needed. Every full scan already in the graph is a
-//! labelled corpus.
+//! Every full scan already in the graph is a labelled corpus.
 //!
-//! # Rust notes
-//!
-//! The train/test split is by a deterministic hash of the path, not an RNG.
-//! Re-running an evaluation must give the same answer, otherwise you cannot
-//! tell a real improvement from a lucky split.
+//! The split uses a deterministic hash of the path, not an RNG, so re-runs
+//! give the same answer.
 
 use serde::{Deserialize, Serialize};
 
@@ -42,7 +31,7 @@ pub struct Point {
     pub model: f64,
     /// Fraction recovered by a parent-directory frequency prior.
     pub baseline: f64,
-    /// Fraction a blind selection would recover — equal to `budget`.
+    /// Fraction a blind selection would recover (equal to `budget`).
     pub random: f64,
 }
 
@@ -79,8 +68,7 @@ pub struct Report {
 }
 
 impl Report {
-    /// Whether the model beat the directory baseline at most budgets — the
-    /// question the whole module exists to answer.
+    /// Whether the model beat the directory baseline at most budgets.
     pub fn beats_baseline(&self) -> bool {
         let wins = self
             .points
@@ -90,8 +78,7 @@ impl Report {
         wins * 2 > self.points.len()
     }
 
-    /// Whether the probabilities are trustworthy enough to be read as
-    /// probabilities rather than merely as a ranking.
+    /// Whether the scores can be read as probabilities, not just a ranking.
     pub fn is_calibrated(&self) -> bool {
         self.ece <= 0.15
     }
@@ -121,11 +108,10 @@ fn brier(preds: &[(f64, bool)]) -> f64 {
 }
 
 /// Expected calibration error over ten equal-width probability bins: the
-/// average gap between what the model claimed and what actually happened.
+/// average gap between predicted and observed frequency.
 ///
-/// This is the number that decides whether "0.7" may be read as "about seven in
-/// ten". A model can rank perfectly and still be badly calibrated — the two are
-/// different properties, and only this one licenses acting on the value.
+/// Ranking and calibration are separate: a model can rank perfectly and still
+/// be badly calibrated. Only this decides whether "0.7" means seven in ten.
 fn expected_calibration_error(preds: &[(f64, bool)]) -> f64 {
     if preds.is_empty() {
         return 0.0;
@@ -146,11 +132,8 @@ fn expected_calibration_error(preds: &[(f64, bool)]) -> f64 {
         .sum()
 }
 
-/// Deterministically assign a path to the test set.
-///
-/// A hash rather than an RNG so the same corpus always splits the same way:
-/// re-running an evaluation has to give the same answer, or a lucky split is
-/// indistinguishable from a real improvement.
+/// Deterministically assign a path to the test set. A hash, not an RNG, so
+/// the same corpus always splits the same way.
 fn in_test(path: &str, holdout: f64) -> bool {
     let mut h: u64 = 1469598103934665603;
     for b in path.as_bytes() {
@@ -175,9 +158,8 @@ fn recall_at(ranked: &[(f64, bool)], budget: f64, positives: usize) -> f64 {
 /// Fit on part of `samples` and measure recall-at-budget on the rest.
 ///
 /// `holdout` is the fraction reserved for measurement (0.3 is a reasonable
-/// default). Returns `None` when the split leaves either side unusable — with
-/// no test positives there is nothing to recover, and a recall of "0%" would
-/// be an artefact of the corpus rather than a fact about the model.
+/// default). `None` when either side of the split is unusable, e.g. no test
+/// positives to recover.
 pub fn evaluate(samples: &[(String, bool)], cfg: &TrainConfig, holdout: f64) -> Option<Report> {
     let holdout = holdout.clamp(0.05, 0.95);
     let (test, train_set): (Vec<_>, Vec<_>) = samples
@@ -195,16 +177,14 @@ pub fn evaluate(samples: &[(String, bool)], cfg: &TrainConfig, holdout: f64) -> 
         return None;
     }
 
-    // Both contenders are just `PathScorer`s, so the harness compares
-    // implementations rather than one implementation against a rival wired in
-    // by hand. A third scorer joins by being passed here.
+    // Both are `PathScorer`s; another scorer can be compared by passing it here.
     let model = train(&train_set, cfg);
     let prior = DirPrior::fit(&train_set);
 
     let rank = |scorer: &dyn PathScorer| -> Vec<(f64, bool)> {
         let mut v: Vec<(f64, bool)> = test.iter().map(|(p, f)| (scorer.score(p), *f)).collect();
-        // Descending by score; ties by label-independent order so a tie can
-        // never be silently resolved in the model's favour.
+        // Descending by score; ties keep a label-independent order so they can't
+        // be resolved in the model's favour.
         v.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         v
     };
@@ -280,8 +260,8 @@ mod tests {
         }
     }
 
-    /// The point of the baseline: a corpus where the parent directory alone
-    /// explains everything should NOT show the sequence model winning big.
+    /// When the parent directory alone explains everything, the sequence model
+    /// should not win big.
     #[test]
     fn a_directory_only_corpus_is_matched_by_the_baseline() {
         let r = evaluate(&learnable(80), &TrainConfig::default(), 0.3).unwrap();
@@ -319,14 +299,12 @@ mod tests {
         let r = evaluate(&s, &TrainConfig::default(), 0.3).unwrap();
         let share = r.test as f64 / (r.train + r.test) as f64;
         assert!((0.2..0.4).contains(&share), "held out {share:.2}");
-        // Train and test partition the corpus exactly — no path in both, none lost.
+        // Train and test partition the corpus exactly.
         assert_eq!(r.train + r.test, s.len());
     }
-    /// The case the sequence model exists for: the *same* directory name means
-    /// different things in different contexts. `config` under a deployment tree
-    /// holds live credentials; `config` under a cache does not. A prior keyed
-    /// on the parent directory alone cannot tell them apart; conditioning on
-    /// what came before can.
+    /// The same directory name means different things in different contexts:
+    /// `config` under a deployment tree holds live credentials, under a cache it
+    /// doesn't. Only the prefix tells them apart.
     #[test]
     fn context_dependent_corpus_is_where_the_sequence_model_wins() {
         let mut s = Vec::new();
@@ -363,8 +341,7 @@ mod tests {
             "{r:?}"
         );
         assert!(r.ece.is_finite() && (0.0..=1.0).contains(&r.ece), "{r:?}");
-        // Always guessing the base rate scores ~0.25 on Brier; a model that has
-        // learned the corpus should do better than that.
+        // Always guessing the base rate scores ~0.25 on Brier.
         assert!(
             r.brier < 0.25,
             "brier {:.3} is no better than guessing",
@@ -372,9 +349,8 @@ mod tests {
         );
     }
 
-    /// Calibration must not reorder anything: a logistic with a positive slope
-    /// is monotonic, so recall-at-budget is unchanged by it. If this ever
-    /// fails, calibration has started costing ranking quality.
+    /// Calibration must not reorder anything: a logistic with a positive slope is
+    /// monotonic, so recall-at-budget is unchanged.
     #[test]
     fn calibration_preserves_the_ranking() {
         let samples = learnable(80);
