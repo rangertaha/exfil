@@ -15,6 +15,7 @@ pub mod plan;
 pub mod run;
 pub mod sbom;
 pub mod setup;
+pub mod snapshot;
 pub mod suppress;
 
 pub use plan::{Budget, ScanPlan, WalkPolicy, DEFAULT_SKIP_DIRS};

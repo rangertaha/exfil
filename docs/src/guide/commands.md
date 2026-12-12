@@ -199,7 +199,7 @@ domains are the `normalize`, `enrich`, `check_dns` and `check_whois` tools over
 |---|---|
 | `exfil init` | Install exfil's published, signed datasets (OSV, CWE, CISA KEV, FIRST EPSS) |
 | `exfil sources` | List the available dataset source plugins |
-| `exfil dataset` | Manage catalog datasets (`list` default; `add`/`get`/`remove`/`update`) |
+| `exfil dataset` | Manage catalog datasets (`list` default; `add`/`get`/`remove`/`update`/`snapshot`/`restore`) |
 
 ### `exfil init`: published datasets
 
@@ -272,6 +272,22 @@ the rest still run, so a feed being down only costs you that dataset.
 
 Feed management is still an MCP tool set (`feeds`, `feed_add`, `feed_rm`,
 `pull`).
+
+### Pinning the data
+
+Datasets change every day, so the same scan a week later can give different
+results. Save the catalog as it is now, and rerun against that copy later:
+
+```sh
+exfil dataset snapshot pin-2026-12.tar.gz      # rules, OSV, KEV and EPSS
+exfil dataset restore pin-2026-12.tar.gz       # unpacks into ./pin-2026-12
+exfil --catalog pin-2026-12 scan .
+```
+
+The snapshot carries a `snapshot.json` with the exfil version, the ruleset
+fingerprint and each dataset's version. A scan against it records the same
+ruleset fingerprint in its report, so you can tell two runs used the same
+data. `restore` only writes into an empty directory.
 
 ## Plugin settings {#plugin-settings}
 

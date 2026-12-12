@@ -128,6 +128,11 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = ColorWhen::Auto, global = true)]
     color: ColorWhen,
 
+    /// Use this catalog directory instead of the default, e.g. one
+    /// `exfil dataset restore` unpacked (same as `$EXFIL_CATALOG_DIR`).
+    #[arg(long, global = true, value_name = "DIR")]
+    catalog: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -551,6 +556,20 @@ enum DatasetCmd {
         /// Where to write the private key (must not exist).
         private_key_file: std::path::PathBuf,
     },
+    /// Save the catalog (rules, OSV, KEV, EPSS) to a `.tar.gz`, so a scan
+    /// can be rerun later against the same data.
+    Snapshot {
+        /// The file to write.
+        out: std::path::PathBuf,
+    },
+    /// Unpack a snapshot into a new catalog directory. Scan against it with
+    /// `exfil --catalog <dir> scan`.
+    Restore {
+        /// The snapshot file.
+        file: std::path::PathBuf,
+        /// Where to unpack it (default: beside the file, named after it).
+        dir: Option<std::path::PathBuf>,
+    },
     /// Delete the cache of container image layers that `image://` scans
     /// pulled, and print how much space that freed.
     PruneImages,
@@ -559,10 +578,20 @@ enum DatasetCmd {
     PruneBrowser,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     quiet_on_broken_pipe();
     let cli = Cli::parse();
+    // Set before the runtime starts any threads that read the environment.
+    if let Some(dir) = &cli.catalog {
+        std::env::set_var("EXFIL_CATALOG_DIR", dir);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> Result<()> {
     progress::set_color_choice(match cli.color {
         ColorWhen::Auto => progress::ColorChoice::Auto,
         ColorWhen::Always => progress::ColorChoice::Always,
@@ -1436,6 +1465,19 @@ async fn cmd_datasets(config: Option<&std::path::Path>, action: Option<DatasetCm
         );
         return Ok(());
     }
+    if let Some(DatasetCmd::Restore { file, dir }) = &action {
+        let dir = dir
+            .clone()
+            .unwrap_or_else(|| exfil_engine::snapshot::default_restore_dir(file));
+        let snap = exfil_engine::snapshot::restore(file, &dir)?;
+        print_snapshot(&snap);
+        println!("restored into {}", dir.display());
+        println!(
+            "scan against it with: exfil --catalog {} scan",
+            dir.display()
+        );
+        return Ok(());
+    }
     let catalog = open_catalog(config).await?;
 
     match action.unwrap_or(DatasetCmd::List) {
@@ -1505,7 +1547,16 @@ async fn cmd_datasets(config: Option<&std::path::Path>, action: Option<DatasetCm
                 exfil_source::published::manifest_name()
             );
         }
-        DatasetCmd::Keygen { .. } | DatasetCmd::PruneImages | DatasetCmd::PruneBrowser => {
+        DatasetCmd::Snapshot { out } => {
+            let dir = exfil_config::catalog_dir()?;
+            let snap = exfil_engine::snapshot::write(&catalog, &dir, config, &out).await?;
+            print_snapshot(&snap);
+            println!("wrote {}", out.display());
+        }
+        DatasetCmd::Keygen { .. }
+        | DatasetCmd::Restore { .. }
+        | DatasetCmd::PruneImages
+        | DatasetCmd::PruneBrowser => {
             unreachable!("handled before the catalog opens")
         }
     }
@@ -1519,6 +1570,17 @@ async fn cmd_datasets(config: Option<&std::path::Path>, action: Option<DatasetCm
 ///
 /// A failed fetch is reported and the rest continue; the command still exits
 /// zero. A target that matches nothing is an error.
+/// What a snapshot holds, one line per dataset.
+fn print_snapshot(snap: &exfil_engine::snapshot::Snapshot) {
+    println!(
+        "snapshot from exfil {}, taken {}, ruleset {}",
+        snap.exfil, snap.created, snap.ruleset
+    );
+    for d in &snap.datasets {
+        println!("  {:<20} {:<12} {} records", d.name, d.version, d.records);
+    }
+}
+
 async fn cmd_datasets_update(
     config: Option<&std::path::Path>,
     catalog: &exfil_store::Store,

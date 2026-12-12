@@ -11,7 +11,7 @@ big into a GitHub issue.
 - [ ] Grow the corpus: more languages, IaC, images, and real-world false
       positives as they're reported
 - [x] Record the dataset versions and OSV snapshot in every report
-- [ ] Pin a dataset snapshot so a scan can be rerun against the same data
+- [x] Pin a dataset snapshot so a scan can be rerun against the same data
 - [ ] Signed releases: cosign signatures, SLSA provenance and an SBOM per release
 - [ ] Signed, published datasets so `exfil dataset update` works without
       `--from-source`

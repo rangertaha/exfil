@@ -605,6 +605,19 @@ impl Store {
         &self.db
     }
 
+    /// Write a consistent copy of the database to `dest`, which must not
+    /// exist. A file copy could catch a write half done or miss the WAL.
+    pub async fn copy_to(&self, dest: &Path) -> Result<()> {
+        exec(
+            &self.db,
+            "VACUUM INTO ?",
+            vec![Value::from(dest.to_string_lossy().into_owned())],
+        )
+        .await
+        .with_context(|| format!("copy the database to {}", dest.display()))?;
+        Ok(())
+    }
+
     /// First column of the first row as an integer. For tests.
     #[doc(hidden)]
     pub async fn sql_count(&self, sql: &str, args: &[&str]) -> Result<i64> {

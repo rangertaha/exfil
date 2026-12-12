@@ -86,6 +86,11 @@ and this project adheres to
   (when `helm` is on `PATH`) and checked as the Kubernetes manifests they
   produce. Without `helm`, a chart is reported as unchecked.
 
+- `exfil dataset snapshot <file>` saves the catalog (rules, OSV, KEV, EPSS)
+  to a `.tar.gz` with a manifest, and `exfil dataset restore <file> [dir]`
+  unpacks it. The global `--catalog <dir>` flag scans against it, so a scan
+  can be rerun on the same data.
+
 ### Changed
 
 - Scans write results to the store 256 files per transaction instead of

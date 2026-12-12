@@ -42,7 +42,7 @@ pub struct Provenance {
 }
 
 /// One downloaded dataset as it was when the report was rendered.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DatasetVersion {
     /// `osv:npm`, `kev`, `epss`, …
     pub name: String,
