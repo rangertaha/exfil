@@ -147,13 +147,15 @@ impl Browser for Client {
     }
 }
 
-/// Install the `ring` rustls crypto provider once. The dependency tree carries
-/// both `ring` and `aws-lc-rs`, so rustls can't pick a default on its own;
-/// choosing one explicitly avoids a runtime panic when the TLS stack starts.
+/// Install the `aws-lc-rs` rustls crypto provider once. The dependency tree
+/// carries both `ring` and `aws-lc-rs`, so rustls can't pick a default on its
+/// own; choosing one explicitly avoids a runtime panic when the TLS stack
+/// starts. (rustls deprecated its `ring` provider: it has no post-quantum key
+/// exchange.)
 fn install_crypto_provider() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 

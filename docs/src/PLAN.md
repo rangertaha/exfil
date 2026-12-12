@@ -475,9 +475,8 @@ tsd-cirro-signalr) drove the first of these:
   - two concurrent pulls of one image write the same `.part` file.
 - **Major dependency upgrades** — ✅ `zip` 2 → 9.9, `surrealdb` 2 → 4.1, and
   `yara-x` 1.19 → 1.25 (which drops the vulnerable transitive zip 8). RustSec
-  advisories went from 55 to 13; the rest are in unrelated dependencies (see
-  **Zero out exfil's own advisories** under Professionalization). The
-  semver-compatible updates are still on `chore/deps`, not yet pushed.
+  advisories went from 55 to 13, and the follow-up cleared the rest (see
+  **Zero out exfil's own advisories** under Professionalization).
 
 ### Detection content & reporting
 
@@ -524,21 +523,20 @@ priority order:
 
 ### Trust in the tool itself (highest priority)
 
-- **Zero out exfil's own advisories** — a vulnerability scanner must not ship
-  with known-vulnerable dependencies, so this stays release-blocking until it
-  reaches zero. ✅ Major step done: `zip` 2→9.9, `surrealdb` 2→4.1 and `yara-x`
-  1.19→1.25 took RustSec advisories from **55 to 13**, and zip is fully
-  cleared. The remaining 13 are in other dependencies: the rustls TLS family
-  (`rustls`, `rustls-webpki`, `webpki-roots`, also reachable through
-  surrealdb's ws/http protocols), `cookie` (via `webdriver`/`fantoccini`),
-  `curve25519-dalek` (via `ed25519-dalek`), `libsqlite3-sys` (via `rusqlite`),
-  `ruzstd`, `crypto-bigint`, `rustix`, and `rsa` (RUSTSEC-2023-0071, which has
-  no upstream fix). Most should clear with semver-compatible bumps (the pending
-  `chore/deps` updates); `rsa` needs an upstream fix or its dependent removed.
-- **`cargo-deny` in CI** — ✅ added (`deny.toml` + a CI job): licenses, banned/
-  duplicate crates, and source registries are **enforced** (green today); the
-  RustSec advisory check runs **informational** for now (13 remaining, down from
-  55) and flips to **blocking** once the advisory debt above is cleared.
+- **Zero out exfil's own advisories** — ✅ done: zero RustSec advisories, and
+  the CI advisory check is **blocking**, so a new advisory fails the build.
+  `zip` 2→9.9, `surrealdb` 2→4.1 and `yara-x` 1.19→1.25 took them from 55 to
+  13; `rusqlite` 0.44, `ruzstd` 0.9, `ed25519-dalek` 3 and semver-compatible
+  updates (rustls family, `rustix`, `cookie`, `fantoccini`) cleared the rest.
+  `deny.toml` checks the five release targets only; three advisories
+  (`rsa`, `crypto-bigint`, `curve25519-dalek` 4) were in crates SurrealDB
+  builds only for WebAssembly. One is ignored with its reason: `cookie` 0.16
+  (via `webdriver`, latest) is built without the `private` feature its
+  advisory is about. Drop that ignore when `webdriver` moves to cookie 0.18.
+- **`cargo-deny` in CI** — ✅ added (`deny.toml` + a CI job) and fully
+  enforced: licenses, banned/duplicate crates, source registries and RustSec
+  advisories. An advisory that does not affect exfil is ignored in `deny.toml`
+  with the reason, never by skipping the check.
 - **SurrealDB BUSL-1.1 license** — `cargo-deny` surfaced that SurrealDB (now
   4.x, which ships as 27 sub-crates) is under the **Business Source License
   1.1**: source-available, not an OSI/FSF licence. That is a genuine

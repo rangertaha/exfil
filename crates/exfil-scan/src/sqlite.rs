@@ -209,7 +209,7 @@ fn flatten_table(conn: &Connection, table: &str, limits: &Limits) -> rusqlite::R
     // characters, including `"`.
     let quoted = table.replace('"', "\"\"");
     let mut stmt = conn.prepare(&format!("SELECT * FROM \"{quoted}\""))?;
-    let columns: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
+    let columns: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
 
     let mut out = String::new();
     let mut rows = stmt.query([])?;

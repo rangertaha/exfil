@@ -4,13 +4,33 @@
 
 [graph]
 all-features = true
+# Check the dependency graph exfil actually ships: the release targets in
+# .github/workflows/release.yml. Without this cargo-deny also counts crates only
+# built for other platforms, e.g. surrealdb's WebAssembly-only JWT backend
+# (jsonwebtoken's `rust_crypto` -> rsa 0.9, crypto-bigint 0.5,
+# curve25519-dalek 4), which no exfil binary compiles.
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+]
 
 [advisories]
 version = 2
-# RustSec advisory DB (the default source). In CI the advisory check runs
-# informationally until exfil's own advisory debt (the dependency upgrades in
-# PLAN.md) is cleared, after which it becomes a blocking gate.
+# RustSec advisory DB (the default source). A blocking gate in CI: a new
+# advisory fails the build until the dependency is upgraded or, when exfil is
+# provably unaffected, it is listed below with the reason.
 yanked = "warn"
+ignore = [
+  # cookie 0.16 (via fantoccini -> webdriver 0.54, the latest) repeats private
+  # cookie nonces after fork(). Only `PrivateJar` is affected, which needs the
+  # `private` feature; webdriver builds cookie 0.16 with default-features = false
+  # and nothing enables it, so the affected code is not compiled. Drop this when
+  # webdriver moves to cookie >= 0.18.2.
+  { id = "RUSTSEC-2026-0594", reason = "cookie 0.16 is built without the `private` feature; PrivateJar is not compiled" },
+]
 
 [licenses]
 version = 2
