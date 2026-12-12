@@ -2257,8 +2257,14 @@ mod tests {
         }
         let (small, d1) = filled_store("grow-small", 20, 5).await;
         let (big, d2) = filled_store("grow-big", 400, 5).await;
-        let a = per_clear(&small, 20).await;
-        let b = per_clear(&big, 20).await;
+        // Best of several rounds: one slow moment on a shared CI runner
+        // shouldn't read as the store getting slower. Real quadratic
+        // growth would be about 20x here, far past the bound.
+        let (mut a, mut b) = (std::time::Duration::MAX, std::time::Duration::MAX);
+        for _ in 0..5 {
+            a = a.min(per_clear(&small, 20).await);
+            b = b.min(per_clear(&big, 20).await);
+        }
         assert!(
             b < a * 5,
             "small store {a:?}/clear, 20x bigger store {b:?}/clear"

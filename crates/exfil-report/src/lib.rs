@@ -1121,7 +1121,7 @@ mod tests {
 
     #[test]
     fn rule_links_point_at_sections_that_exist() {
-        let page = include_str!("../../../docs/src/guide/rules.md");
+        let page = include_str!("../../../docs/src/guide/rules.md").replace("\r\n", "\n");
         let has = |anchor: &str| {
             page.contains(&format!("### {anchor}\n")) || page.contains(&format!("{{#{anchor}}}"))
         };
