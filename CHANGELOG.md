@@ -149,6 +149,9 @@ and this project adheres to
 - `--every` with a huge value overflowed. Purl versions keep `:` (dpkg
   epochs) unencoded, as the purl spec says.
 - Breach-corpus findings carried the email address in the clear.
+- Clearing a file's findings read every finding edge in the store, so
+  scans slowed down as the store grew. The `dst` edge index now covers
+  `src`, and SQLite uses it.
 
 ### Removed
 

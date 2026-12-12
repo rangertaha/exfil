@@ -140,7 +140,10 @@ const RECORD_TABLES: &[&str] = &[
 /// Indexes and the edge cleanup trigger. Safe to run on every open.
 const SCHEMA_EXTRA: &str = r#"
 CREATE INDEX IF NOT EXISTS edge_src ON edge(src);
-CREATE INDEX IF NOT EXISTS edge_dst ON edge(dst, rel);
+-- Covering, so lookups by dst and rel use it. Without `src` in it SQLite
+-- picks the primary key on `rel` alone and reads every edge of that kind.
+DROP INDEX IF EXISTS edge_dst;
+CREATE INDEX IF NOT EXISTS edge_dst_rel ON edge(dst, rel, src);
 CREATE INDEX IF NOT EXISTS file_abs ON record(tb, json_extract(data, '$.abs'));
 CREATE INDEX IF NOT EXISTS finding_rule ON record(tb, json_extract(data, '$.rule'));
 CREATE INDEX IF NOT EXISTS finding_cwe ON record(tb, json_extract(data, '$.cwe'));
