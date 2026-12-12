@@ -880,6 +880,9 @@ First tagged release.
 
 ### Fixed
 
+- Suppressed findings are also hidden from `exfil search` (`--all` shows
+  them), from the matches a scan prints as it runs, and from MCP `search`
+  and `stats`, which now report how many were hidden.
 - The first scan after upgrading exfil rereads unchanged files, so they get
   the new version's findings instead of keeping the old ones.
 - `subprocess` calls with only literal arguments are no longer flagged, a

@@ -84,9 +84,12 @@ fn parse_scorer_kind(s: &str) -> std::result::Result<exfil_model::ScorerKind, St
 }
 
 /// Print the per-severity tally after a scan summary, if anything was rated.
-fn print_tally(counts: &progress::SevCounts) {
-    if let Some(tally) = progress::tally_line(counts) {
-        println!("{tally}");
+fn print_tally(t: &progress::Tally) {
+    if let Some(line) = progress::tally_line(&t.counts) {
+        println!("{line}");
+    }
+    if t.suppressed > 0 {
+        println!("{} suppressed", t.suppressed);
     }
 }
 
@@ -260,6 +263,9 @@ enum Command {
         /// Show at most N findings (the most severe first).
         #[arg(short = 'l', long)]
         limit: Option<usize>,
+        /// Include findings a suppression hides.
+        #[arg(long)]
+        all: bool,
     },
     /// Summarize the findings graph: how many, how bad, and where they cluster.
     ///
@@ -633,7 +639,9 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Command::Search { query, limit } => cmd_search(&store_dir, cfg, query, limit).await?,
+        Command::Search { query, limit, all } => {
+            cmd_search(&store_dir, cfg, query, limit, all).await?
+        }
         Command::Analyze { query, name } => {
             cmd_analyze(&store_dir, cfg, run_query(query, name)?).await?
         }
@@ -1585,13 +1593,20 @@ async fn cmd_search(
     config: Option<&std::path::Path>,
     query: Option<String>,
     limit: Option<usize>,
+    all: bool,
 ) -> Result<()> {
     let store = open_findings(store_dir, config).await?;
     // Results arrive worst-first. The tally covers every match; `--limit`
     // only caps what's printed.
-    let findings = store
+    let mut findings = store
         .search_findings(query.as_deref().unwrap_or(""))
         .await?;
+    let mut hidden = 0;
+    if !all {
+        let (kept, suppressed) = exfil_engine::suppress::apply(findings);
+        findings = kept;
+        hidden = suppressed.len();
+    }
     let total = findings.len();
     let shown = limit.map_or(total, |n| n.min(total));
     for m in &findings[..shown] {
@@ -1604,6 +1619,9 @@ async fn cmd_search(
     }
     if let Some(summary) = progress::severity_summary(&findings) {
         println!("{summary}");
+    }
+    if hidden > 0 {
+        println!("{hidden} suppressed (--all shows them)");
     }
     if findings.is_empty() {
         hint("No findings. Run `exfil scan` to populate the store, or broaden your query (`exfil search` with no args lists everything).");

@@ -169,6 +169,28 @@ pub fn severity_summary(findings: &[Match]) -> Option<String> {
 /// 4=Critical). Returned by the renderer.
 pub type SevCounts = [u64; 5];
 
+/// What a scan printed: counts by severity, and how many matches a
+/// suppression hid.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Tally {
+    /// Shown matches by severity.
+    pub counts: SevCounts,
+    /// Matches hidden by a suppression.
+    pub suppressed: u64,
+}
+
+impl Tally {
+    /// Count `m` unless a suppression hides it; true when it should be shown.
+    fn take(&mut self, s: &mut exfil_engine::suppress::Suppressor, m: &exfil_core::Match) -> bool {
+        if s.check(m).is_some() {
+            self.suppressed += 1;
+            return false;
+        }
+        tally(&mut self.counts, m.severity);
+        true
+    }
+}
+
 /// Fold a match's severity into the running counts.
 fn tally(counts: &mut SevCounts, sev: Option<Severity>) {
     let i = match sev {
@@ -251,7 +273,7 @@ impl ProgressState {
 
 /// Spawn the progress renderer. The thread ends when the event channel
 /// closes; joining yields the per-severity counts.
-pub fn spawn(rx: Receiver<ScanEvent>) -> JoinHandle<SevCounts> {
+pub fn spawn(rx: Receiver<ScanEvent>) -> JoinHandle<Tally> {
     if std::io::stdout().is_terminal() {
         std::thread::spawn(move || render_tui(rx))
     } else {
@@ -264,11 +286,14 @@ pub fn spawn(rx: Receiver<ScanEvent>) -> JoinHandle<SevCounts> {
 
 /// Write each match as a line into `w`. `fit` is the width to fit to, or
 /// `None` for full lines (piped output). The terminal fallback passes `Some`.
-fn render_plain<W: Write>(rx: Receiver<ScanEvent>, w: &mut W, fit: Option<usize>) -> SevCounts {
-    let mut counts = SevCounts::default();
+fn render_plain<W: Write>(rx: Receiver<ScanEvent>, w: &mut W, fit: Option<usize>) -> Tally {
+    let mut counts = Tally::default();
+    let mut suppressor = exfil_engine::suppress::Suppressor::default();
     for event in rx {
         if let ScanEvent::Match(m) = event {
-            tally(&mut counts, m.severity);
+            if !counts.take(&mut suppressor, &m) {
+                continue;
+            }
             let line = match fit {
                 Some(width) => fit::fitted_line(&m, width),
                 None => fit::match_line(&m),
@@ -294,9 +319,10 @@ fn draw_gauge<B: Backend>(terminal: &mut Terminal<B>, state: &ProgressState) {
 
 /// Run the gauge until the event channel disconnects, inserting match lines
 /// above it. Generic so tests can use a `TestBackend`.
-fn pump<B: Backend>(terminal: &mut Terminal<B>, rx: Receiver<ScanEvent>) -> SevCounts {
+fn pump<B: Backend>(terminal: &mut Terminal<B>, rx: Receiver<ScanEvent>) -> Tally {
     let mut state = ProgressState::default();
-    let mut counts = SevCounts::default();
+    let mut counts = Tally::default();
+    let mut suppressor = exfil_engine::suppress::Suppressor::default();
     loop {
         // Drain everything queued, then redraw once.
         let mut disconnected = false;
@@ -305,7 +331,11 @@ fn pump<B: Backend>(terminal: &mut Terminal<B>, rx: Receiver<ScanEvent>) -> SevC
                 let mut pending = Some(ev);
                 while let Some(ev) = pending.take() {
                     if let ScanEvent::Match(m) = &ev {
-                        tally(&mut counts, m.severity);
+                        // A hidden match isn't counted on the gauge either.
+                        if !counts.take(&mut suppressor, m) {
+                            pending = rx.try_recv().ok();
+                            continue;
+                        }
                         let style = severity_style(m.severity);
                         // Fit to the window: a wrapped line would push the
                         // inline gauge around.
@@ -331,7 +361,7 @@ fn pump<B: Backend>(terminal: &mut Terminal<B>, rx: Receiver<ScanEvent>) -> SevC
 }
 
 /// Terminal rendering: match lines scroll above an inline progress gauge.
-fn render_tui(rx: Receiver<ScanEvent>) -> SevCounts {
+fn render_tui(rx: Receiver<ScanEvent>) -> Tally {
     let backend = CrosstermBackend::new(std::io::stdout());
     let Ok(mut terminal) = Terminal::with_options(
         backend,

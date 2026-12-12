@@ -71,7 +71,14 @@ pub async fn search(
         Some(c) => decode_cursor(c, query)?,
         None => 0,
     };
-    let all = ctx.findings().await?.search_stored(query).await?;
+    let mut suppressor = exfil_engine::suppress::Suppressor::default();
+    let (all, hidden): (Vec<_>, Vec<_>) = ctx
+        .findings()
+        .await?
+        .search_stored(query)
+        .await?
+        .into_iter()
+        .partition(|f| suppressor.check(&f.m).is_none());
     let page: Vec<Finding> = all
         .iter()
         .skip(offset)
@@ -84,6 +91,7 @@ pub async fn search(
         findings: page,
         total: all.len() as u64,
         returned: returned as u64,
+        suppressed: hidden.len() as u64,
         next_cursor: (returned > 0 && next < all.len()).then(|| encode_cursor(next, query)),
     })
 }
@@ -190,12 +198,13 @@ pub async fn analyze(
 pub async fn stats(ctx: &Ctx) -> std::result::Result<StatsResult, ToolError> {
     let store = ctx.findings().await?;
     let (files, scans) = store.counts().await?;
-    let findings = store.search_findings("").await?;
+    let (findings, suppressed) = exfil_engine::suppress::apply(store.search_findings("").await?);
     Ok(StatsResult {
         files,
         scans,
         findings: findings.len() as u64,
         by_severity: BySeverity::count(findings.iter().map(|m| m.severity)),
+        suppressed: suppressed.len() as u64,
         events: store
             .event_summary()
             .await

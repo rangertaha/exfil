@@ -3,6 +3,7 @@ name = "exfil-scan"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 exfil-core = { workspace = true }
@@ -32,7 +33,6 @@ tree-sitter-dart = "0.3"
 tree-sitter-swift = "0.7"
 tree-sitter-kotlin-ng = "1"
 tree-sitter-groovy = "0.1"
-tree-sitter-sequel = "0.3"
 sha2 = "0.10"
 kamadak-exif = "0.6"
 sha1 = "0.11"

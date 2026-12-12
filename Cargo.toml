@@ -8,7 +8,7 @@ members = ["crates/*"]
 version = "0.0.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/Rangertaha/exfil"
+repository = "https://github.com/rangertaha/exfil"
 
 # Lint levels shared by every crate (each opts in with `[lints] workspace = true`).
 [workspace.lints.rust]

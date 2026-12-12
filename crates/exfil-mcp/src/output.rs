@@ -242,6 +242,9 @@ pub struct SearchResult {
     pub total: u64,
     /// Findings on this page.
     pub returned: u64,
+    /// Findings the query matched that a suppression hides; `analyze` with
+    /// the json format lists them and why.
+    pub suppressed: u64,
     /// Pass back as `cursor`, with the same query, for the next page. Absent
     /// on the last page.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -320,10 +323,12 @@ pub struct StatsResult {
     pub files: u64,
     /// Scan runs.
     pub scans: u64,
-    /// Findings.
+    /// Findings, not counting suppressed ones.
     pub findings: u64,
     /// Findings by severity.
     pub by_severity: BySeverity,
+    /// Findings a suppression hides.
+    pub suppressed: u64,
     /// Normalized CIM events by category.
     pub events: std::collections::BTreeMap<String, u64>,
 }
