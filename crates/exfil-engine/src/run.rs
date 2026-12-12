@@ -122,15 +122,17 @@ impl RunStage for ReportStage {
     }
 }
 
-/// Gather an [`Analysis`] from the graph: findings matching `query` plus the
-/// whole-store file and scan counts.
+/// Gather an [`Analysis`] from the graph: findings matching `query`, split
+/// into reported and [suppressed](crate::suppress), plus the whole-store file
+/// and scan counts.
 pub async fn gather_analysis(store: &Store, query: &str) -> Result<Analysis> {
-    let findings = store.search_findings(query).await?;
+    let (findings, suppressed) = crate::suppress::apply(store.search_findings(query).await?);
     let (files, scans) = store.counts().await?;
     Ok(Analysis {
         findings,
         files,
         scans,
+        suppressed,
     })
 }
 

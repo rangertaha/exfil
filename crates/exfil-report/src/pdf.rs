@@ -246,6 +246,7 @@ mod tests {
             findings: vec![hit("aws-access-key-id", Severity::Critical)],
             files: 1,
             scans: 1,
+            ..Default::default()
         };
         let bytes = render(&a);
         assert!(bytes.starts_with(b"%PDF-"), "not a PDF header");
@@ -269,6 +270,7 @@ mod tests {
             findings,
             files: 200,
             scans: 1,
+            ..Default::default()
         };
         // More content than one page holds must produce more than one page.
         assert!(layout(&a).len() > 1, "expected pagination");
@@ -285,6 +287,7 @@ mod tests {
             findings: vec![m],
             files: 1,
             scans: 1,
+            ..Default::default()
         };
         assert!(render(&a).starts_with(b"%PDF-"));
     }
@@ -321,6 +324,7 @@ mod dump {
             findings,
             files: 60,
             scans: 2,
+            ..Default::default()
         };
         std::fs::write(std::env::temp_dir().join("exfil-sample.pdf"), render(&a)).unwrap();
     }

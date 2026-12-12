@@ -145,22 +145,29 @@ pub async fn analyze(
 ) -> std::result::Result<AnalyzeResult, ToolError> {
     let format = if format.is_empty() { "text" } else { format };
     let store = ctx.findings().await?;
-    let findings = store
-        .search_stored(query)
-        .await?
-        .into_iter()
-        .map(|f| {
-            let snippet = withheld_snippet(&f);
-            let mut m = f.m;
-            m.snippet = exfil_core::Snippet::verbatim(snippet);
-            m
-        })
-        .collect();
+    // Suppressions match on the stored snippet, so check before withholding.
+    let mut suppressor = exfil_engine::suppress::Suppressor::default();
+    let mut findings = Vec::new();
+    let mut suppressed = Vec::new();
+    for f in store.search_stored(query).await? {
+        let hidden = suppressor.check(&f.m);
+        let snippet = withheld_snippet(&f);
+        let mut m = f.m;
+        m.snippet = exfil_core::Snippet::verbatim(snippet);
+        match hidden {
+            Some(suppression) => suppressed.push(exfil_report::Suppressed {
+                finding: m,
+                suppression,
+            }),
+            None => findings.push(m),
+        }
+    }
     let (files, scans) = store.counts().await?;
     let analysis = Analysis {
         findings,
         files,
         scans,
+        suppressed,
     };
     let reporter = reporter_for(format)
         .ok_or_else(|| ToolError::invalid("format", format!("unknown report format {format:?}")))?;

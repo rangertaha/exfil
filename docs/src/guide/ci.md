@@ -19,7 +19,8 @@ exfil scan --fail-on high  # exit 2 if any high/critical finding exists
 ```
 
 The check runs against the whole store, so an incremental scan gates on
-everything found so far, not just what changed.
+everything found so far, not just what changed. Suppressed findings don't
+count, see [Suppressing Findings](suppressing.md).
 
 ## GitHub code scanning (SARIF)
 

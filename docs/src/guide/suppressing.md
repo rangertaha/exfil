@@ -1,0 +1,64 @@
+# Suppressing Findings
+
+Once you've looked at a finding and decided it's fine, you can hide it. Hidden
+findings stay in the store. Reports and `--fail-on` leave them out, and the
+text report says how many were hidden. The JSON report lists them under
+`suppressed` with the reason, and SARIF marks them as suppressed so code
+scanning shows them as dismissed.
+
+There are three ways to hide a finding. Take one away and its findings come
+back on the next report, no rescan needed.
+
+## Inline comments
+
+Put `exfil:ignore` in a comment on the line, or alone on the line above it.
+Anything after it is the reason.
+
+```python
+API_KEY = "AKIA..."  # exfil:ignore test account, no permissions
+
+# exfil:ignore[generic-password] placeholder for the docs
+password = "changeme"
+```
+
+`exfil:ignore[rule-a,rule-b]` only hides those rules. A bare `exfil:ignore`
+hides every rule on that line. Any comment style works (`#`, `//`, `/* */`,
+`<!-- -->`, `--`).
+
+Inline comments only apply to files on disk. Findings inside archives and
+images can't carry one, so use `.exfilignore` for those.
+
+## .exfilignore
+
+A `.exfilignore` file hides findings in the files it matches. exfil uses the
+closest one in or above the file's directory. Patterns follow `.gitignore`
+rules. To hide only one rule, put the rule name before the pattern. Comment
+lines right above a pattern are its reason.
+
+```
+# test fixtures hold fake keys
+tests/fixtures/
+
+# example URLs in the docs
+http-url docs/**/*.md
+```
+
+## Baseline
+
+A baseline hides everything a scan has already found, so only new findings
+show up. That helps when you add exfil to an old project.
+
+```sh
+exfil scan .
+exfil baseline .
+git add .exfil-baseline.json
+```
+
+`exfil baseline` writes `.exfil-baseline.json` in the directory you give it.
+Each finding is stored by rule, path and the matched text, but not the line
+number, so editing above a finding doesn't bring it back. Changing the
+matched value does. Run `exfil baseline` again when you've fixed some
+findings and want the file to shrink.
+
+The baseline records the snippet the way the scan stored it. If you scan with
+`--show-secrets`, write the baseline from a scan that used it too.

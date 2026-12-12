@@ -21,6 +21,30 @@ pub struct Analysis {
     pub files: u64,
     /// Total scan runs recorded.
     pub scans: u64,
+    /// Findings a suppression hid, kept so reports can show what was hidden
+    /// and why.
+    pub suppressed: Vec<Suppressed>,
+}
+
+/// A finding hidden by a suppression.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Suppressed {
+    /// The finding as stored.
+    #[serde(flatten)]
+    pub finding: Match,
+    /// What hid it.
+    pub suppression: Suppression,
+}
+
+/// Where a suppression came from and the reason given for it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Suppression {
+    /// `inline`, `ignore-file` or `baseline`.
+    pub kind: String,
+    /// The comment, `.exfilignore` pattern or baseline file that matched.
+    pub source: String,
+    /// The reason written next to it; empty when none was given.
+    pub justification: String,
 }
 
 impl Analysis {
@@ -314,6 +338,13 @@ fn write_summary(w: &mut dyn Write, a: &Analysis, width: Option<usize>) -> Resul
     for (sev, n) in a.severity_counts() {
         writeln!(w, "  {:<8} {}", format!("{sev:?}").to_lowercase(), n)?;
     }
+    if !a.suppressed.is_empty() {
+        writeln!(
+            w,
+            "{} suppressed (the json and sarif reports list them)",
+            a.suppressed.len()
+        )?;
+    }
     write_hotspots(w, a, width)
 }
 
@@ -356,8 +387,10 @@ impl Reporter for JsonReporter {
                 "scans": a.scans,
                 "risk_score": a.risk_score(),
                 "severity": severity,
+                "suppressed": a.suppressed.len(),
             },
             "findings": a.findings,
+            "suppressed": a.suppressed,
             "hotspots": a.hotspots(HOTSPOT_LIMIT)
                 .into_iter()
                 .map(|h| serde_json::json!({
@@ -391,6 +424,9 @@ impl Reporter for MarkdownReporter {
             a.scans,
             a.risk_score()
         )?;
+        if !a.suppressed.is_empty() {
+            writeln!(w, "{} finding(s) suppressed.\n", a.suppressed.len())?;
+        }
         let counts = a.severity_counts();
         if !counts.is_empty() {
             writeln!(w, "| Severity | Count |")?;
@@ -606,7 +642,11 @@ impl Reporter for SarifReporter {
         // Distinct rules that fired, in first-seen order, emitted once each.
         let mut rule_index: BTreeMap<&str, usize> = BTreeMap::new();
         let mut rules = Vec::new();
-        for m in &a.findings {
+        let all = a
+            .findings
+            .iter()
+            .chain(a.suppressed.iter().map(|s| &s.finding));
+        for m in all {
             if !rule_index.contains_key(m.rule.as_str()) {
                 rule_index.insert(m.rule.as_str(), rules.len());
                 let mut rule = serde_json::json!({
@@ -621,10 +661,14 @@ impl Reporter for SarifReporter {
             }
         }
 
+        // Suppressed findings go in too, marked, so code scanning shows them
+        // as dismissed with their reason instead of losing them.
         let results: Vec<serde_json::Value> = a
             .findings
             .iter()
-            .map(|m| {
+            .map(|m| (m, None))
+            .chain(a.suppressed.iter().map(|s| (&s.finding, Some(&s.suppression))))
+            .map(|(m, sup)| {
                 // SARIF regions are 1-based; a 0 line means "no specific line",
                 // so attach a region only when we have a real position.
                 let mut physical = serde_json::json!({
@@ -640,13 +684,22 @@ impl Reporter for SarifReporter {
                     }
                     physical["region"] = region;
                 }
-                serde_json::json!({
+                let mut result = serde_json::json!({
                     "ruleId": m.rule,
                     "ruleIndex": rule_index[m.rule.as_str()],
                     "level": sarif_level(m.severity),
                     "message": { "text": if m.snippet.is_empty() { m.rule.clone() } else { m.snippet.to_string() } },
                     "locations": [ { "physicalLocation": physical } ],
-                })
+                });
+                if let Some(sup) = sup {
+                    let kind = if sup.kind == "inline" { "inSource" } else { "external" };
+                    let mut entry = serde_json::json!({ "kind": kind, "status": "accepted" });
+                    if !sup.justification.is_empty() {
+                        entry["justification"] = serde_json::json!(sup.justification);
+                    }
+                    result["suppressions"] = serde_json::json!([entry]);
+                }
+                result
             })
             .collect();
 
@@ -688,6 +741,54 @@ mod tests {
         }
     }
 
+    fn with_suppressed() -> Analysis {
+        Analysis {
+            findings: vec![finding("aws-key", Severity::Critical)],
+            files: 1,
+            scans: 1,
+            suppressed: vec![Suppressed {
+                finding: finding("gh-token", Severity::High),
+                suppression: Suppression {
+                    kind: "inline".into(),
+                    source: "a.env:1".into(),
+                    justification: "test fixture".into(),
+                },
+            }],
+        }
+    }
+
+    #[test]
+    fn sarif_marks_suppressed_results_with_their_reason() {
+        let v: serde_json::Value =
+            serde_json::from_str(&render(&SarifReporter, &with_suppressed())).unwrap();
+        let results = v["runs"][0]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results[0].get("suppressions").is_none());
+        assert_eq!(results[1]["suppressions"][0]["kind"], "inSource");
+        assert_eq!(
+            results[1]["suppressions"][0]["justification"],
+            "test fixture"
+        );
+        assert_eq!(
+            v["runs"][0]["tool"]["driver"]["rules"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn json_and_text_count_suppressed_findings_apart() {
+        let a = with_suppressed();
+        let v: serde_json::Value = serde_json::from_str(&render(&JsonReporter, &a)).unwrap();
+        assert_eq!(v["summary"]["findings"], 1);
+        assert_eq!(v["summary"]["suppressed"], 1);
+        assert_eq!(v["suppressed"][0]["rule"], "gh-token");
+        assert_eq!(v["suppressed"][0]["suppression"]["kind"], "inline");
+        assert!(render(&TextReporter::default(), &a).contains("1 suppressed"));
+    }
+
     fn sample() -> Analysis {
         Analysis {
             findings: vec![
@@ -697,6 +798,7 @@ mod tests {
             ],
             files: 10,
             scans: 2,
+            ..Default::default()
         }
     }
 
@@ -829,6 +931,7 @@ mod tests {
             ],
             files: 1,
             scans: 1,
+            ..Default::default()
         };
         let v2: serde_json::Value = serde_json::from_str(&render(&SarifReporter, &dup)).unwrap();
         assert_eq!(
@@ -851,6 +954,7 @@ mod tests {
             findings: vec![m],
             files: 1,
             scans: 1,
+            ..Default::default()
         };
         let v: serde_json::Value = serde_json::from_str(&render(&SarifReporter, &a)).unwrap();
         let loc = &v["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
@@ -866,6 +970,7 @@ mod tests {
             findings: vec![m],
             files: 1,
             scans: 1,
+            ..Default::default()
         };
         let out = render(&SarifReporter, &a);
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -907,6 +1012,7 @@ mod tests {
             findings: vec![m],
             files: 1,
             scans: 1,
+            ..Default::default()
         };
         let out = render(&JunitReporter, &a);
         // No raw metacharacter survives inside values/text.
@@ -946,6 +1052,7 @@ mod tests {
             ],
             files: 20,
             scans: 1,
+            ..Default::default()
         }
     }
 
@@ -1202,6 +1309,7 @@ mod tests {
             findings: vec![hostile],
             files: 1,
             scans: 1,
+            ..Default::default()
         };
 
         for format in FORMATS {

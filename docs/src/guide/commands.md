@@ -305,6 +305,7 @@ exfil plugin config scan   # interactive: prompts for top-ports, pre-filled with
 | `exfil store clean [-y]` | Delete the findings store (asks first on a terminal; `-y` skips) |
 | `exfil completions <shell>` | Print a shell completion script (bash, zsh, fish, powershell, elvish) |
 | `exfil man <dir>` | Write man pages for exfil and every subcommand |
+| `exfil baseline [dir]` | Hide the findings stored for a directory from future reports (see [Suppressing Findings](suppressing.md)) |
 
 ## AI agents (MCP) {#mcp}
 

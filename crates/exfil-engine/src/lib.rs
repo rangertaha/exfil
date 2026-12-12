@@ -14,6 +14,7 @@ pub mod datasets;
 pub mod plan;
 pub mod run;
 pub mod setup;
+pub mod suppress;
 
 pub use plan::{Budget, ScanPlan, WalkPolicy, DEFAULT_SKIP_DIRS};
 

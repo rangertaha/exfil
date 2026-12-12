@@ -5,7 +5,7 @@ big into a GitHub issue.
 
 ## Correctness and trust
 
-- [ ] Suppression and baseline: `.exfilignore`, inline `exfil:ignore` with a
+- [x] Suppression and baseline: `.exfilignore`, inline `exfil:ignore` with a
       reason, a baseline file, and suppressed findings kept for the audit trail
 - [ ] Accuracy regression corpus, precision and recall measured in CI
 - [ ] Record the dataset versions and OSV snapshot in every report

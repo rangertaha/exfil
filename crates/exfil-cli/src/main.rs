@@ -345,6 +345,13 @@ enum Command {
         /// `exfil completions bash > /etc/bash_completion.d/exfil`.
         shell: Shell,
     },
+    /// Record the findings stored for a directory in its
+    /// `.exfil-baseline.json`, so reports and `--fail-on` hide them from now
+    /// on and only new findings show.
+    Baseline {
+        /// The scanned directory; defaults to the current one.
+        dir: Option<PathBuf>,
+    },
     /// Write man pages for exfil and every subcommand into a directory.
     Man {
         /// Directory to write the `.1` pages into; created if missing.
@@ -636,6 +643,9 @@ async fn main() -> Result<()> {
         }
         Command::Completions { shell } => cmd_completions(shell),
         Command::Man { dir } => cmd_man(&dir)?,
+        Command::Baseline { dir } => {
+            cmd_baseline(&store_dir, cfg, &dir.unwrap_or_else(|| PathBuf::from("."))).await?
+        }
         Command::Plugin { action } => match action.unwrap_or(PluginCmd::List) {
             PluginCmd::List => cmd_plugin_list(),
             PluginCmd::Get { plugin } => cmd_plugin_get(cfg, &plugin).await?,
@@ -1105,6 +1115,10 @@ async fn cmd_scan(
             outcome.summary.run.as_deref(),
         )
         .await?;
+        let (findings, suppressed) = exfil_engine::suppress::apply(findings);
+        if !suppressed.is_empty() {
+            eprintln!("{} finding(s) suppressed", suppressed.len());
+        }
         let breaching = findings
             .iter()
             .filter(|m| m.severity.is_some_and(|s| s.weight() >= threshold.weight()))
@@ -1945,6 +1959,32 @@ fn run_query(query: Option<String>, name: Option<String>) -> Result<Option<Strin
 fn cmd_completions(shell: Shell) {
     let mut cmd = Cli::command();
     clap_complete::generate(shell, &mut cmd, "exfil", &mut std::io::stdout());
+}
+
+/// Write `<dir>/.exfil-baseline.json` from the findings stored under `dir`.
+async fn cmd_baseline(
+    store_dir: &std::path::Path,
+    config: Option<&std::path::Path>,
+    dir: &std::path::Path,
+) -> Result<()> {
+    if !dir.is_dir() {
+        anyhow::bail!("{} is not a directory", dir.display());
+    }
+    let store = open_findings(store_dir, config).await?;
+    let scope = exfil_engine::setup::scope_forms(dir);
+    let findings = gate_findings(&store, Some(&scope), None).await?;
+    if findings.is_empty() {
+        hint(&format!(
+            "no stored findings under {}; scan it first",
+            dir.display()
+        ));
+    }
+    let n = exfil_engine::suppress::write_baseline(dir, &findings)?;
+    println!(
+        "wrote {n} finding(s) to {}",
+        dir.join(exfil_engine::suppress::BASELINE_FILE).display()
+    );
+    Ok(())
 }
 
 /// Write `exfil.1` and one `exfil-<subcommand>.1` per subcommand into `dir`.

@@ -1,0 +1,478 @@
+//! Suppressions: findings a user has triaged and doesn't want to see again.
+//!
+//! Three sources, checked in this order:
+//!
+//! - an `exfil:ignore` comment on the finding's line, or alone on the line
+//!   above it, optionally limited to some rules (`exfil:ignore[rule-a,rule-b]`), with
+//!   the rest of the comment as the reason
+//! - the nearest `.exfilignore` above the file: gitignore patterns, or a rule
+//!   name, a space, then a pattern; comment lines right above a pattern are
+//!   its reason
+//! - the nearest `.exfil-baseline.json` above the file, written by
+//!   `exfil baseline`, which lists findings by fingerprint
+//!
+//! Suppression is applied when findings are read back for a report or the
+//! `--fail-on` gate. The store keeps every finding, so taking a suppression
+//! away brings its findings back without a rescan.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use exfil_core::Match;
+use exfil_report::{Suppressed, Suppression};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+
+/// File name of the per-tree ignore file.
+pub const IGNORE_FILE: &str = ".exfilignore";
+/// File name of the baseline `exfil baseline` writes.
+pub const BASELINE_FILE: &str = ".exfil-baseline.json";
+/// The marker an inline suppression comment carries.
+pub const INLINE_MARKER: &str = "exfil:ignore";
+
+/// Files bigger than this aren't read for inline markers.
+const MAX_INLINE_READ: u64 = 32 * 1024 * 1024;
+
+/// Split `findings` into the ones to report and the ones a suppression hides.
+pub fn apply(findings: Vec<Match>) -> (Vec<Match>, Vec<Suppressed>) {
+    let mut s = Suppressor::default();
+    let mut kept = Vec::new();
+    let mut hidden = Vec::new();
+    for m in findings {
+        match s.check(&m) {
+            Some(suppression) => hidden.push(Suppressed {
+                finding: m,
+                suppression,
+            }),
+            None => kept.push(m),
+        }
+    }
+    (kept, hidden)
+}
+
+/// Write a baseline of `findings` to `<dir>/.exfil-baseline.json`, so later
+/// reports hide them. Findings outside `dir` are left out. Returns how many
+/// were written.
+pub fn write_baseline(dir: &Path, findings: &[Match]) -> Result<usize> {
+    // The store keeps paths the way the scan was given them, so try the
+    // directory as given, absolute and canonical.
+    let mut forms = vec![dir.to_path_buf()];
+    forms.extend(std::path::absolute(dir).ok());
+    forms.extend(std::fs::canonicalize(dir).ok());
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    let mut seen = HashSet::new();
+    for m in findings {
+        let real = m.path.split('!').next().unwrap_or(&m.path);
+        let Some(rel) = forms
+            .iter()
+            .find_map(|d| relative(Path::new(real), d))
+            .map(|r| format!("{r}{}", &m.path[real.len()..]))
+        else {
+            continue;
+        };
+        let fp = fingerprint(&m.rule, &rel, m.snippet.as_str());
+        if seen.insert(fp.clone()) {
+            entries.push(serde_json::json!({
+                "rule": m.rule,
+                "path": rel,
+                "fingerprint": fp,
+            }));
+        }
+    }
+    entries.sort_by(|a, b| {
+        (a["path"].as_str(), a["rule"].as_str()).cmp(&(b["path"].as_str(), b["rule"].as_str()))
+    });
+    let n = entries.len();
+    let doc = serde_json::json!({ "version": 1, "findings": entries });
+    let path = dir.join(BASELINE_FILE);
+    std::fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n")
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(n)
+}
+
+/// Checks findings one at a time. It caches the ignore files, baselines and
+/// file lines it reads, since one report checks many findings in the same few
+/// files.
+#[derive(Default)]
+pub struct Suppressor {
+    ignores: HashMap<PathBuf, Option<IgnoreFile>>,
+    baselines: HashMap<PathBuf, Option<Baseline>>,
+    lines: HashMap<String, Option<Vec<String>>>,
+}
+
+impl Suppressor {
+    /// What hides `m`, or `None` when nothing does.
+    pub fn check(&mut self, m: &Match) -> Option<Suppression> {
+        if let Some(s) = self.inline(m) {
+            return Some(s);
+        }
+        // A virtual path (`dist.zip!app/.env`) is looked up by the file it
+        // was expanded from.
+        let real = Path::new(m.path.split('!').next().unwrap_or(&m.path));
+        for dir in real.ancestors().skip(1) {
+            if let Some(s) = self.ignore_in(dir, m) {
+                return Some(s);
+            }
+        }
+        for dir in real.ancestors().skip(1) {
+            if let Some(s) = self.baseline_in(dir, m) {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    fn inline(&mut self, m: &Match) -> Option<Suppression> {
+        if m.line == 0 || m.path.contains('!') {
+            return None;
+        }
+        let lines = self
+            .lines
+            .entry(m.path.clone())
+            .or_insert_with(|| read_lines(Path::new(&m.path)))
+            .as_ref()?;
+        let at = m.line as usize - 1;
+        // A marker after code on the line above belongs to that line.
+        let same = lines.get(at).map(|l| (l, false));
+        let above = at
+            .checked_sub(1)
+            .and_then(|i| lines.get(i))
+            .map(|l| (l, true));
+        for (line, alone) in [same, above].into_iter().flatten() {
+            if alone && !comment_only(line) {
+                continue;
+            }
+            if let Some((rules, reason)) = parse_inline(line) {
+                if rules.is_empty() || rules.iter().any(|r| r == &m.rule) {
+                    return Some(Suppression {
+                        kind: "inline".into(),
+                        source: format!("{}:{}", m.path, m.line),
+                        justification: reason,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn ignore_in(&mut self, dir: &Path, m: &Match) -> Option<Suppression> {
+        let file = self
+            .ignores
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| IgnoreFile::load(dir))
+            .as_ref()?;
+        let rel = relative(Path::new(&m.path), dir)?;
+        let rel = rel.split('!').next().unwrap_or(&rel);
+        let hit = |g: &Gitignore| {
+            let found = g.matched_path_or_any_parents(rel, false);
+            found
+                .is_ignore()
+                .then(|| found.inner().map(|g| g.original().to_string()))
+        };
+        let pattern = file
+            .by_rule
+            .get(&m.rule)
+            .and_then(hit)
+            .or_else(|| hit(&file.all))?
+            .unwrap_or_default();
+        Some(Suppression {
+            kind: "ignore-file".into(),
+            source: format!("{}: {pattern}", dir.join(IGNORE_FILE).display()),
+            justification: file.reasons.get(&pattern).cloned().unwrap_or_default(),
+        })
+    }
+
+    fn baseline_in(&mut self, dir: &Path, m: &Match) -> Option<Suppression> {
+        let baseline = self
+            .baselines
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| Baseline::load(dir))
+            .as_ref()?;
+        let rel = relative(Path::new(&m.path), dir)?;
+        baseline
+            .fingerprints
+            .contains(&fingerprint(&m.rule, &rel, m.snippet.as_str()))
+            .then(|| Suppression {
+                kind: "baseline".into(),
+                source: dir.join(BASELINE_FILE).display().to_string(),
+                justification: String::new(),
+            })
+    }
+}
+
+/// A parsed `.exfilignore`.
+struct IgnoreFile {
+    /// Patterns that hide every rule.
+    all: Gitignore,
+    /// Patterns that hide one rule.
+    by_rule: HashMap<String, Gitignore>,
+    /// Reason per pattern line, from the comments right above it.
+    reasons: HashMap<String, String>,
+}
+
+impl IgnoreFile {
+    fn load(dir: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(dir.join(IGNORE_FILE)).ok()?;
+        let mut all = GitignoreBuilder::new(dir);
+        let mut by_rule: HashMap<String, GitignoreBuilder> = HashMap::new();
+        let mut reasons = HashMap::new();
+        let mut comment: Vec<&str> = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                comment.clear();
+                continue;
+            }
+            if let Some(c) = line.strip_prefix('#') {
+                comment.push(c.trim());
+                continue;
+            }
+            // `rule pattern`: a rule name never contains a slash or a glob.
+            let (builder, pattern) = match line.split_once(char::is_whitespace) {
+                Some((rule, pattern)) if !rule.contains(['/', '*', '?', '[', '!']) => (
+                    by_rule
+                        .entry(rule.to_string())
+                        .or_insert_with(|| GitignoreBuilder::new(dir)),
+                    pattern.trim(),
+                ),
+                _ => (&mut all, line),
+            };
+            // A bad pattern is skipped, like git does.
+            if builder.add_line(None, pattern).is_ok() && !comment.is_empty() {
+                reasons.insert(pattern.to_string(), comment.join(" "));
+            }
+        }
+        Some(Self {
+            all: all.build().ok()?,
+            by_rule: by_rule
+                .into_iter()
+                .filter_map(|(rule, b)| Some((rule, b.build().ok()?)))
+                .collect(),
+            reasons,
+        })
+    }
+}
+
+/// The fingerprints in a `.exfil-baseline.json`.
+struct Baseline {
+    fingerprints: HashSet<String>,
+}
+
+impl Baseline {
+    fn load(dir: &Path) -> Option<Self> {
+        let path = dir.join(BASELINE_FILE);
+        let text = std::fs::read_to_string(&path).ok()?;
+        let doc: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(doc) => doc,
+            Err(e) => {
+                eprintln!("warning: ignoring {}: {e}", path.display());
+                return None;
+            }
+        };
+        let fingerprints = doc["findings"]
+            .as_array()?
+            .iter()
+            .filter_map(|f| f["fingerprint"].as_str().map(String::from))
+            .collect();
+        Some(Self { fingerprints })
+    }
+}
+
+/// The rules and reason in an `exfil:ignore` comment on `line`, or `None`
+/// when it has none. No rules means every rule.
+fn parse_inline(line: &str) -> Option<(Vec<String>, String)> {
+    let rest = &line[line.find(INLINE_MARKER)? + INLINE_MARKER.len()..];
+    let (rules, rest) = match rest.strip_prefix('[') {
+        Some(r) => {
+            let end = r.find(']')?;
+            let rules = r[..end]
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            (rules, &r[end + 1..])
+        }
+        None => (Vec::new(), rest),
+    };
+    let reason = rest
+        .trim()
+        .trim_end_matches("*/")
+        .trim_end_matches("-->")
+        .trim()
+        .trim_start_matches([':', '-'])
+        .trim();
+    Some((rules, reason.to_string()))
+}
+
+/// Whether nothing but comment leaders comes before the marker on `line`.
+fn comment_only(line: &str) -> bool {
+    line.find(INLINE_MARKER).is_some_and(|i| {
+        line[..i]
+            .trim_matches(|c: char| c.is_whitespace() || "#/*-<!;%'".contains(c))
+            .is_empty()
+    })
+}
+
+fn read_lines(path: &Path) -> Option<Vec<String>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_INLINE_READ {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(String::from)
+            .collect(),
+    )
+}
+
+/// `path` relative to `dir` with `/` separators, or `None` if it isn't
+/// inside it.
+fn relative(path: &Path, dir: &Path) -> Option<String> {
+    let rel = if dir.as_os_str().is_empty() {
+        path
+    } else {
+        path.strip_prefix(dir).ok()?
+    };
+    let rel = rel.strip_prefix(".").unwrap_or(rel);
+    Some(
+        rel.components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
+/// What a baseline remembers a finding by: its rule, its path and what it
+/// matched. The line is left out, so edits above a finding don't bring it
+/// back.
+fn fingerprint(rule: &str, rel: &str, snippet: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    for part in [rule, rel, snippet] {
+        h.update(part.as_bytes());
+        h.update(&[0]);
+    }
+    h.finalize().to_hex()[..32].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exfil_core::{Severity, Snippet};
+
+    fn hit(path: &Path, rule: &str, line: u32, snippet: &str) -> Match {
+        Match {
+            rule: rule.into(),
+            path: path.display().to_string(),
+            line,
+            col: 1,
+            snippet: Snippet::verbatim(snippet),
+            severity: Some(Severity::High),
+            cwe: None,
+            cve: None,
+            known_exploited: None,
+            epss: None,
+        }
+    }
+
+    fn tree() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn an_inline_comment_hides_its_line_and_the_next() {
+        let t = tree();
+        let f = t.path().join("app.py");
+        std::fs::write(
+            &f,
+            "a = 1  # exfil:ignore test key, never deployed\n\
+             # exfil:ignore[aws-key]\n\
+             b = 2\n\
+             c = 3\n\
+             d = 4  // exfil:ignore\n\
+             e = 5\n",
+        )
+        .unwrap();
+        let (kept, hidden) = apply(vec![
+            hit(&f, "gh-token", 1, "a"),
+            hit(&f, "aws-key", 3, "b"),
+            hit(&f, "gh-token", 3, "b"),
+            hit(&f, "gh-token", 4, "c"),
+            hit(&f, "gh-token", 5, "d"),
+            hit(&f, "gh-token", 6, "e"),
+        ]);
+        let kept: Vec<_> = kept.iter().map(|m| (m.rule.as_str(), m.line)).collect();
+        // Line 6 is kept: the marker on line 5 follows code, so it is line 5's.
+        assert_eq!(kept, [("gh-token", 3), ("gh-token", 4), ("gh-token", 6)]);
+        assert_eq!(hidden[0].suppression.kind, "inline");
+        assert_eq!(
+            hidden[0].suppression.justification,
+            "test key, never deployed"
+        );
+    }
+
+    #[test]
+    fn an_ignore_file_hides_paths_and_rules_with_their_reason() {
+        let t = tree();
+        std::fs::create_dir_all(t.path().join("tests/fixtures")).unwrap();
+        std::fs::create_dir_all(t.path().join("src")).unwrap();
+        std::fs::write(
+            t.path().join(IGNORE_FILE),
+            "# fake keys for the parser tests\ntests/fixtures/\n\nhttp-url *.md\n",
+        )
+        .unwrap();
+        let (kept, hidden) = apply(vec![
+            hit(&t.path().join("tests/fixtures/k.env"), "aws-key", 1, "x"),
+            hit(&t.path().join("README.md"), "http-url", 1, "x"),
+            hit(&t.path().join("README.md"), "aws-key", 1, "x"),
+            hit(&t.path().join("src/main.rs"), "aws-key", 1, "x"),
+        ]);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|m| m.rule == "aws-key"));
+        assert_eq!(hidden.len(), 2);
+        assert_eq!(
+            hidden[0].suppression.justification,
+            "fake keys for the parser tests"
+        );
+        assert_eq!(hidden[1].suppression.kind, "ignore-file");
+    }
+
+    #[test]
+    fn a_baseline_hides_known_findings_but_not_new_ones() {
+        let t = tree();
+        let f = t.path().join("config.env");
+        let old = hit(&f, "aws-key", 3, "AKIA…");
+        assert_eq!(write_baseline(t.path(), std::slice::from_ref(&old)).unwrap(), 1);
+
+        // The same finding on another line is still the same finding.
+        let moved = Match { line: 9, ..old };
+        let new = hit(&f, "aws-key", 4, "AKIB…");
+        let (kept, hidden) = apply(vec![moved, new]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].snippet.as_str(), "AKIB…");
+        assert_eq!(hidden[0].suppression.kind, "baseline");
+    }
+
+    #[test]
+    fn nothing_is_hidden_without_suppressions() {
+        let t = tree();
+        let f = t.path().join("x.env");
+        std::fs::write(&f, "k=v\n").unwrap();
+        let (kept, hidden) = apply(vec![hit(&f, "r", 1, "k=v")]);
+        assert_eq!((kept.len(), hidden.len()), (1, 0));
+    }
+
+    #[test]
+    fn parse_inline_reads_rules_and_reason() {
+        assert_eq!(
+            parse_inline("x // exfil:ignore[a, b] -- rotated */"),
+            Some((vec!["a".into(), "b".into()], "rotated".into()))
+        );
+        assert_eq!(
+            parse_inline("<!-- exfil:ignore -->"),
+            Some((vec![], String::new()))
+        );
+        assert_eq!(parse_inline("nothing here"), None);
+    }
+}

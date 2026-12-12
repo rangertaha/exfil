@@ -10,6 +10,10 @@ and this project adheres to
 
 ### Added
 
+- Suppressions: inline `exfil:ignore` comments, a `.exfilignore` file, and
+  `exfil baseline` to hide what a scan already found. Reports and
+  `--fail-on` leave suppressed findings out, JSON lists them with the reason,
+  and SARIF marks them suppressed.
 - `exfil man <dir>` writes man pages. Release archives now include them and
   the shell completions.
 - `CODE_OF_CONDUCT.md`, `CODEOWNERS`, and issue and pull request templates.

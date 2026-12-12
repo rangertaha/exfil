@@ -8,6 +8,7 @@
 - [Quick Start](guide/quick-start.md)
 - [Commands](guide/commands.md)
 - [Continuous Integration](guide/ci.md)
+- [Suppressing Findings](guide/suppressing.md)
 - [Configuration](guide/configuration.md)
 - [What exfil Analyzes](guide/surfaces.md)
 - [Features](guide/features.md)
