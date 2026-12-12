@@ -191,6 +191,8 @@ and this project adheres to
 - Line numbers for `pubspec.lock` packages and version catalog libraries
   could point at an earlier entry with the same name.
 - RPM epochs go in a purl `epoch` qualifier.
+- The MCP server and scans could overflow the stack on Windows, whose main
+  thread gets 1 MiB. exfil now runs on a thread with a 16 MiB stack.
 - Clearing a file's findings read every finding edge in the store, so
   scans slowed down as the store grew. The `dst` edge index now covers
   `src`, and SQLite uses it.

@@ -591,10 +591,20 @@ fn main() -> Result<()> {
     if let Some(dir) = &cli.catalog {
         std::env::set_var("EXFIL_CATALOG_DIR", dir);
     }
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(run(cli))
+    // On a thread of our own: Windows gives the main thread 1 MiB of stack,
+    // and a debug build's scan futures can need more.
+    std::thread::Builder::new()
+        .name("exfil".into())
+        .stack_size(16 << 20)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(run(cli))
+        })
+        .context("start the main thread")?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 async fn run(cli: Cli) -> Result<()> {

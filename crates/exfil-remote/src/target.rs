@@ -372,10 +372,11 @@ pub struct Outcome {
     pub fetch_time: std::time::Duration,
 }
 
-/// Await `f`, adding the time it took to `slot`.
+/// Await `f`, adding the time it took to `slot`. Boxed, so each target's
+/// scan doesn't add its whole state to [`run`]'s future.
 async fn timed<F: std::future::Future>(slot: &mut std::time::Duration, f: F) -> F::Output {
     let t = std::time::Instant::now();
-    let out = f.await;
+    let out = Box::pin(f).await;
     *slot += t.elapsed();
     out
 }
