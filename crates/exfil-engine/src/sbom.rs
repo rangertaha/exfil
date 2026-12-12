@@ -265,8 +265,20 @@ fn os_package(
         DbKind::RpmSqlite | DbKind::RpmBdb | DbKind::RpmNdb => ("rpm", "redhat"),
     };
     let ns = distro.as_deref().unwrap_or(default);
+    // The purl spec puts an RPM epoch in an `epoch` qualifier, not the
+    // version (`pkg:rpm/fedora/curl@7.50.3-1.fc25?epoch=1`).
+    let purl = match version.split_once(':') {
+        Some((epoch, rest)) if ty == "rpm" && epoch.bytes().all(|b| b.is_ascii_digit()) => {
+            format!(
+                "pkg:rpm/{ns}/{}@{}?epoch={epoch}",
+                pct(name),
+                pct_version(rest)
+            )
+        }
+        _ => format!("pkg:{ty}/{ns}/{}@{}", pct(name), pct_version(version)),
+    };
     Component {
-        purl: format!("pkg:{ty}/{ns}/{}@{}", pct(name), pct_version(version)),
+        purl,
         name: name.to_string(),
         group: None,
         version: version.to_string(),
@@ -412,6 +424,9 @@ mod tests {
     fn purl_versions_keep_epoch_colons() {
         let c = os_package(DbKind::Dpkg, &None, "curl", "1:7.88.1-10+deb12u5", "x");
         assert_eq!(c.purl, "pkg:deb/debian/curl@1:7.88.1-10%2Bdeb12u5");
+        let r = os_package(DbKind::RpmSqlite, &None, "openssl", "1:3.0.7-27.el9", "x");
+        assert_eq!(r.purl, "pkg:rpm/redhat/openssl@3.0.7-27.el9?epoch=1");
+        assert_eq!(r.version, "1:3.0.7-27.el9");
     }
 
     #[test]

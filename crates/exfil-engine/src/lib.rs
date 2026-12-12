@@ -39,6 +39,11 @@ const BINARY_SNIFF_LEN: usize = 8192;
 /// Max archive-within-archive depth, to bound work on hostile nested archives.
 const MAX_EXPAND_DEPTH: u32 = 8;
 
+/// Most bytes scanned out of one file across every level of nesting. Each
+/// container caps what it yields, but a zip of small zips that each yield
+/// that cap would multiply it.
+const MAX_EXPANDED_BYTES: u64 = 1 << 30;
+
 /// Largest file whose content is scanned. Scanning reads the whole file and
 /// the walk is parallel, so this caps peak memory at about
 /// `threads × MAX_SCAN_BYTES`. Larger files are still stat'ed, hashed and
@@ -1018,7 +1023,7 @@ pub async fn scan_remote(
             contained_in: None,
             replaces_path: false,
         });
-        expand_into(&hash, processed.expanded, &host, pipeline, 1, &mut results);
+        let _ = expand_all(&hash, processed.expanded, &host, pipeline, &mut results);
 
         let dependency_checks = fs.dependency_checks(&path);
         let note = fs.annotate(&path);
@@ -1161,10 +1166,10 @@ fn process_file(
         contained_in: None,
         replaces_path: true,
     });
-    expand_into(&hash, processed.expanded, host, pipeline, 1, &mut results);
+    let cut = expand_all(&hash, processed.expanded, host, pipeline, &mut results);
     // If an entry wasn't fully examined, drop the container's mtime too, or
     // the next scan would skip the archive and never revisit that entry.
-    if results.iter().skip(1).any(|r| r.examined != Examined::Yes) {
+    if cut || results.iter().skip(1).any(|r| r.examined != Examined::Yes) {
         if let Some(container) = results.first_mut() {
             container.meta.mtime.clear();
         }
@@ -1235,6 +1240,37 @@ fn run_pipeline(path: &Path, content: Vec<u8>, pipeline: &Pipeline) -> Processed
     }
 }
 
+/// Expand what one file yielded into `results`, after its own result, within
+/// [`MAX_EXPANDED_BYTES`]. When that runs out the file is marked partly read
+/// and this returns true.
+fn expand_all(
+    hash: &str,
+    expanded: Vec<exfil_core::VirtualFile>,
+    host: &str,
+    pipeline: &Pipeline,
+    results: &mut Vec<FileResult>,
+) -> bool {
+    let mut budget = ExpandBudget {
+        left: MAX_EXPANDED_BYTES,
+        cut: false,
+    };
+    expand_into(hash, expanded, host, pipeline, 1, &mut budget, results);
+    if budget.cut {
+        if let Some(container) = results.first_mut() {
+            if container.examined == Examined::Yes {
+                container.examined = Examined::Partial;
+            }
+        }
+    }
+    budget.cut
+}
+
+/// What's left of [`MAX_EXPANDED_BYTES`] for one file, and whether it ran out.
+struct ExpandBudget {
+    left: u64,
+    cut: bool,
+}
+
 /// Turn expanded virtual files into [`FileResult`]s, recursing into nested
 /// archives up to [`MAX_EXPAND_DEPTH`]. Each result links to its container.
 fn expand_into(
@@ -1243,9 +1279,15 @@ fn expand_into(
     host: &str,
     pipeline: &Pipeline,
     depth: u32,
+    budget: &mut ExpandBudget,
     out: &mut Vec<FileResult>,
 ) {
     for vf in expanded {
+        let Some(left) = budget.left.checked_sub(vf.content.len() as u64) else {
+            budget.cut = true;
+            return;
+        };
+        budget.left = left;
         let hash = record_id(&blake3::hash(&vf.content).to_hex(), &vf.path);
         let size = vf.content.len() as u64;
         let vpath = PathBuf::from(&vf.path);
@@ -1275,7 +1317,18 @@ fn expand_into(
             replaces_path: false,
         });
         if !too_deep {
-            expand_into(&hash, processed.expanded, host, pipeline, depth + 1, out);
+            expand_into(
+                &hash,
+                processed.expanded,
+                host,
+                pipeline,
+                depth + 1,
+                budget,
+                out,
+            );
+            if budget.cut {
+                return;
+            }
         }
     }
 }
@@ -1428,6 +1481,27 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Past the byte budget nothing more is scanned, and the walk says so.
+    #[test]
+    fn expansion_stops_when_the_byte_budget_runs_out() {
+        let pipeline =
+            Pipeline::new(vec![Box::new(exfil_scan::ArchiveExpander::default())]).unwrap();
+        let files = (0..3)
+            .map(|i| exfil_core::VirtualFile {
+                path: format!("a.zip!f{i}"),
+                content: b"123456".to_vec(),
+            })
+            .collect();
+        let mut budget = ExpandBudget {
+            left: 13,
+            cut: false,
+        };
+        let mut out = Vec::new();
+        expand_into("c", files, "h", &pipeline, 1, &mut budget, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(budget.cut);
     }
 
     /// A zip holding `inner` under `name`.

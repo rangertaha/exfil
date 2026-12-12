@@ -94,14 +94,14 @@ big into a GitHub issue.
 
 - [ ] Baseline fingerprints use the snippet, so `--show-secrets` or an edit
       on the same line brings a baselined finding back
-- [ ] Relative finding paths are resolved against the current directory, so
+- [x] Relative finding paths are resolved against the current directory, so
       `exfil search` or the MCP server run from elsewhere miss `.exfilignore`
       and baselines. Store the scan root with each run
-- [ ] One byte budget across nested archives, not 256 MiB per container
+- [x] One byte budget across nested archives, not 256 MiB per container
 - [ ] SARIF columns in UTF-16 code units, which is SARIF's default
-- [ ] Line numbers in pubspec.lock and version catalogs can point at an
+- [x] Line numbers in pubspec.lock and version catalogs can point at an
       earlier entry with the same key
-- [ ] RPM epochs as a purl `epoch=` qualifier
+- [x] RPM epochs as a purl `epoch=` qualifier
 
 ## Performance
 

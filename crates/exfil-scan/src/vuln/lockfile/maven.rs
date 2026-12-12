@@ -378,17 +378,25 @@ pub(super) fn version_catalog(content: &str) -> Result<Parsed> {
     Ok(out)
 }
 
-/// 1-based line where `alias` is declared in a catalog, or 1.
+/// 1-based line where `alias` is declared under `[libraries]` in a catalog,
+/// or 1. A `[versions]` entry often shares the alias's name.
 fn catalog_line(content: &str, alias: &str) -> u32 {
-    content
-        .lines()
-        .position(|l| {
-            let l = l.trim_start();
-            l.strip_prefix(alias)
+    let mut in_libraries = false;
+    for (i, l) in content.lines().enumerate() {
+        let l = l.trim_start();
+        if l.starts_with('[') {
+            in_libraries = l.trim_end() == "[libraries]";
+            continue;
+        }
+        if in_libraries
+            && l.strip_prefix(alias)
                 .or_else(|| l.strip_prefix(&format!("\"{alias}\"")))
                 .is_some_and(|r| r.trim_start().starts_with('='))
-        })
-        .map_or(1, |i| i as u32 + 1)
+        {
+            return i as u32 + 1;
+        }
+    }
+    1
 }
 
 /// Every single- or double-quoted token on a line.
@@ -627,6 +635,14 @@ dependencies {
             ]
         );
         assert_eq!(p.unparsed, vec!["com.example:lib@$unknown"]);
+    }
+
+    #[test]
+    fn catalog_lines_come_from_the_libraries_table() {
+        let toml = "[versions]\nguava = \"31.0-jre\"\n\n[libraries]\n\
+            guava = { module = \"com.google.guava:guava\", version.ref = \"guava\" }\n";
+        let p = version_catalog(toml).unwrap();
+        assert_eq!(p.packages[0].line, 5);
     }
 
     #[test]

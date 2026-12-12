@@ -126,7 +126,8 @@ impl RunStage for ReportStage {
 /// into reported and [suppressed](crate::suppress), plus the whole-store file
 /// and scan counts.
 pub async fn gather_analysis(store: &Store, query: &str) -> Result<Analysis> {
-    let (findings, suppressed) = crate::suppress::apply(store.search_findings(query).await?);
+    let (findings, suppressed) =
+        crate::suppress::apply_in(store, store.search_findings(query).await?).await;
     let (files, scans) = store.counts().await?;
     Ok(Analysis {
         findings,

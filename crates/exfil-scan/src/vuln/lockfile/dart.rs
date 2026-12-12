@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 
-use super::{Lines, Parsed};
+use super::Parsed;
 use crate::vuln::Ecosystem;
 
 /// The hosts pub.dev answers on. A package hosted anywhere else is a private
@@ -19,13 +19,12 @@ pub(super) fn pubspec_lock(content: &str) -> Result<Parsed> {
     let doc: yaml_serde::Value =
         yaml_serde::from_str(content).context("pubspec.lock is not valid YAML")?;
     let mut out = Parsed::default();
-    let lines = Lines::new(content);
     let Some(packages) = doc.get("packages").and_then(|p| p.as_mapping()) else {
         return Ok(out);
     };
     for (key, pkg) in packages {
         let Some(key) = key.as_str() else { continue };
-        let line = lines.after(&format!("{key}:"), 0);
+        let line = package_line(content, key);
         let source = pkg.get("source").and_then(|s| s.as_str()).unwrap_or("");
         let description = pkg.get("description");
         // Older locks write `hosted` sources with a `url`; newer ones too, and
@@ -49,9 +48,42 @@ pub(super) fn pubspec_lock(content: &str) -> Result<Parsed> {
     Ok(out)
 }
 
+/// 1-based line of `key:` directly under `packages:`, or 1. A nested
+/// `path:` or `version:` field can share a package's name.
+fn package_line(content: &str, key: &str) -> u32 {
+    let mut lines = content.lines().enumerate();
+    if !lines.any(|(_, l)| l.trim_end() == "packages:") {
+        return 1;
+    }
+    let mut indent = None;
+    for (i, l) in lines {
+        if l.trim().is_empty() || l.trim_start().starts_with('#') {
+            continue;
+        }
+        let depth = l.len() - l.trim_start().len();
+        if depth == 0 {
+            break; // the next top-level key
+        }
+        let want = *indent.get_or_insert(depth);
+        let name = l.trim().trim_end_matches(':').trim_matches(['"', '\'']);
+        if depth == want && l.trim_end().ends_with(':') && name == key {
+            return i as u32 + 1;
+        }
+    }
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_package_line_is_its_own_key_not_a_field() {
+        let lock = "packages:\n  aaa:\n    dependency: direct main\n    description:\n      name: aaa\n      url: \"https://pub.dev\"\n    source: hosted\n    version: \"1.0.0\"\n  path:\n    dependency: transitive\n    description:\n      name: path\n      url: \"https://pub.dev\"\n    source: hosted\n    version: \"1.8.0\"\n";
+        let p = pubspec_lock(lock).unwrap();
+        let path = p.packages.iter().find(|p| p.name == "path").unwrap();
+        assert_eq!(path.line, 9);
+    }
 
     #[test]
     fn hosted_pub_dev_packages_only() {

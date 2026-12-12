@@ -9,6 +9,10 @@ scanning shows them as dismissed.
 There are three ways to hide a finding. Take one away and its findings come
 back on the next report, no rescan needed.
 
+exfil looks for these files where the scan found each file, so `exfil
+search`, reports and the MCP server agree whatever directory you run them
+from. Findings from URLs, images and other hosts skip the files on your disk.
+
 ## Inline comments
 
 Put `exfil:ignore` in a comment on the line, or alone on the line above it.

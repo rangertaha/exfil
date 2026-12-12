@@ -149,6 +149,15 @@ and this project adheres to
 - `--every` with a huge value overflowed. Purl versions keep `:` (dpkg
   epochs) unencoded, as the purl spec says.
 - Breach-corpus findings carried the email address in the clear.
+- Suppressions find each file where the scan that stored it ran, so
+  `exfil search`, reports and the MCP server see the same `.exfilignore`
+  files and baselines from any directory. Findings scanned on another host
+  skip local suppression files.
+- Everything expanded out of one file, at any depth of nesting, now shares
+  a 1 GiB budget. A zip of small zips could multiply the per-archive cap.
+- Line numbers for `pubspec.lock` packages and version catalog libraries
+  could point at an earlier entry with the same name.
+- RPM epochs go in a purl `epoch` qualifier.
 - Clearing a file's findings read every finding edge in the store, so
   scans slowed down as the store grew. The `dst` edge index now covers
   `src`, and SQLite uses it.

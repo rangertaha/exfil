@@ -1193,7 +1193,7 @@ async fn cmd_scan(
             outcome.summary.run.as_deref(),
         )
         .await?;
-        let (findings, suppressed) = exfil_engine::suppress::apply(findings);
+        let (findings, suppressed) = exfil_engine::suppress::apply_in(&store, findings).await;
         if !suppressed.is_empty() {
             eprintln!("{} finding(s) suppressed", suppressed.len());
         }
@@ -1665,7 +1665,7 @@ async fn cmd_search(
         .await?;
     let mut hidden = 0;
     if !all {
-        let (kept, suppressed) = exfil_engine::suppress::apply(findings);
+        let (kept, suppressed) = exfil_engine::suppress::apply_in(&store, findings).await;
         findings = kept;
         hidden = suppressed.len();
     }
@@ -2168,7 +2168,7 @@ async fn watch_findings(
 ) -> Result<Vec<exfil_core::Match>> {
     let store = open_findings(store_dir, config).await?;
     let found = gate_findings(&store, Some(scope), None).await?;
-    Ok(exfil_engine::suppress::apply(found).0)
+    Ok(exfil_engine::suppress::apply_in(&store, found).await.0)
 }
 
 /// Scan `dir` every `every`, printing findings that weren't stored before.
@@ -2317,7 +2317,8 @@ async fn cmd_baseline(
             dir.display()
         ));
     }
-    let n = exfil_engine::suppress::write_baseline(dir, &findings)?;
+    let places = exfil_engine::suppress::Suppressor::for_store(&store).await;
+    let n = exfil_engine::suppress::write_baseline(dir, &findings, &places)?;
     println!(
         "wrote {n} finding(s) to {}",
         dir.join(exfil_engine::suppress::BASELINE_FILE).display()

@@ -33,9 +33,22 @@ pub const INLINE_MARKER: &str = "exfil:ignore";
 /// Files bigger than this aren't read for inline markers.
 const MAX_INLINE_READ: u64 = 32 * 1024 * 1024;
 
-/// Split `findings` into the ones to report and the ones a suppression hides.
+/// Split `findings` into the ones to report and the ones a suppression hides,
+/// finding each file where the store says it was scanned.
+pub async fn apply_in(
+    store: &exfil_store::Store,
+    findings: Vec<Match>,
+) -> (Vec<Match>, Vec<Suppressed>) {
+    split(Suppressor::for_store(store).await, findings)
+}
+
+/// [`apply_in`] without a store: relative paths are taken from the current
+/// directory.
 pub fn apply(findings: Vec<Match>) -> (Vec<Match>, Vec<Suppressed>) {
-    let mut s = Suppressor::default();
+    split(Suppressor::default(), findings)
+}
+
+fn split(mut s: Suppressor, findings: Vec<Match>) -> (Vec<Match>, Vec<Suppressed>) {
     let mut kept = Vec::new();
     let mut hidden = Vec::new();
     for m in findings {
@@ -53,7 +66,8 @@ pub fn apply(findings: Vec<Match>) -> (Vec<Match>, Vec<Suppressed>) {
 /// Write a baseline of `findings` to `<dir>/.exfil-baseline.json`, so later
 /// reports hide them. Findings outside `dir` are left out. Returns how many
 /// were written.
-pub fn write_baseline(dir: &Path, findings: &[Match]) -> Result<usize> {
+/// `places` says where each finding's file is; see [`Suppressor::for_store`].
+pub fn write_baseline(dir: &Path, findings: &[Match], places: &Suppressor) -> Result<usize> {
     // The store keeps paths the way the scan was given them (`src/a`,
     // `./src/a`, `/abs/src/a`), so compare absolute forms of both.
     let dirs = [folded(dir), std::fs::canonicalize(dir).ok()];
@@ -61,14 +75,11 @@ pub fn write_baseline(dir: &Path, findings: &[Match]) -> Result<usize> {
     let mut seen = HashSet::new();
     for m in findings {
         let real = m.path.split('!').next().unwrap_or(&m.path);
-        if is_remote(real) {
-            continue;
-        }
-        let paths = [folded(Path::new(real)), std::fs::canonicalize(real).ok()];
+        let paths = places.locate(&m.path);
         let Some(rel) = dirs
             .iter()
             .flatten()
-            .find_map(|d| paths.iter().flatten().find_map(|p| relative(p, d)))
+            .find_map(|d| paths.iter().find_map(|p| relative(p, d)))
             .map(|r| format!("{r}{}", &m.path[real.len()..]))
         else {
             continue;
@@ -108,27 +119,97 @@ pub fn write_baseline(dir: &Path, findings: &[Match]) -> Result<usize> {
 pub struct Suppressor {
     ignores: HashMap<PathBuf, Option<IgnoreFile>>,
     baselines: HashMap<PathBuf, Option<Baseline>>,
-    lines: HashMap<String, Option<Vec<String>>>,
+    lines: HashMap<PathBuf, Option<Vec<String>>>,
+    /// Where each stored path really is, from the store. Paths are stored
+    /// as the scan was given them, often relative to where it ran.
+    places: HashMap<String, Vec<Place>>,
+}
+
+/// Where a stored path was scanned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Place {
+    /// On this machine, at this absolute path.
+    Local(PathBuf),
+    /// On another host: local suppression files don't apply.
+    Remote,
 }
 
 impl Suppressor {
-    /// What hides `m`, or `None` when nothing does.
-    pub fn check(&mut self, m: &Match) -> Option<Suppression> {
-        if let Some(s) = self.inline(m) {
-            return Some(s);
+    /// A suppressor that finds files where the scans that stored them
+    /// found them, not relative to the current directory.
+    pub async fn for_store(store: &exfil_store::Store) -> Self {
+        let here = gethostname::gethostname().to_string_lossy().into_owned();
+        let mut places: HashMap<String, Vec<Place>> = HashMap::new();
+        for (path, abs, host) in store.file_places().await.unwrap_or_default() {
+            // Expanded entries are found through their container.
+            if path.contains('!') {
+                continue;
+            }
+            let place = if host == here && !abs.is_empty() {
+                Place::Local(PathBuf::from(abs))
+            } else {
+                Place::Remote
+            };
+            let known = places.entry(path).or_default();
+            if !known.contains(&place) {
+                known.push(place);
+            }
         }
-        // A virtual path (`dist.zip!app/.env`) is looked up by the file it
-        // was expanded from.
-        let real = m.path.split('!').next().unwrap_or(&m.path);
+        Self {
+            places,
+            ..Self::default()
+        }
+    }
+
+    /// Where the file a finding path names is on this disk: one place per
+    /// scan root it was seen under, or none when it isn't local.
+    fn locate(&self, path: &str) -> Vec<PathBuf> {
+        let real = path.split('!').next().unwrap_or(path);
         // A URL or image path isn't on this disk; the ignore files and
         // baselines around the current directory say nothing about it.
         if is_remote(real) {
-            return None;
+            return Vec::new();
         }
-        let real = folded(Path::new(real))?;
-        let virtual_tail = &m.path[m.path.split('!').next().unwrap_or(&m.path).len()..];
+        if let Some(places) = self.places.get(real) {
+            return places
+                .iter()
+                .filter_map(|p| match p {
+                    Place::Local(abs) => Some(abs.clone()),
+                    Place::Remote => None,
+                })
+                .collect();
+        }
+        let mut found: Vec<PathBuf> = folded(Path::new(real)).into_iter().collect();
+        if let Ok(c) = std::fs::canonicalize(real) {
+            if !found.contains(&c) {
+                found.push(c);
+            }
+        }
+        found
+    }
+
+    /// What hides `m`, or `None` when nothing does.
+    pub fn check(&mut self, m: &Match) -> Option<Suppression> {
+        // A virtual path (`dist.zip!app/.env`) is looked up by the file it
+        // was expanded from.
+        let real = m.path.split('!').next().unwrap_or(&m.path);
+        let virtual_tail = &m.path[real.len()..];
+        for at in self.locate(&m.path) {
+            if let Some(s) = self.check_at(&at, virtual_tail, m) {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    fn check_at(&mut self, real: &Path, virtual_tail: &str, m: &Match) -> Option<Suppression> {
+        if virtual_tail.is_empty() {
+            if let Some(s) = self.inline(real, m) {
+                return Some(s);
+            }
+        }
         for dir in real.ancestors().skip(1) {
-            match self.ignore_in(dir, &real, m) {
+            match self.ignore_in(dir, real, m) {
                 Verdict::Ignored(s) => return Some(s),
                 // A `!pattern` in a nearer file wins over the ones above it.
                 Verdict::Kept => break,
@@ -136,21 +217,21 @@ impl Suppressor {
             }
         }
         for dir in real.ancestors().skip(1) {
-            if let Some(s) = self.baseline_in(dir, &real, virtual_tail, m) {
+            if let Some(s) = self.baseline_in(dir, real, virtual_tail, m) {
                 return Some(s);
             }
         }
         None
     }
 
-    fn inline(&mut self, m: &Match) -> Option<Suppression> {
-        if m.line == 0 || m.path.contains('!') {
+    fn inline(&mut self, file: &Path, m: &Match) -> Option<Suppression> {
+        if m.line == 0 {
             return None;
         }
         let lines = self
             .lines
-            .entry(m.path.clone())
-            .or_insert_with(|| read_lines(Path::new(&m.path)))
+            .entry(file.to_path_buf())
+            .or_insert_with(|| read_lines(file))
             .as_ref()?;
         let at = m.line as usize - 1;
         // A marker after code on the line above belongs to that line.
@@ -551,7 +632,7 @@ mod tests {
         let f = t.path().join("config.env");
         let old = hit(&f, "aws-key", 3, "AKIA…");
         assert_eq!(
-            write_baseline(t.path(), std::slice::from_ref(&old)).unwrap(),
+            write_baseline(t.path(), std::slice::from_ref(&old), &Suppressor::default()).unwrap(),
             1
         );
 
@@ -650,7 +731,12 @@ mod tests {
         let f = t.path().join("src/../src/./a.env");
         let found = hit(&f, "aws-key", 1, "AKIA…");
         assert_eq!(
-            write_baseline(t.path(), std::slice::from_ref(&found)).unwrap(),
+            write_baseline(
+                t.path(),
+                std::slice::from_ref(&found),
+                &Suppressor::default()
+            )
+            .unwrap(),
             1
         );
         let plain = hit(&t.path().join("src/a.env"), "aws-key", 1, "AKIA…");
@@ -664,11 +750,73 @@ mod tests {
         let other = tree();
         std::fs::write(t.path().join(BASELINE_FILE), "kept\n").unwrap();
         let outside = hit(&other.path().join("a.env"), "aws-key", 1, "x");
-        assert!(write_baseline(t.path(), &[outside]).is_err());
+        assert!(write_baseline(t.path(), &[outside], &Suppressor::default()).is_err());
         assert_eq!(
             std::fs::read_to_string(t.path().join(BASELINE_FILE)).unwrap(),
             "kept\n"
         );
+    }
+
+    fn meta(path: &str, abs: &Path, host: &str, hash: &str) -> exfil_core::FileMeta {
+        exfil_core::FileMeta {
+            path: path.into(),
+            abs: abs.display().to_string(),
+            host: host.into(),
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            user: String::new(),
+            group: String::new(),
+            size: 1,
+            mtime: String::new(),
+            hash: hash.into(),
+        }
+    }
+
+    /// A relative path the scan stored is found where the scan ran, not
+    /// under the current directory.
+    #[tokio::test]
+    async fn stored_paths_are_found_where_they_were_scanned() {
+        let t = tree();
+        std::fs::create_dir_all(t.path().join("deep/src")).unwrap();
+        std::fs::write(t.path().join("deep").join(IGNORE_FILE), "*.env\n").unwrap();
+        let store = exfil_store::Store::connect(
+            &exfil_store::DbConfig {
+                endpoint: "mem://".into(),
+            },
+            exfil_store::DB_FINDINGS,
+        )
+        .await
+        .unwrap();
+        let here = gethostname::gethostname().to_string_lossy().into_owned();
+        // A path no test run sits next to, stored relative.
+        let rel = "exfil-suppress-test-src/a.env";
+        store
+            .upsert_file(&meta(rel, &t.path().join("deep/src/a.env"), &here, "h1"))
+            .await
+            .unwrap();
+        store
+            .upsert_file(&meta(
+                "/etc/other.env",
+                Path::new("/etc/other.env"),
+                "elsewhere",
+                "h2",
+            ))
+            .await
+            .unwrap();
+        let (kept, hidden) = apply_in(
+            &store,
+            vec![
+                hit(Path::new(rel), "aws-key", 1, "x"),
+                hit(Path::new("/etc/other.env"), "aws-key", 1, "x"),
+            ],
+        )
+        .await;
+        assert_eq!(hidden.len(), 1, "{kept:?}");
+        assert_eq!(hidden[0].finding.path, rel);
+        // Scanned on another host: the local disk says nothing about it.
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].path, "/etc/other.env");
     }
 
     #[test]

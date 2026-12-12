@@ -71,10 +71,9 @@ pub async fn search(
         Some(c) => decode_cursor(c, query)?,
         None => 0,
     };
-    let mut suppressor = exfil_engine::suppress::Suppressor::default();
-    let (all, hidden): (Vec<_>, Vec<_>) = ctx
-        .findings()
-        .await?
+    let store = ctx.findings().await?;
+    let mut suppressor = exfil_engine::suppress::Suppressor::for_store(&store).await;
+    let (all, hidden): (Vec<_>, Vec<_>) = store
         .search_stored(query)
         .await?
         .into_iter()
@@ -154,7 +153,7 @@ pub async fn analyze(
     let format = if format.is_empty() { "text" } else { format };
     let store = ctx.findings().await?;
     // Suppressions match on the stored snippet, so check before withholding.
-    let mut suppressor = exfil_engine::suppress::Suppressor::default();
+    let mut suppressor = exfil_engine::suppress::Suppressor::for_store(&store).await;
     let mut findings = Vec::new();
     let mut suppressed = Vec::new();
     for f in store.search_stored(query).await? {
@@ -198,7 +197,8 @@ pub async fn analyze(
 pub async fn stats(ctx: &Ctx) -> std::result::Result<StatsResult, ToolError> {
     let store = ctx.findings().await?;
     let (files, scans) = store.counts().await?;
-    let (findings, suppressed) = exfil_engine::suppress::apply(store.search_findings("").await?);
+    let (findings, suppressed) =
+        exfil_engine::suppress::apply_in(&store, store.search_findings("").await?).await;
     Ok(StatsResult {
         files,
         scans,

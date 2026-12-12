@@ -771,6 +771,22 @@ impl Store {
         .collect()
     }
 
+    /// `(path, abs, host)` for every stored file: where each path a finding
+    /// carries really was.
+    pub async fn file_places(&self) -> Result<Vec<(String, String, String)>> {
+        rows(
+            &self.db,
+            "SELECT DISTINCT json_extract(data, '$.path'), json_extract(data, '$.abs'), \
+             json_extract(data, '$.host') FROM record WHERE tb = 'file'",
+            vec![],
+        )
+        .await
+        .context("load file places")?
+        .iter()
+        .map(|row| Ok((text(row, 0)?, text(row, 1)?, text(row, 2)?)))
+        .collect()
+    }
+
     /// Container hash -> hashes of the files extracted from it.
     ///
     /// When an archive is unchanged the engine skips it, but the new scan
