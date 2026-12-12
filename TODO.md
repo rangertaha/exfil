@@ -104,7 +104,8 @@ big into a GitHub issue.
       `exfil search` or the MCP server run from elsewhere miss `.exfilignore`
       and baselines. Store the scan root with each run
 - [x] One byte budget across nested archives, not 256 MiB per container
-- [ ] SARIF columns in UTF-16 code units, which is SARIF's default
+- [x] SARIF columns: the run says `columnKind: unicodeCodePoints`, which is
+      what exfil counts
 - [x] Line numbers in pubspec.lock and version catalogs can point at an
       earlier entry with the same key
 - [x] RPM epochs as a purl `epoch=` qualifier
@@ -140,7 +141,7 @@ big into a GitHub issue.
       needs)
 - [x] Fuzzy hashing (TLSH)
 - [x] XMP photo metadata
-- [ ] A starter path model so ranked scans work on a fresh install
+- [x] A starter path model so ranked scans work on a fresh install
 
 ## Refactors
 

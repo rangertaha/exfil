@@ -962,6 +962,9 @@ impl Reporter for SarifReporter {
                     })).collect::<Vec<_>>(),
                 },
                 "properties": { "ruleset": a.provenance.ruleset },
+                // Columns count characters, not SARIF's default UTF-16
+                // code units.
+                "columnKind": "unicodeCodePoints",
                 "results": results,
             } ],
         });
@@ -1330,6 +1333,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&render(&SarifReporter, &a)).unwrap();
         let loc = &v["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
         assert_eq!(loc["artifactLocation"]["uri"], "my%20dir/a%231%25.env");
+        assert_eq!(v["runs"][0]["columnKind"], "unicodeCodePoints");
     }
 
     #[test]

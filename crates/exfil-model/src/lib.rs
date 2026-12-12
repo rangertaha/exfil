@@ -32,6 +32,7 @@
 //! | [`calibrate`] | Likelihood ratio to probability |
 //! | [`model`] | The classifier (two chains, a prior, a calibration) and its training |
 //! | [`scorer`] | The [`PathScorer`] trait consumers use |
+//! | [`starter`] | A model for a fresh install, fitted from a fixed path list |
 //! | [`dir_prior`] | A simpler scorer: finding rate by parent directory |
 //! | [`stored`] | On-disk format for a fitted scorer |
 //! | [`eval`] | Out-of-sample recall-at-budget |
@@ -42,6 +43,7 @@ pub mod eval;
 pub mod hmm;
 pub mod model;
 pub mod scorer;
+pub mod starter;
 pub mod stored;
 pub mod tokens;
 

@@ -96,6 +96,8 @@ and this project adheres to
   package findings and SBOM entries instead of an unchecked note. CentOS
   Linux is checked against Red Hat's advisories for the same release, and
   fixes on release 7 and older say `yum update`.
+- A starter path model ranks `--ranked` and `--budget` scans on a fresh
+  install, until `exfil train` fits one to your own scans.
 - Crawls also visit the pages a site's `sitemap.xml` lists (and any
   `Sitemap:` in `robots.txt`, one sitemap index deep), and
   `[plugins.web] delay-ms` spaces requests out. Both apply to plain and
@@ -210,6 +212,8 @@ and this project adheres to
   thread gets 1 MiB. exfil now runs on a thread with a 16 MiB stack.
 - Editing a Rego policy now makes the next scan re-read files it applies to;
   policies weren't part of the ruleset fingerprint.
+- SARIF runs say `columnKind: unicodeCodePoints`. Columns count
+  characters, and SARIF's default is UTF-16 code units.
 - Clearing a file's findings read every finding edge in the store, so
   scans slowed down as the store grew. The `dst` edge index now covers
   `src`, and SQLite uses it.

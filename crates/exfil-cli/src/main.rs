@@ -1064,7 +1064,13 @@ async fn cmd_scan(
     // Load the path model for ranking or budgets. A budget without a model
     // cuts in walk order, so a missing model is only a note.
     let model = if budget.is_some() || ranked {
-        let m = load_model(config, model_name).await.unwrap_or(None);
+        let mut m = load_model(config, model_name).await.unwrap_or(None);
+        if m.is_none() && model_name == DEFAULT_MODEL {
+            eprintln!(
+                "ranking with the starter path model; `exfil train` fits one to your own scans"
+            );
+            m = Some(exfil_model::starter::scorer());
+        }
         // Unless a model was named explicitly: then a missing one (likely a
         // typo) is an error, not a silent fallback to walk order.
         if m.is_none() && model_name != DEFAULT_MODEL {
@@ -1082,37 +1088,28 @@ async fn cmd_scan(
                 }
             );
         }
-        match &m {
-            None => eprintln!(
-                "no trained path model; scanning in walk order \
-                 (run `exfil train` to rank by probability)"
-            ),
-            // Separate checks, not match arms: a model can be both stale and
-            // uncalibrated.
-            Some(stored) => {
-                let m = stored.as_scorer();
-                if !m.ruleset().is_empty() && m.ruleset() != fingerprint {
-                    eprintln!(
-                        "warning: the path model was trained under ruleset {} but this \
+        // Separate checks: a model can be both stale and uncalibrated.
+        if let Some(stored) = &m {
+            let m = stored.as_scorer();
+            if !m.ruleset().is_empty() && m.ruleset() != fingerprint {
+                eprintln!(
+                    "warning: the path model was trained under ruleset {} but this \
                          scan applies {fingerprint}; its ranking may be stale — re-run \
                          `exfil train`",
-                        m.ruleset()
-                    );
-                }
-                // Only a confidence budget sums scores as probabilities. An
-                // uncalibrated model's scores bunch at 0 and 1, so that sum
-                // isn't an expected count. Other budgets only cap cost.
-                if matches!(budget, Some(exfil_engine::Budget::Confidence(_)))
-                    && !m.has_calibration()
-                {
-                    eprintln!(
-                        "warning: this model has no calibration (too little held-out data \
+                    m.ruleset()
+                );
+            }
+            // Only a confidence budget sums scores as probabilities. An
+            // uncalibrated model's scores bunch at 0 and 1, so that sum
+            // isn't an expected count. Other budgets only cap cost.
+            if matches!(budget, Some(exfil_engine::Budget::Confidence(_))) && !m.has_calibration() {
+                eprintln!(
+                    "warning: this model has no calibration (too little held-out data \
                          when it was trained), so its scores rank but are not probabilities \
                          — a `c` budget sums them as if they were, and will not stop where \
                          you asked. Train on a wider corpus, or bound the scan with a \
                          `%`/time/size budget instead."
-                    );
-                }
+                );
             }
         }
         m

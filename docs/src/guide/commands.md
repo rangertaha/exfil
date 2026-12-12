@@ -163,7 +163,10 @@ exfil scan ./project --model cheap --budget 20%
 
 Naming a model that isn't stored is an error. exfil doesn't quietly fall back
 to walk order, because a typo would otherwise give you a different scan under
-a summary that looks the same.
+a summary that looks the same. Before the first `exfil train`, the default
+model is a starter one fitted to a built-in list of paths where secrets and
+keys tend to sit (`.env`, `.aws/credentials`, `id_rsa`, `wp-config.php`, …),
+so `--ranked` and `--budget` rank from the first scan.
 
 Then bound the work:
 
