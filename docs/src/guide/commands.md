@@ -21,6 +21,8 @@ shape of `TARGET` decides what gets scanned:
 | `host:port`, or `host1:port1,host2:port2,…` | Grab and scan TCP service banners. Active *(authorized testing only)* |
 | a host or IPv4 CIDR + `--ports <list\|ranges\|common>` | Sweep those ports across the host/CIDR, grab banners and scan them. Active *(authorized testing only)*. `common` sweeps the top N ports by real-world frequency (default 100, see [Plugin settings](#plugin-settings)) |
 | `image://REF` (`image://nginx:1.27`, `image://ghcr.io/org/app@sha256:…`) | Pull the image from its registry and scan every layer's files plus its OS packages. `--platform os/arch[/variant]` picks one platform of a multi-platform image (default: this machine's). Doesn't need `--active` since the scheme is the opt-in, but `--passive` refuses it |
+| `oci://PATH`, `docker-archive://PATH` | Scan an image saved to disk: an OCI image layout or a `docker save` archive, as a directory or a tar (gzip is fine). Local, so passive |
+| `docker-daemon://NAME` | Scan an image in the local Docker. Runs `docker image save` and reads the result. Local, so passive |
 | an `http://` or `https://` URL | Crawl the site in headless Chrome and scan the rendered pages plus the scripts, API responses and source maps they load ([Rendered crawling](#rendered-crawling)). The `web` plugin's `max-pages`/`max-depth` bound the crawl (`exfil plugin get web`). `--static` crawls with plain HTTP, `--driver <webdriver-url>` renders through your own WebDriver server. Active *(authorized testing only)* |
 
 `-a`/`--active` is a permission, not a label. Any target marked active above is
@@ -96,9 +98,16 @@ image downloads nothing. `exfil dataset prune-images` empties the cache.
   aren't published. When a distro gives no rating, exfil scores the advisory's
   CVSS vector.
 
+An image you already have doesn't need a registry. `docker-daemon://NAME`
+reads it from the local Docker, and `oci://PATH` or `docker-archive://PATH`
+reads one saved to disk (both read either format). Layers go in the same
+cache and are checked against their digests when the archive gives them.
+
 ```sh
 exfil scan image://debian:12 --fail-on high
 exfil scan image://ghcr.io/org/app:1.4 --platform linux/arm64 --ignore-unfixed
+exfil scan docker-daemon://app:dev
+docker save app:dev -o app.tar && exfil scan oci://app.tar
 exfil dataset prune-images
 ```
 

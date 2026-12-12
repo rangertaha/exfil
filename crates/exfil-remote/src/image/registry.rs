@@ -25,6 +25,9 @@ pub struct Pulled {
     pub history: Vec<String>,
     /// The credential helper that supplied a login, if one ran.
     pub helper_used: Option<String>,
+    /// For an image read from a local archive, what to call it in paths
+    /// instead of the registry reference.
+    pub local: Option<String>,
 }
 
 /// Pull `r` for `platform`, caching layers under `cache_dir`; refuses before
@@ -187,6 +190,7 @@ pub async fn pull(
         layers: paths,
         history,
         helper_used,
+        local: None,
     })
 }
 
@@ -202,15 +206,15 @@ application/vnd.docker.distribution.manifest.list.v2+json, \
 application/vnd.oci.image.manifest.v1+json, \
 application/vnd.docker.distribution.manifest.v2+json";
 
-fn is_index(doc: &Value, media: &str) -> bool {
+pub(super) fn is_index(doc: &Value, media: &str) -> bool {
     media.contains("index") || media.contains("manifest.list") || doc.get("manifests").is_some()
 }
 
-fn sha256_of(bytes: &[u8]) -> String {
+pub(super) fn sha256_of(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
-fn human(bytes: u64) -> String {
+pub(super) fn human(bytes: u64) -> String {
     const GIB: f64 = (1u64 << 30) as f64;
     const MIB: f64 = (1u64 << 20) as f64;
     let b = bytes as f64;
@@ -419,14 +423,24 @@ impl Client {
 /// `limit` is what is left of `[plugins.image] max-size`; a layer that
 /// inflates past it is refused rather than written out.
 fn decompress(from: &Path, to: &Path, limit: u64) -> Result<()> {
-    use std::io::{BufReader, Read};
-    let mut magic = [0u8; 4];
-    let n = std::fs::File::open(from)?.read(&mut magic)?;
-    let input = BufReader::new(std::fs::File::open(from)?);
+    let input = std::io::BufReader::new(std::fs::File::open(from)?);
+    decompress_from(input, to, limit)
+}
+
+/// [`decompress`] from any reader.
+pub(super) fn decompress_from<R: std::io::BufRead>(
+    mut input: R,
+    to: &Path,
+    limit: u64,
+) -> Result<()> {
+    use std::io::Read;
+    let magic = input.fill_buf().context("read layer")?;
+    let gzip = magic.starts_with(&[0x1f, 0x8b]);
+    let zstd = magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]);
     let mut out = std::fs::File::create(to)?;
-    let mut reader: Box<dyn Read> = if n >= 2 && magic[..2] == [0x1f, 0x8b] {
+    let mut reader: Box<dyn Read + '_> = if gzip {
         Box::new(flate2::read::MultiGzDecoder::new(input))
-    } else if n == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
+    } else if zstd {
         Box::new(
             ruzstd::decoding::StreamingDecoder::new(input)
                 .map_err(|e| anyhow::anyhow!("zstd layer: {e}"))?,

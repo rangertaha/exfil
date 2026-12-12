@@ -45,6 +45,25 @@ pub enum Target {
         /// `os/arch[/variant]` to pull from a multi-platform image.
         platform: Option<String>,
     },
+    /// A container image on this machine: saved to disk, or in the local
+    /// Docker.
+    SavedImage {
+        /// Where it is.
+        source: ImageSource,
+        /// `os/arch[/variant]` to pick from a multi-platform image.
+        platform: Option<String>,
+    },
+}
+
+/// Where a local image comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageSource {
+    /// An OCI image layout or `docker save` archive (`oci://`,
+    /// `docker-archive://`), as a directory or a tar.
+    File(PathBuf),
+    /// An image in the local Docker, read with `docker image save`
+    /// (`docker-daemon://`).
+    Docker(String),
 }
 
 /// How a web crawl fetches pages.
@@ -81,7 +100,7 @@ impl Target {
     /// override: anything that opens a socket is active.
     pub fn default_mode(&self) -> Mode {
         match self {
-            Target::Path(_) | Target::Processes => Mode::Passive,
+            Target::Path(_) | Target::Processes | Target::SavedImage { .. } => Mode::Passive,
             Target::Tcp(_) | Target::Web { .. } | Target::Image { .. } => Mode::Active,
         }
     }
@@ -104,7 +123,15 @@ impl Target {
             anyhow::ensure!(p.exists(), "{} does not exist", p.display());
             return Ok(());
         }
-        if matches!(self, Target::Processes) {
+        if let Target::SavedImage {
+            source: ImageSource::File(p),
+            ..
+        } = self
+        {
+            anyhow::ensure!(p.exists(), "{} does not exist", p.display());
+            return Ok(());
+        }
+        if matches!(self, Target::Processes | Target::SavedImage { .. }) {
             return Ok(());
         }
         anyhow::ensure!(
@@ -137,7 +164,7 @@ impl Target {
             Target::Processes => "processes",
             Target::Tcp(_) => "banner(s)",
             Target::Web { .. } => "page(s)",
-            Target::Image { .. } => "file(s)",
+            Target::Image { .. } | Target::SavedImage { .. } => "file(s)",
         }
     }
 }
@@ -206,6 +233,20 @@ pub fn parse(spec: Option<&str>, opts: &Options) -> Result<Target> {
             platform: opts.platform.clone(),
         });
     }
+    for scheme in ["oci://", "docker-archive://"] {
+        if let Some(path) = spec.strip_prefix(scheme) {
+            return Ok(Target::SavedImage {
+                source: ImageSource::File(PathBuf::from(path)),
+                platform: opts.platform.clone(),
+            });
+        }
+    }
+    if let Some(name) = spec.strip_prefix("docker-daemon://") {
+        return Ok(Target::SavedImage {
+            source: ImageSource::Docker(name.to_string()),
+            platform: opts.platform.clone(),
+        });
+    }
     if spec.starts_with("http://") || spec.starts_with("https://") {
         return Ok(Target::Web {
             url: spec.to_string(),
@@ -271,6 +312,20 @@ fn pick_browser(env: Option<std::ffi::OsString>, config: Option<String>) -> Opti
     env.filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| config.filter(|s| !s.trim().is_empty()).map(PathBuf::from))
+}
+
+/// `name` with anything but letters, digits, `.`, `-` and `_` replaced, for
+/// a file name.
+fn safe_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || ".-_".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// Run `target` through `pipeline`, persisting into `store`. `store_dir` is
@@ -359,6 +414,51 @@ pub async fn run(
             if let Some(helper) = fs.helper_used() {
                 notes.push(format!("credentials from docker-credential-{helper}"));
             }
+            scope = Some(fs.root().to_string());
+            summary
+        }
+        Target::SavedImage { source, platform } => {
+            use crate::image;
+            let platform = match platform {
+                Some(p) => image::reference::Platform::parse(p)?,
+                None => image::reference::Platform::host(),
+            };
+            let config = env.config.as_deref();
+            let cache = image::cache_root()?.join("blobs").join("sha256");
+            let max = image::max_bytes(config)?;
+            // `docker image save` writes a tar we read like any other, then
+            // drop with the temp dir.
+            let saved;
+            let path = match source {
+                ImageSource::File(p) => p.clone(),
+                ImageSource::Docker(name) => {
+                    saved = tempfile::tempdir().context("create a temporary directory")?;
+                    let out = saved.path().join(format!("{}.tar", safe_name(name)));
+                    let status = std::process::Command::new("docker")
+                        .args(["image", "save", "-o"])
+                        .arg(&out)
+                        .arg(name)
+                        .status()
+                        .context("run `docker image save` (is Docker installed?)")?;
+                    anyhow::ensure!(status.success(), "`docker image save {name}` failed");
+                    out
+                }
+            };
+            let pulled = tokio::task::spawn_blocking({
+                let path = path.clone();
+                move || image::archive::load(&path, &platform, &cache, max)
+            })
+            .await
+            .context("read the image")?
+            .with_context(|| format!("read {}", path.display()))?;
+            let mut pulled = pulled;
+            if let ImageSource::Docker(name) = source {
+                pulled.local = Some(name.clone());
+            }
+            let vuln = exfil_engine::setup::vuln_scanner(config, env.ignore_unfixed);
+            let fs = image::fs::ImageFs::open(pulled, vuln)?;
+            let summary = exfil_engine::scan_remote(&fs, "", pipeline, store, events).await?;
+            notes.push(fs.summary_line());
             scope = Some(fs.root().to_string());
             summary
         }
@@ -494,6 +594,34 @@ mod tests {
             panic!("expected a tcp sweep");
         };
         assert_eq!(targets, vec!["10.0.0.1:22", "10.0.0.1:80"]);
+    }
+
+    #[test]
+    fn saved_images_parse_and_stay_local() {
+        let o = Options::default();
+        let t = parse(Some("oci://./build/image"), &o).unwrap();
+        assert_eq!(
+            t,
+            Target::SavedImage {
+                source: ImageSource::File(PathBuf::from("./build/image")),
+                platform: None,
+            }
+        );
+        assert_eq!(t.default_mode(), Mode::Passive);
+        assert!(
+            t.check_allowed("x", Some(Mode::Passive)).is_err(),
+            "missing path"
+        );
+        let d = parse(Some("docker-daemon://alpine:3.20"), &o).unwrap();
+        assert_eq!(
+            d,
+            Target::SavedImage {
+                source: ImageSource::Docker("alpine:3.20".into()),
+                platform: None,
+            }
+        );
+        assert!(d.check_allowed("x", Some(Mode::Passive)).is_ok());
+        assert_eq!(safe_name("ghcr.io/o/a:1"), "ghcr.io_o_a_1");
     }
 
     #[test]

@@ -23,7 +23,8 @@
   malware. Offline once `exfil dataset update osv://all` has run. A lockfile
   with no data to check it against is reported, never passed as clean.
 - **Container images**: `exfil scan image://REF` pulls an image from its
-  registry without a Docker daemon. It scans every file in the final
+  registry without a Docker daemon, and `docker-daemon://`, `oci://` and
+  `docker-archive://` read one from the local Docker or from disk. It scans every file in the final
   filesystem and every file a later layer deleted (with the layer and build
   step that added it), and matches OS packages (dpkg, apk, rpm) against Debian,
   Ubuntu, Alpine, Red Hat, Rocky Linux and AlmaLinux advisories, offline. One

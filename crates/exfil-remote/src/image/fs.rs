@@ -64,7 +64,11 @@ impl ImageFs {
             })
             .collect::<Result<Vec<_>>>()?;
         let view = View::build(indexes);
-        let root = format!("{}@{}", pulled.reference.display(), pulled.digest);
+        let name = pulled
+            .local
+            .clone()
+            .unwrap_or_else(|| pulled.reference.display());
+        let root = format!("{name}@{}", pulled.digest);
 
         let mut files = HashMap::new();
         let mut order = Vec::new();
@@ -267,6 +271,7 @@ mod tests {
             layers: paths,
             history: history.iter().map(|h| h.to_string()).collect(),
             helper_used: None,
+            local: None,
         }
     }
 

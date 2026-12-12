@@ -18,7 +18,8 @@ Every surface goes through the same scanners and into the same findings graph.
   (`exfil scan https://...`, with `--driver` for JavaScript-rendered sites) go
   through the same scanners as a local file.
 - Container images: `exfil scan image://REF` pulls straight from a registry and
-  scans every layer's files and the image's OS packages.
+  scans every layer's files and the image's OS packages. `docker-daemon://NAME`,
+  `oci://PATH` and `docker-archive://PATH` scan an image you already have.
 - Container and package artifacts: zip/jar/war/tar/tar.gz/gz archives (image
   layers and build outputs included) are unpacked into virtual files and
   scanned like any other file. Depth and size are capped against zip bombs.

@@ -6,12 +6,14 @@
 //!   layers deleted (still in the image, still extractable).
 
 //! - [`registry`] pulls one platform's layers into a verified local cache.
+//! - [`archive`] reads an image saved to disk (`docker save`, OCI layout).
 //! - [`fs`] lists and reads the result for a scan.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+pub mod archive;
 pub mod auth;
 pub mod fs;
 pub mod layers;

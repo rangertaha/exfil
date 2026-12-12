@@ -91,6 +91,11 @@ and this project adheres to
   unpacks it. The global `--catalog <dir>` flag scans against it, so a scan
   can be rerun on the same data.
 
+- `exfil scan oci://PATH` and `docker-archive://PATH` scan an image saved
+  to disk (an OCI layout or a `docker save` archive, as a directory or a
+  tar), and `docker-daemon://NAME` scans one from the local Docker. They're
+  passive and read layers into the same cache as `image://`.
+
 ### Changed
 
 - Scans write results to the store 256 files per transaction instead of
