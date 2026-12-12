@@ -23,7 +23,7 @@ big into a GitHub issue.
 - [x] Document the `--fail-on` exit codes
 - [ ] `cargo install`, Homebrew tap, container image, deb/rpm, Scoop/winget
 - [ ] Published benchmarks against trivy, grype and semgrep
-- [ ] Watch mode: update datasets, scan, diff, and exit non-zero on new
+- [x] Watch mode: update datasets, scan, diff, and exit non-zero on new
       critical or high findings
 - [x] SBOM output, CycloneDX and SPDX
 - [ ] SBOM for image targets, and licenses in the SBOM

@@ -352,6 +352,29 @@ enum Command {
         /// The scanned directory; defaults to the current one.
         dir: Option<PathBuf>,
     },
+    /// Scan a directory again and again, printing only what's new each round.
+    ///
+    /// Each round optionally refreshes the `[[update]]` datasets, scans, and
+    /// compares the findings with the ones stored before it. Suppressed
+    /// findings don't count. Stops with exit code 2 when `--fail-on` is given
+    /// and a new finding is at or above it.
+    Watch {
+        /// The directory; defaults to the current one.
+        dir: Option<PathBuf>,
+        /// Time between rounds: `30s`, `15m`, `6h`, `1d`.
+        #[arg(long, default_value = "1h", value_parser = parse_interval)]
+        every: std::time::Duration,
+        /// Refresh the `[[update]]` datasets before each scan, so new
+        /// advisories show up as new findings.
+        #[arg(long)]
+        update: bool,
+        /// Exit 2 when a new finding is at or above this severity.
+        #[arg(long, value_parser = parse_severity)]
+        fail_on: Option<exfil_core::Severity>,
+        /// Run one round and exit, for cron or a systemd timer.
+        #[arg(long)]
+        once: bool,
+    },
     /// Write a software bill of materials for a directory: every package in
     /// its lockfiles and OS package databases, as CycloneDX or SPDX JSON.
     Sbom {
@@ -655,6 +678,16 @@ async fn main() -> Result<()> {
         }
         Command::Completions { shell } => cmd_completions(shell),
         Command::Man { dir } => cmd_man(&dir)?,
+        Command::Watch {
+            dir,
+            every,
+            update,
+            fail_on,
+            once,
+        } => {
+            let dir = dir.unwrap_or_else(|| PathBuf::from("."));
+            cmd_watch(&store_dir, cfg, &dir, every, update, fail_on, once).await?
+        }
         Command::Sbom { dir, format, out } => cmd_sbom(
             &dir.unwrap_or_else(|| PathBuf::from(".")),
             &format,
@@ -1978,6 +2011,145 @@ fn cmd_completions(shell: Shell) {
     clap_complete::generate(shell, &mut cmd, "exfil", &mut std::io::stdout());
 }
 
+/// `30s`, `15m`, `6h` or `1d` as a duration; a bare number is seconds.
+fn parse_interval(s: &str) -> std::result::Result<std::time::Duration, String> {
+    let raw = s.trim().to_ascii_lowercase();
+    let (num, unit) = match raw.find(|c: char| !c.is_ascii_digit()) {
+        Some(i) => raw.split_at(i),
+        None => (raw.as_str(), "s"),
+    };
+    let n: u64 = num
+        .parse()
+        .map_err(|_| format!("{s:?} is not a number followed by s, m, h or d"))?;
+    let secs = match unit {
+        "s" => n,
+        "m" => n * 60,
+        "h" => n * 3600,
+        "d" => n * 86_400,
+        _ => return Err(format!("{s:?}: the unit must be s, m, h or d")),
+    };
+    if secs < 10 {
+        return Err("the interval must be at least 10s".into());
+    }
+    Ok(std::time::Duration::from_secs(secs))
+}
+
+/// What a finding is remembered by between rounds: like a baseline, the line
+/// is left out so an edit above a finding doesn't make it new.
+fn watch_key(m: &exfil_core::Match) -> (String, String, String) {
+    (
+        m.rule.clone(),
+        m.path.clone(),
+        m.snippet.as_str().to_string(),
+    )
+}
+
+/// The unsuppressed findings stored under `dir`.
+async fn watch_findings(
+    store_dir: &std::path::Path,
+    config: Option<&std::path::Path>,
+    scope: &[String],
+) -> Result<Vec<exfil_core::Match>> {
+    let store = open_findings(store_dir, config).await?;
+    let found = gate_findings(&store, Some(scope), None).await?;
+    Ok(exfil_engine::suppress::apply(found).0)
+}
+
+/// Scan `dir` every `every`, printing findings that weren't stored before.
+async fn cmd_watch(
+    store_dir: &std::path::Path,
+    config: Option<&std::path::Path>,
+    dir: &std::path::Path,
+    every: std::time::Duration,
+    update: bool,
+    fail_on: Option<exfil_core::Severity>,
+    once: bool,
+) -> Result<()> {
+    if !dir.is_dir() {
+        anyhow::bail!("{} is not a directory", dir.display());
+    }
+    let scope = exfil_engine::setup::scope_forms(dir);
+    loop {
+        if update {
+            let catalog = open_catalog(config).await?;
+            // A failed update still leaves the old data, so keep scanning.
+            if let Err(e) = cmd_datasets_update(config, &catalog, None, false).await {
+                eprintln!("update failed: {e:#}");
+            }
+        }
+        let before: std::collections::HashSet<_> = watch_findings(store_dir, config, &scope)
+            .await?
+            .iter()
+            .map(watch_key)
+            .collect();
+        cmd_scan(
+            store_dir,
+            config,
+            Some(dir.display().to_string()),
+            None,
+            None,
+            false,
+            None,
+            Some(ScanMode::Passive),
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            DEFAULT_MODEL,
+            None,
+        )
+        .await?;
+        let new: Vec<_> = watch_findings(store_dir, config, &scope)
+            .await?
+            .into_iter()
+            .filter(|m| !before.contains(&watch_key(m)))
+            .collect();
+        if new.is_empty() {
+            println!("no new findings");
+        } else {
+            println!("{} new finding(s):", new.len());
+            for m in &new {
+                println!("{}", exfil_report::fit::line(m, progress::display_width()));
+            }
+        }
+        if let Some(threshold) = fail_on {
+            let breaching = new
+                .iter()
+                .filter(|m| m.severity.is_some_and(|s| s.weight() >= threshold.weight()))
+                .count();
+            if breaching > 0 {
+                eprintln!("\u{2717} {breaching} new finding(s) at or above {threshold:?}");
+                std::process::exit(2);
+            }
+        }
+        if once {
+            return Ok(());
+        }
+        println!("next scan in {}", humanize(every));
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// `90s` → `1m30s`, `3600s` → `1h`.
+fn humanize(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    let (h, m, sec) = (s / 3600, s % 3600 / 60, s % 60);
+    let mut out = String::new();
+    if h > 0 {
+        out += &format!("{h}h");
+    }
+    if m > 0 {
+        out += &format!("{m}m");
+    }
+    if sec > 0 || out.is_empty() {
+        out += &format!("{sec}s");
+    }
+    out
+}
+
 /// Write an SBOM of `dir` in `format` to `out` or stdout.
 fn cmd_sbom(dir: &std::path::Path, format: &str, out: Option<&std::path::Path>) -> Result<()> {
     // Check the format before walking, and before `out` is truncated.
@@ -2081,7 +2253,23 @@ fn confirm(question: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_plugin_field, gate_findings, resolve_plugin_setting};
+    use super::{
+        find_plugin_field, gate_findings, humanize, parse_interval, resolve_plugin_setting,
+    };
+
+    #[test]
+    fn intervals_take_a_unit_and_a_floor() {
+        use std::time::Duration;
+        assert_eq!(parse_interval("90"), Ok(Duration::from_secs(90)));
+        assert_eq!(parse_interval("15m"), Ok(Duration::from_secs(900)));
+        assert_eq!(parse_interval("6H"), Ok(Duration::from_secs(21_600)));
+        assert_eq!(parse_interval("1d"), Ok(Duration::from_secs(86_400)));
+        assert!(parse_interval("5s").is_err());
+        assert!(parse_interval("1w").is_err());
+        assert!(parse_interval("soon").is_err());
+        assert_eq!(humanize(Duration::from_secs(5400)), "1h30m");
+        assert_eq!(humanize(Duration::from_secs(45)), "45s");
+    }
 
     /// A crawl or process scan gates on its own findings, not on a tree
     /// scan's findings in the same store.

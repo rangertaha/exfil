@@ -10,6 +10,9 @@ and this project adheres to
 
 ### Added
 
+- `exfil watch` rescans a directory on an interval, optionally refreshing
+  datasets first, and prints only new findings. `--fail-on` exits 2 on a new
+  one, and `--once` runs a single round for cron or a systemd timer.
 - A GitHub Action (`uses: rangertaha/exfil@main`) that installs exfil, scans,
   uploads SARIF to code scanning and applies `--fail-on`, and a pre-commit
   hook. The CI guide documents the exit codes.

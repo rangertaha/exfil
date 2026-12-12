@@ -305,6 +305,7 @@ exfil plugin config scan   # interactive: prompts for top-ports, pre-filled with
 | `exfil store clean [-y]` | Delete the findings store (asks first on a terminal; `-y` skips) |
 | `exfil completions <shell>` | Print a shell completion script (bash, zsh, fish, powershell, elvish) |
 | `exfil man <dir>` | Write man pages for exfil and every subcommand |
+| `exfil watch [dir]` | Scan on an interval (`--every 6h`) and print only new findings; `--once` for cron |
 | `exfil sbom [dir]` | Write a CycloneDX (`-f cyclonedx`, default) or SPDX (`-f spdx`) SBOM of the packages in a directory |
 | `exfil baseline [dir]` | Hide the findings stored for a directory from future reports (see [Suppressing Findings](suppressing.md)) |
 
@@ -391,6 +392,22 @@ a private collection go in the URL:
 taxii2+https://taxii.example.com/api/collections/<id>/objects/
 taxii2+https://user:pass@taxii.example.com/api/collections/<id>/objects/
 ```
+
+## Watch mode
+
+`exfil watch` scans a directory on an interval and prints only the findings
+that weren't there before each round. Suppressed findings don't count.
+
+```sh
+exfil watch . --every 6h --update            # refresh datasets, scan, repeat
+exfil watch . --once --update --fail-on high # one round, for cron or a timer
+```
+
+`--update` refreshes the `[[update]]` datasets first, so a new advisory for a
+dependency you already have shows up as a new finding. With `--fail-on`, a new
+finding at or above that level stops watch with exit code 2, so cron mail or
+a systemd `OnFailure=` unit can alert you. The store keeps what was found, so
+`--once` compares against the previous run even across restarts.
 
 ## SBOM
 
