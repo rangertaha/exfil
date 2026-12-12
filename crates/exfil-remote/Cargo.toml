@@ -12,7 +12,7 @@ exfil-task = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 tokio = { workspace = true }
-gethostname = "0.5"
+gethostname = "1.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 regex = "1"
 fantoccini = { version = "0.22", default-features = false, features = ["rustls-tls"] }
