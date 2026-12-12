@@ -73,7 +73,7 @@ big into a GitHub issue.
 - [ ] Windows base image inventory
 - [ ] Remote Windows hosts over WinRM or SMB
 - [x] Package targets: `npm://`, `pypi://`, `crates://`
-- [ ] More package targets: Maven Central, RubyGems, Go modules, NuGet
+- [x] More package targets: Maven Central, RubyGems, Go modules, NuGet
 - [x] Git repository targets, including secrets in history
 - [ ] Cloud storage targets: `s3://`, `gs://`, `az://`
 - [ ] Datastore targets: Elasticsearch, OpenSearch, FTP

@@ -22,8 +22,9 @@ Every surface goes through the same scanners and into the same findings graph.
   `oci://PATH` and `docker-archive://PATH` scan an image you already have.
 - Git history: `exfil scan git+https://URL` (or `git+file://PATH`) scans
   every file any commit ever held, so a deleted secret still turns up.
-- Published packages: `exfil scan npm://NAME`, `pypi://NAME` or
-  `crates://NAME` downloads the package, checks its digest and scans it.
+- Published packages: `exfil scan npm://NAME` (or `pypi://`, `crates://`,
+  `gem://`, `nuget://`, `maven://GROUP:ARTIFACT`, `go://MODULE`) downloads
+  the package, checks its digest and scans it.
 - Container and package artifacts: zip/jar/war/tar/tar.gz/gz archives (image
   layers and build outputs included) are unpacked into virtual files and
   scanned like any other file. Depth and size are capped against zip bombs.

@@ -110,6 +110,10 @@ and this project adheres to
   the digest the registry publishes, and scan its files. Scoped npm names
   work (`npm://@babel/core`). PyPI takes the source distribution when there
   is one.
+- `gem://`, `nuget://`, `maven://GROUP:ARTIFACT` and `go://MODULE` package
+  targets. Maven jars are checked against the strongest checksum file
+  Central publishes, NuGet packages against the catalog's SHA-512, and Go
+  module zips against the Go checksum database.
 - `exfil scan oci://PATH` and `docker-archive://PATH` scan an image saved
   to disk (an OCI layout or a `docker save` archive, as a directory or a
   tar), and `docker-daemon://NAME`, `podman://NAME` and `containerd://NAME`
