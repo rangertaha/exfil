@@ -64,6 +64,10 @@ and this project adheres to
 - SurrealDB's query spill files now live inside each on-disk store (`spill/`)
   instead of a shared `$TMPDIR/surrealdb`.
 - The MCP tests no longer read or write the user's real catalog.
+- Dependency updates: `base64` 0.23, `gethostname` 1.1, `inquire` 0.9,
+  `jsonschema` 0.65, `md-5` 0.11, `roxmltree` 0.21, `tree-sitter` 0.26 (with
+  the C# 0.24 and Go 0.25 grammars), compatible updates to `clap`, `ignore`,
+  `schemars` and others, and newer GitHub Actions in CI.
 
 ### Removed
 

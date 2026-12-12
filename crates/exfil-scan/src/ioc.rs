@@ -106,7 +106,7 @@ impl HashIocScanner {
 
     /// Hex digest of `content` under `algo`.
     fn digest(algo: Algo, content: &[u8]) -> String {
-        use md5::Md5;
+        use md5::{Digest as _, Md5};
         use sha1::Sha1;
         use sha2::{Digest, Sha256};
         match algo {

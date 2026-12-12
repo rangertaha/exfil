@@ -121,7 +121,7 @@ impl ClamavScanner {
     }
 
     fn digest(kind: HashKind, content: &[u8]) -> String {
-        use md5::Md5;
+        use md5::{Digest as _, Md5};
         use sha2::{Digest, Sha256};
         match kind {
             HashKind::Md5 => hex::encode(Md5::digest(content)),
