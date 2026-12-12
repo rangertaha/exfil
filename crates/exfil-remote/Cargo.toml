@@ -26,7 +26,7 @@ flate2 = "1"
 ruzstd = "0.9"
 sha2 = "0.10"
 hex = "0.4"
-base64 = "0.22"
+base64 = "0.23"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tiny_http = { version = "0.12", optional = true }
 chromiumoxide = "0.9"
