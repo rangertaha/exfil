@@ -95,6 +95,30 @@ impl Target {
         matches!(self, Target::Tcp(_) | Target::Web { .. })
     }
 
+    /// Refuse a scan the caller didn't permit: a local path that doesn't
+    /// exist (a typo, not an empty tree), a remote target under `Passive`,
+    /// and a probe of someone else's system without `Active`. `what` names
+    /// the target in the error.
+    pub fn check_allowed(&self, what: &str, mode: Option<Mode>) -> anyhow::Result<()> {
+        if let Target::Path(p) = self {
+            anyhow::ensure!(p.exists(), "{} does not exist", p.display());
+            return Ok(());
+        }
+        if matches!(self, Target::Processes) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            mode != Some(Mode::Passive),
+            "--passive was given, but {what} is not local"
+        );
+        anyhow::ensure!(
+            !self.needs_active_flag() || mode == Some(Mode::Active),
+            "{what} would reach a remote system; pass --active to permit it (authorized \
+             testing only)"
+        );
+        Ok(())
+    }
+
     /// Whether a [`ScanPlan`](exfil_engine::ScanPlan) means anything for this
     /// target.
     ///

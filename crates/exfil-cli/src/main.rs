@@ -953,31 +953,10 @@ async fn cmd_scan(
     };
     let target = target::parse(spec.as_deref(), &opts)?;
 
-    // A missing path is a typo, not an empty tree: otherwise `--fail-on`
-    // passes on a tree it never read.
-    if let Target::Path(p) = &target {
-        if !p.exists() {
-            anyhow::bail!("{} does not exist", p.display());
-        }
-    }
-
-    // Network access needs `--active`; a colon in the target isn't enough.
-    // `image://` reaches a registry too, but the scheme is already an
-    // explicit opt-in, so only `--passive` refuses it.
-    let reaches_out = !matches!(target, Target::Path(_) | Target::Processes);
-    if reaches_out {
-        let what = spec.as_deref().unwrap_or("this target");
-        // Before the general case so `--passive` gets its own error.
-        if mode == Some(ScanMode::Passive) {
-            anyhow::bail!("--passive was given, but {what} is not local");
-        }
-        if target.needs_active_flag() && mode != Some(ScanMode::Active) {
-            anyhow::bail!(
-                "{what} would reach a remote system; pass --active to permit \
-                 it (authorized testing only)"
-            );
-        }
-    }
+    // A missing path would let `--fail-on` pass on a tree it never read, and
+    // network access needs `--active`. `image://` reaches a registry too, but
+    // the scheme is already an explicit opt-in, so only `--passive` refuses it.
+    target.check_allowed(spec.as_deref().unwrap_or("this target"), mode)?;
 
     announce(&target, opts.ports.is_some());
     // Ranking and budgets only apply to a local tree walk; reject them
