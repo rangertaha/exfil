@@ -42,7 +42,7 @@ jobs:
           echo "STAMP=$(date -u +%Y%m%d%H%M)" >> "$GITHUB_ENV"
           echo "building datasets with exfil $tag"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ steps.release.outputs.tag }}
           persist-credentials: false
