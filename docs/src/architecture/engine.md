@@ -346,7 +346,10 @@ flowchart TD
 - Every expanded file gets a `contained_in` edge to its container's hash, so the
   graph knows which archive a finding came from.
 - Recursion stops at `MAX_EXPAND_DEPTH = 8`, a limit against hostile
-  zip-in-zip-in-zip bombs.
+  zip-in-zip-in-zip bombs. The archive at the bottom is marked
+  `Examined::Partial`, so the summary counts it as only partly read and the
+  next scan reads it again. An archive an expander couldn't read whole is
+  marked the same way.
 
 A test zips a secret with no copy on disk, scans it, and checks that both the
 archive and its inner file are recorded and linked.

@@ -88,12 +88,16 @@ pub struct Unexamined {
     pub oversize: u64,
     /// A task failed on this file. Its findings are unknown, not absent.
     pub failed: u64,
+    /// A container (archive, disc image, database) whose contents were only
+    /// partly read: a size or count cap, a read error, or nesting past
+    /// `MAX_EXPAND_DEPTH`.
+    pub partial: u64,
 }
 
 impl Unexamined {
     /// Total files not searched.
     pub fn total(&self) -> u64 {
-        self.oversize + self.failed
+        self.oversize + self.failed + self.partial
     }
 
     /// Whether anything went unsearched.
@@ -109,6 +113,9 @@ impl Unexamined {
         }
         if self.failed > 0 {
             parts.push(format!("{} failed", self.failed));
+        }
+        if self.partial > 0 {
+            parts.push(format!("{} only partly read", self.partial));
         }
         parts.join(", ")
     }
@@ -171,6 +178,8 @@ enum Examined {
     Oversize,
     /// A task returned an error for this file.
     Failed,
+    /// A container whose contents were only partly expanded.
+    Partial,
 }
 
 /// What a walker thread concluded about one on-disk file. A single archive
@@ -791,6 +800,7 @@ async fn persist_file_result_inner(
         Examined::Yes => {}
         Examined::Oversize => summary.unexamined.oversize += 1,
         Examined::Failed => summary.unexamined.failed += 1,
+        Examined::Partial => summary.unexamined.partial += 1,
     }
     // One transaction per file. Replace, don't append: stale findings for
     // this content are removed before the new ones go in.
@@ -968,7 +978,7 @@ pub async fn scan_remote(
         matches.extend(extra);
         results.push(FileResult {
             meta,
-            examined: examined_state(oversize, processed.failed),
+            examined: examined_state(oversize, processed.failed, processed.incomplete),
             matches,
             ast: processed.ast,
             indicators: processed.indicators,
@@ -1110,7 +1120,7 @@ fn process_file(
     };
     results.push(FileResult {
         meta,
-        examined: examined_state(oversize, processed.failed),
+        examined: examined_state(oversize, processed.failed, processed.incomplete),
         matches: processed.matches,
         ast: processed.ast,
         indicators: processed.indicators,
@@ -1129,12 +1139,16 @@ fn process_file(
     Ok(WalkOutcome::Scanned(results))
 }
 
-/// Classify one file's treatment from the two ways content goes unsearched.
-fn examined_state(oversize: bool, failed: bool) -> Examined {
-    match (oversize, failed) {
-        (true, _) => Examined::Oversize,
-        (_, true) => Examined::Failed,
-        _ => Examined::Yes,
+/// Classify one file's treatment from the ways content goes unsearched.
+fn examined_state(oversize: bool, failed: bool, partial: bool) -> Examined {
+    if oversize {
+        Examined::Oversize
+    } else if failed {
+        Examined::Failed
+    } else if partial {
+        Examined::Partial
+    } else {
+        Examined::Yes
     }
 }
 
@@ -1144,6 +1158,8 @@ struct Processed {
     /// Whether a task errored, so a failed scan isn't mistaken for a clean
     /// file.
     failed: bool,
+    /// Whether a container task left part of this file unexpanded.
+    incomplete: bool,
     matches: Vec<Match>,
     expanded: Vec<exfil_core::VirtualFile>,
     ast: Option<exfil_task::Ast>,
@@ -1172,6 +1188,7 @@ fn run_pipeline(path: &Path, content: Vec<u8>, pipeline: &Pipeline) -> Processed
         // A task that failed is reported, but what the others found is kept.
         Ok(out) => Processed {
             failed: !out.errors.is_empty(),
+            incomplete: out.incomplete,
             matches: out.matches,
             expanded: out.expanded,
             ast: out.ast,
@@ -1194,16 +1211,16 @@ fn expand_into(
     depth: u32,
     out: &mut Vec<FileResult>,
 ) {
-    if depth > MAX_EXPAND_DEPTH {
-        return;
-    }
     for vf in expanded {
         let hash = record_id(&blake3::hash(&vf.content).to_hex(), &vf.path);
         let size = vf.content.len() as u64;
         let vpath = PathBuf::from(&vf.path);
         let processed = run_pipeline(&vpath, vf.content, pipeline);
+        // Past the depth cap, what this file holds is not expanded. Say so
+        // on this file, rather than drop its contents unnoticed.
+        let too_deep = depth >= MAX_EXPAND_DEPTH && !processed.expanded.is_empty();
         out.push(FileResult {
-            examined: examined_state(false, processed.failed),
+            examined: examined_state(false, processed.failed, processed.incomplete || too_deep),
             meta: FileMeta {
                 path: vf.path.clone(),
                 abs: vf.path,
@@ -1223,7 +1240,9 @@ fn expand_into(
             contained_in: Some(container_hash.to_string()),
             replaces_path: false,
         });
-        expand_into(&hash, processed.expanded, host, pipeline, depth + 1, out);
+        if !too_deep {
+            expand_into(&hash, processed.expanded, host, pipeline, depth + 1, out);
+        }
     }
 }
 
@@ -1373,6 +1392,59 @@ mod tests {
                 s.unexamined.failed, 1,
                 "pass {pass}: the inner entry failed"
             );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A zip holding `inner` under `name`.
+    fn zip_of(name: &str, inner: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut bytes = Vec::new();
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
+        let opts: zip::write::FileOptions<()> = zip::write::FileOptions::default();
+        w.start_file(name, opts).unwrap();
+        w.write_all(inner).unwrap();
+        w.finish().unwrap();
+        bytes
+    }
+
+    /// Archives nested past the depth cap are reported as partly read and
+    /// read again next scan, never dropped silently.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn archives_nested_past_the_depth_cap_are_reported() {
+        let base = std::env::temp_dir().join(format!("exfil-engine-deep-{}", std::process::id()));
+        let tree = base.join("tree");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&tree).unwrap();
+        let pipeline =
+            Pipeline::new(vec![Box::new(exfil_scan::ArchiveExpander::default())]).unwrap();
+        let store = Store::open_findings(&base.join("store")).await.unwrap();
+        let plan = ScanPlan {
+            ruleset: "r".into(),
+            ..Default::default()
+        };
+
+        // At the cap: everything is read.
+        let mut bytes = zip_of("notes.txt", b"plain text\n");
+        for _ in 1..MAX_EXPAND_DEPTH {
+            bytes = zip_of("inner.zip", &bytes);
+        }
+        std::fs::write(tree.join("ok.zip"), &bytes).unwrap();
+        let s = scan_with_plan(&tree, &pipeline, &store, None, None, &plan)
+            .await
+            .unwrap();
+        assert_eq!(s.unexamined.partial, 0);
+        assert!(s.is_complete());
+
+        // One level more: the innermost zip is not opened, and that shows. On
+        // the second pass too, so deep.zip was read again, not skipped.
+        std::fs::write(tree.join("deep.zip"), zip_of("inner.zip", &bytes)).unwrap();
+        for pass in 0..2 {
+            let s = scan_with_plan(&tree, &pipeline, &store, None, None, &plan)
+                .await
+                .unwrap();
+            assert_eq!(s.unexamined.partial, 1, "pass {pass}");
+            assert!(!s.is_complete(), "pass {pass}");
         }
         let _ = std::fs::remove_dir_all(&base);
     }

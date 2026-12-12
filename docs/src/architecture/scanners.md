@@ -119,6 +119,11 @@ flowchart TD
 - Decompression is bounded at the source. `gunzip` wraps the decoder in
   `.take(cap)`, so a 10 KB gz that expands to 10 GB gets cut off and can't use
   up memory.
+- Whatever a cap or a read error leaves out is recorded. The expander returns
+  `Expanded { files, complete }`, and an archive with `complete: false` is
+  counted as only partly read, not as clean. An oversize zip or tar entry is
+  skipped whole, never scanned cut short. A `.gz` past the cap keeps its
+  prefix, since plain text still reads in order.
 - Zip-slip has no effect. Entry names may contain `../` or absolute paths, but
   they're only used to build a display path `container!inner`. Nothing is
   written to disk (expanded entries are in-memory `VirtualFile`s), so a

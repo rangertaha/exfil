@@ -1,5 +1,5 @@
 //! SQLite database expansion: a [`FileTask`] that turns a `.db`/`.sqlite`
-//! file's tables into [`VirtualFile`]s of flattened row text. Same
+//! file's tables into [`VirtualFile`](exfil_core::VirtualFile)s of flattened row text. Same
 //! `Bytes -> Files` edge as [`ArchiveExpander`](crate::ArchiveExpander).
 //!
 //! One virtual file per table (`container!table`), one line per row
@@ -16,8 +16,8 @@
 use std::path::Path;
 
 use anyhow::Result;
-use exfil_core::VirtualFile;
-use exfil_task::{Artifact, ArtifactKind, FileTask};
+
+use exfil_task::{Artifact, ArtifactKind, Expanded, FileTask};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 
@@ -115,11 +115,11 @@ impl FileTask for SqliteExpander {
         };
         // Many apps use `.db` for other formats, so check the magic first.
         if !bytes.starts_with(SQLITE_MAGIC) {
-            return Ok(Artifact::Files(Vec::new()));
+            return Ok(Artifact::Files(Expanded::all(Vec::new())));
         }
         // Refuse an oversize database before staging it to disk, not after.
         if bytes.len() > self.limits.max_input_bytes {
-            return Ok(Artifact::Files(Vec::new()));
+            return Ok(Artifact::Files(Expanded::unreadable()));
         }
         let container = path.to_string_lossy();
         Ok(Artifact::Files(expand_sqlite(
@@ -132,19 +132,19 @@ impl FileTask for SqliteExpander {
 
 /// Load `bytes` as a SQLite database (via a temp file) and flatten each user
 /// table into one virtual file, bounded by `limits`.
-fn expand_sqlite(container: &str, bytes: &[u8], limits: &Limits) -> Vec<VirtualFile> {
+fn expand_sqlite(container: &str, bytes: &[u8], limits: &Limits) -> Expanded {
     let Ok(tmp) = tempfile::NamedTempFile::new() else {
-        return Vec::new();
+        return Expanded::unreadable();
     };
     if std::fs::write(tmp.path(), bytes).is_err() {
-        return Vec::new();
+        return Expanded::unreadable();
     }
     let Ok(conn) = Connection::open_with_flags(tmp.path(), OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-        return Vec::new();
+        return Expanded::unreadable();
     };
 
     let Ok(tables) = list_tables(&conn) else {
-        return Vec::new();
+        return Expanded::unreadable();
     };
 
     // Every table is examined; only non-empty ones spend budget, so empty
@@ -152,18 +152,21 @@ fn expand_sqlite(container: &str, bytes: &[u8], limits: &Limits) -> Vec<VirtualF
     let mut out = crate::container::Emitter::new(container, limits.shared());
     for table in tables.iter() {
         if out.is_full() {
+            out.left_out();
             break;
         }
-        let Ok(text) = flatten_table(&conn, table, limits) else {
+        let Ok((text, whole)) = flatten_table(&conn, table, limits) else {
+            out.left_out();
             continue;
         };
+        if !whole {
+            out.left_out();
+        }
         if text.is_empty() {
             continue;
         }
         // Clamped, not skipped: a prefix of a table is still readable.
-        if out.push_clamped(table, text.into_bytes()).is_stop() {
-            break;
-        }
+        out.push_clamped(table, text.into_bytes());
     }
     out.finish()
 }
@@ -179,8 +182,12 @@ fn list_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
 
 /// Flatten one table into `col1=val1 col2=val2 ...` lines, one per row, NULLs
 /// omitted and blobs as a byte count. Bounded by `limits.max_rows_per_table`
-/// and `limits.per_table`.
-fn flatten_table(conn: &Connection, table: &str, limits: &Limits) -> rusqlite::Result<String> {
+/// and `limits.per_table`; the flag is false when rows were left unread.
+fn flatten_table(
+    conn: &Connection,
+    table: &str,
+    limits: &Limits,
+) -> rusqlite::Result<(String, bool)> {
     // Quote the name (doubling `"`): table names can contain anything.
     let quoted = table.replace('"', "\"\"");
     let mut stmt = conn.prepare(&format!("SELECT * FROM \"{quoted}\""))?;
@@ -191,7 +198,7 @@ fn flatten_table(conn: &Connection, table: &str, limits: &Limits) -> rusqlite::R
     let mut row_count = 0usize;
     while let Some(row) = rows.next()? {
         if row_count >= limits.max_rows_per_table || out.len() >= limits.per_table {
-            break;
+            return Ok((out, false));
         }
         let mut line = String::new();
         for (i, col) in columns.iter().enumerate() {
@@ -213,12 +220,13 @@ fn flatten_table(conn: &Connection, table: &str, limits: &Limits) -> rusqlite::R
         out.push_str(&line);
         row_count += 1;
     }
-    Ok(out)
+    Ok((out, true))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use exfil_core::VirtualFile;
 
     fn sqlite_of(setup: &[&str]) -> Vec<u8> {
         let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -233,11 +241,12 @@ mod tests {
     fn run(path: &str, bytes: Vec<u8>) -> Vec<VirtualFile> {
         let exp = SqliteExpander::default();
         assert!(exp.applies(Path::new(path)), "should apply to {path}");
-        let Artifact::Files(files) = exp.run(Path::new(path), &Artifact::Bytes(bytes)).unwrap()
+        let Artifact::Files(out) = exp.run(Path::new(path), &Artifact::Bytes(bytes)).unwrap()
         else {
             panic!("expander must produce Files");
         };
-        files
+        assert!(out.complete, "{path} should expand whole");
+        out.files
     }
 
     #[test]
@@ -285,12 +294,13 @@ mod tests {
             max_tables: 3,
             ..Limits::default()
         });
-        let Artifact::Files(files) = exp
+        let Artifact::Files(out) = exp
             .run(Path::new("app.db"), &Artifact::Bytes(sqlite_of(&refs)))
             .unwrap()
         else {
             unreachable!()
         };
+        let files = out.files;
         assert_eq!(files.len(), 1, "only the non-empty table emits: {files:?}");
         assert_eq!(files[0].path, "app.db!zdata");
     }
@@ -357,14 +367,16 @@ mod tests {
             max_rows_per_table: 3,
             ..Limits::default()
         });
-        let Artifact::Files(files) = exp
+        let Artifact::Files(out) = exp
             .run(Path::new("app.db"), &Artifact::Bytes(bytes))
             .unwrap()
         else {
             unreachable!()
         };
+        let files = out.files;
         let text = String::from_utf8(files[0].content.clone()).unwrap();
         assert_eq!(text.lines().count(), 3, "row cap must bound the output");
+        assert!(!out.complete, "rows 4..10 were never searched");
     }
 
     #[test]
@@ -378,25 +390,28 @@ mod tests {
             max_input_bytes: 8, // smaller than the 16-byte magic header
             ..Limits::default()
         });
-        let Artifact::Files(files) = exp
+        let Artifact::Files(out) = exp
             .run(Path::new("app.db"), &Artifact::Bytes(bytes.clone()))
             .unwrap()
         else {
             unreachable!()
         };
+        let files = out.files;
         assert!(files.is_empty(), "oversize database must yield no files");
+        assert!(!out.complete);
 
         // The same database expands normally once the cap allows it.
         let exp = SqliteExpander::with_limits(Limits {
             max_input_bytes: bytes.len(),
             ..Limits::default()
         });
-        let Artifact::Files(files) = exp
+        let Artifact::Files(out) = exp
             .run(Path::new("app.db"), &Artifact::Bytes(bytes))
             .unwrap()
         else {
             unreachable!()
         };
+        let files = out.files;
         assert_eq!(
             files.len(),
             1,

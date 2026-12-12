@@ -834,6 +834,24 @@ First tagged release.
 
 ### Fixed
 
+- Archives, disc images and SQLite files that were only partly read now say
+  so. A tar entry over 32 MiB was cut to 32 MiB and scanned as if that were
+  the whole file; now it's skipped like an oversize zip entry. Entries left
+  out by a size or count cap, a read error, a cut-off gzip stream, or nesting
+  more than 8 archives deep used to vanish without a word. Now the container
+  shows up as "only partly read" in the scan summary and in the `--fail-on`
+  "went unsearched" warning, and the next scan reads it again. A file that's
+  only named like an archive (no zip, gzip or ustar magic) isn't counted.
+- A rescan that finds no AST or indicators in a file now removes the ones an
+  earlier scan stored, instead of keeping them.
+- Crates from a private registry in `Cargo.lock` were matched against
+  crates.io advisories, so a private crate named like a public one could get
+  its CVEs. Only crates.io sources are matched now; the rest are skipped like
+  git and path dependencies.
+- Two pulls of the same image could write into each other's layer temp files,
+  and a damaged layer could end up in the cache. Each pull now writes its own
+  temp files and renames the verified tar into place.
+
 - Popular packages were reported as typosquats of each other. `nuxt` and
   `nest` are one edit from `next`, and `preact` is one edit from `react`, so
   all three were flagged `High` and failed a healthy build under

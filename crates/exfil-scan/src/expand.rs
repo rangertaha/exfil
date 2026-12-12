@@ -1,5 +1,5 @@
 //! Archive expansion: a [`FileTask`] that turns an archive's bytes into the
-//! [`VirtualFile`]s inside it.
+//! [`VirtualFile`](exfil_core::VirtualFile)s inside it.
 //!
 //! This is the `Bytes -> Files` edge. The engine feeds the files back through
 //! the pipeline (with a depth cap), and each gets a `contained_in` edge to the
@@ -12,7 +12,8 @@
 //!
 //! Bounded by [`container::Limits`](crate::container::Limits) (per-file,
 //! total, and file-count caps) against decompression bombs. Unreadable
-//! archives yield no files rather than failing the scan.
+//! archives yield no files rather than failing the scan, and whatever a cap
+//! or an error leaves out marks the archive as not fully examined.
 //!
 //! The caps bound output, not how much of the archive is inspected, so
 //! padding can't push a payload out of reach.
@@ -21,8 +22,8 @@ use std::io::Read;
 use std::path::Path;
 
 use anyhow::Result;
-use exfil_core::VirtualFile;
-use exfil_task::{Artifact, ArtifactKind, FileTask};
+
+use exfil_task::{Artifact, ArtifactKind, Expanded, FileTask};
 
 use crate::container::{Emitter, Limits};
 
@@ -90,85 +91,126 @@ impl FileTask for ArchiveExpander {
             anyhow::bail!("archive-expand: expected Bytes input");
         };
         let container = path.to_string_lossy();
-        let files = match Self::kind_of(path) {
+        let expanded = match Self::kind_of(path) {
             Some(Kind::Zip) => expand_zip(&container, bytes, &self.limits),
             Some(Kind::Tar) => expand_tar(&container, bytes, &self.limits),
+            Some(Kind::TarGz) if !bytes.starts_with(GZIP_MAGIC) => Expanded::all(Vec::new()),
             Some(Kind::TarGz) => {
-                let decoded = gunzip(bytes, self.limits.max_total_bytes);
-                expand_tar(&container, &decoded, &self.limits)
+                let (decoded, whole) = gunzip(bytes, self.limits.max_total_bytes);
+                let mut expanded = expand_tar(&container, &decoded, &self.limits);
+                expanded.complete &= whole;
+                expanded
             }
             Some(Kind::Gz) => expand_gz(path, &container, bytes, &self.limits),
-            None => Vec::new(),
+            None => Expanded::all(Vec::new()),
         };
-        Ok(Artifact::Files(files))
+        Ok(Artifact::Files(expanded))
     }
 }
 
-/// Decompress a gzip stream, every member of it, bounded by `cap` bytes.
-fn gunzip(bytes: &[u8], cap: usize) -> Vec<u8> {
+const GZIP_MAGIC: &[u8] = &[0x1f, 0x8b];
+
+/// A file named like an archive that couldn't be opened. Broken if it has the
+/// format's magic, so part of it went unread; otherwise it just isn't an
+/// archive, and the other tasks already scanned its bytes.
+fn not_read(has_magic: bool) -> Expanded {
+    if has_magic {
+        Expanded::unreadable()
+    } else {
+        Expanded::all(Vec::new())
+    }
+}
+
+/// Decompress a gzip stream, every member of it, up to `cap` bytes. The flag
+/// is false when the stream was corrupt or went past the cap.
+fn gunzip(bytes: &[u8], cap: usize) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     let decoder = flate2::read::MultiGzDecoder::new(bytes);
-    let _ = decoder.take(cap as u64).read_to_end(&mut out);
-    out
+    // One byte over the cap tells a stream that ends at the cap from one
+    // that keeps going.
+    let read = decoder.take(cap as u64 + 1).read_to_end(&mut out);
+    let whole = read.is_ok() && out.len() <= cap;
+    out.truncate(cap);
+    (out, whole)
 }
 
 /// Expand a zip archive, skipping directories and oversize entries.
 ///
 /// Walks the whole central directory; only entries that yield a file spend
 /// budget, so padding with empty entries can't hide what follows.
-fn expand_zip(container: &str, bytes: &[u8], limits: &Limits) -> Vec<VirtualFile> {
+fn expand_zip(container: &str, bytes: &[u8], limits: &Limits) -> Expanded {
     let reader = std::io::Cursor::new(bytes);
     let Ok(mut archive) = zip::ZipArchive::new(reader) else {
-        return Vec::new();
+        return not_read(bytes.starts_with(b"PK"));
     };
     let mut out = Emitter::new(container, *limits);
     for i in 0..archive.len() {
-        if out.is_full() {
-            break;
-        }
         let Ok(entry) = archive.by_index(i) else {
+            out.left_out();
             continue;
         };
         if !entry.is_file() {
             continue;
         }
+        if out.is_full() {
+            out.left_out();
+            break;
+        }
         // Refuse on the declared size before decompressing.
         if entry.size() as usize > limits.max_file_bytes {
+            out.left_out();
             continue;
         }
         // Skip names that aren't valid UTF-8 rather than guess an encoding.
         let Ok(name) = entry.name().map(|n| n.to_string()) else {
+            out.left_out();
             continue;
         };
         let mut buf = Vec::new();
         if entry
-            .take(limits.max_file_bytes as u64)
+            .take(limits.max_file_bytes as u64 + 1)
             .read_to_end(&mut buf)
             .is_err()
         {
+            out.left_out();
             continue;
         }
         // Oversize entries are dropped, not clamped: half a deflate stream is
-        // useless.
-        if out.push(&name, buf).is_stop() {
-            break;
-        }
+        // useless. The declared size can lie, so this checks again.
+        out.push(&name, buf);
     }
     out.finish()
 }
 
 /// Expand a (already-decompressed) tar archive.
-fn expand_tar(container: &str, bytes: &[u8], limits: &Limits) -> Vec<VirtualFile> {
+fn expand_tar(container: &str, bytes: &[u8], limits: &Limits) -> Expanded {
     let mut archive = tar::Archive::new(std::io::Cursor::new(bytes));
     let Ok(entries) = archive.entries() else {
-        return Vec::new();
+        return Expanded::unreadable();
     };
     let mut out = Emitter::new(container, *limits);
-    for entry in entries.flatten() {
+    for (i, entry) in entries.enumerate() {
+        // A broken header ends the walk: the reader can't find the next one.
+        let Ok(entry) = entry else {
+            // Plain tar has no magic before ustar, so a bad first header
+            // most likely means this isn't a tar at all.
+            if i == 0 && bytes.get(257..262) != Some(b"ustar".as_slice()) {
+                return Expanded::all(Vec::new());
+            }
+            out.left_out();
+            break;
+        };
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
         if out.is_full() {
+            out.left_out();
             break;
         }
-        if !entry.header().entry_type().is_file() {
+        // Skipped whole, like zip: a tar entry cut at the cap would be
+        // scanned as if it were the whole file.
+        if entry.size() > limits.max_file_bytes as u64 {
+            out.left_out();
             continue;
         }
         let name = entry
@@ -177,25 +219,24 @@ fn expand_tar(container: &str, bytes: &[u8], limits: &Limits) -> Vec<VirtualFile
             .unwrap_or_else(|_| "?".into());
         let mut buf = Vec::new();
         if entry
-            .take(limits.max_file_bytes as u64)
+            .take(limits.max_file_bytes as u64 + 1)
             .read_to_end(&mut buf)
             .is_err()
         {
+            out.left_out();
             continue;
         }
-        if out.push(&name, buf).is_stop() {
-            break;
-        }
+        out.push(&name, buf);
     }
     out.finish()
 }
 
 /// Expand a single-member gzip file (`foo.txt.gz` -> `foo.txt`).
-fn expand_gz(path: &Path, container: &str, bytes: &[u8], limits: &Limits) -> Vec<VirtualFile> {
-    let decoded = gunzip(bytes, limits.max_file_bytes);
-    if decoded.is_empty() {
-        return Vec::new();
+fn expand_gz(path: &Path, container: &str, bytes: &[u8], limits: &Limits) -> Expanded {
+    if !bytes.starts_with(GZIP_MAGIC) {
+        return Expanded::all(Vec::new());
     }
+    let (decoded, whole) = gunzip(bytes, limits.max_file_bytes);
     // `strip_suffix`, not `trim_end_matches`, so `archive.gz.gz` becomes
     // `archive.gz`.
     let inner = exfil_core::leaf_name(path)
@@ -203,13 +244,21 @@ fn expand_gz(path: &Path, container: &str, bytes: &[u8], limits: &Limits) -> Vec
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "content".into());
     let mut out = Emitter::new(container, *limits);
-    out.push(&inner, decoded);
+    if !decoded.is_empty() {
+        // Plain text decompresses in order, so the part read is still worth
+        // scanning when the rest is past the cap.
+        out.push_clamped(&inner, decoded);
+    }
+    if !whole {
+        out.left_out();
+    }
     out.finish()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use exfil_core::VirtualFile;
     use std::io::Write;
 
     fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -228,13 +277,115 @@ mod tests {
     }
 
     fn run(path: &str, bytes: Vec<u8>) -> Vec<VirtualFile> {
-        let exp = ArchiveExpander::default();
+        expand(ArchiveExpander::default(), path, bytes).files
+    }
+
+    fn expand(exp: ArchiveExpander, path: &str, bytes: Vec<u8>) -> Expanded {
         assert!(exp.applies(Path::new(path)), "should apply to {path}");
-        let Artifact::Files(files) = exp.run(Path::new(path), &Artifact::Bytes(bytes)).unwrap()
+        let Artifact::Files(out) = exp.run(Path::new(path), &Artifact::Bytes(bytes)).unwrap()
         else {
             panic!("expander must produce Files");
         };
-        files
+        out
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut gz = Vec::new();
+        let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap();
+        gz
+    }
+
+    fn small(max_file_bytes: usize, max_total_bytes: usize) -> ArchiveExpander {
+        ArchiveExpander::with_limits(Limits {
+            max_file_bytes,
+            max_total_bytes,
+            max_files: 100,
+            ..Limits::default()
+        })
+    }
+
+    #[test]
+    fn an_oversize_tar_entry_is_skipped_not_truncated() {
+        let big = vec![b'a'; 2048];
+        let out = expand(
+            small(1024, 1 << 20),
+            "t.tar",
+            tar_of(&[("big.txt", &big), ("small.txt", b"ok")]),
+        );
+        let paths: Vec<&str> = out.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["t.tar!small.txt"],
+            "no 1024-byte stand-in for big.txt"
+        );
+        assert!(!out.complete, "big.txt was never searched");
+    }
+
+    #[test]
+    fn a_tar_gz_past_the_total_cap_is_incomplete() {
+        let data = vec![b'x'; 600];
+        let tar = tar_of(&[("a", &data), ("b", &data)]);
+        let out = expand(small(1 << 20, 1000), "t.tgz", gzip(&tar));
+        assert!(!out.complete);
+    }
+
+    #[test]
+    fn a_gz_past_the_file_cap_keeps_its_prefix_and_is_incomplete() {
+        let out = expand(small(16, 1 << 20), "notes.txt.gz", gzip(&[b'k'; 64]));
+        assert_eq!(out.files.len(), 1);
+        assert_eq!(out.files[0].content.len(), 16);
+        assert!(!out.complete);
+    }
+
+    #[test]
+    fn a_whole_archive_is_complete() {
+        let out = expand(
+            ArchiveExpander::default(),
+            "t.tgz",
+            gzip(&tar_of(&[("a", b"one"), ("b", b"two")])),
+        );
+        assert_eq!(out.files.len(), 2);
+        assert!(out.complete);
+    }
+
+    #[test]
+    fn a_broken_archive_is_incomplete() {
+        let mut zip = zip_of(&[("a", b"one")]);
+        zip.truncate(zip.len() / 2);
+        let out = expand(ArchiveExpander::default(), "broken.zip", zip);
+        assert!(out.files.is_empty());
+        assert!(!out.complete);
+
+        let mut gz = gzip(&[b'x'; 4096]);
+        gz.truncate(gz.len() / 2);
+        assert!(!expand(ArchiveExpander::default(), "broken.gz", gz).complete);
+    }
+
+    #[test]
+    fn a_file_merely_named_like_an_archive_is_not_partial() {
+        for name in ["notes.zip", "notes.tar", "notes.tgz", "notes.gz"] {
+            let out = expand(
+                ArchiveExpander::default(),
+                name,
+                b"just some text\n".to_vec(),
+            );
+            assert!(out.files.is_empty(), "{name}");
+            assert!(out.complete, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_full_archive_with_more_files_is_incomplete() {
+        let e = b"x".as_slice();
+        let exp = ArchiveExpander::with_limits(Limits {
+            max_files: 2,
+            ..Limits::default()
+        });
+        let out = expand(exp, "z.zip", zip_of(&[("a", e), ("b", e), ("c", e)]));
+        assert_eq!(out.files.len(), 2);
+        assert!(!out.complete, "c was never read");
     }
 
     #[test]
@@ -297,12 +448,13 @@ mod tests {
             max_files: 100,
             ..Limits::default()
         });
-        let Artifact::Files(files) = exp
+        let Artifact::Files(out) = exp
             .run(Path::new("a.zip"), &Artifact::Bytes(bytes))
             .unwrap()
         else {
             unreachable!()
         };
+        let files = out.files;
         assert_eq!(files.len(), 1, "oversize entry dropped");
         assert_eq!(files[0].path, "a.zip!small.txt");
     }
@@ -372,12 +524,13 @@ mod tests {
             max_files: 100,
             ..Limits::default()
         });
-        let Artifact::Files(files) = exp
+        let Artifact::Files(out) = exp
             .run(Path::new("z.zip"), &Artifact::Bytes(bytes))
             .unwrap()
         else {
             unreachable!()
         };
+        let files = out.files;
         assert_eq!(files.len(), 2, "third entry exceeds total cap");
     }
 
@@ -391,12 +544,13 @@ mod tests {
             max_files: 2,
             ..Limits::default()
         });
-        let Artifact::Files(files) = exp
+        let Artifact::Files(out) = exp
             .run(Path::new("z.tar"), &Artifact::Bytes(bytes))
             .unwrap()
         else {
             unreachable!()
         };
+        let files = out.files;
         assert_eq!(files.len(), 2, "capped at max_entries");
     }
 
@@ -420,12 +574,13 @@ mod tests {
             max_files: 4,
             ..Limits::default()
         });
-        let Artifact::Files(files) = exp
+        let Artifact::Files(out) = exp
             .run(Path::new("evade.zip"), &Artifact::Bytes(buf))
             .unwrap()
         else {
             unreachable!()
         };
+        let files = out.files;
         assert_eq!(files.len(), 1, "directories must not spend the budget");
         assert_eq!(files[0].path, "evade.zip!payload.env");
     }
@@ -458,12 +613,13 @@ mod tests {
     fn non_archive_run_returns_no_files() {
         // A path the expander doesn't recognize produces an empty Files set.
         let exp = ArchiveExpander::default();
-        let Artifact::Files(files) = exp
+        let Artifact::Files(out) = exp
             .run(Path::new("plain.txt"), &Artifact::Bytes(b"data".to_vec()))
             .unwrap()
         else {
             unreachable!()
         };
+        let files = out.files;
         assert!(files.is_empty());
     }
 

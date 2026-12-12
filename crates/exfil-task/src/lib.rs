@@ -111,13 +111,41 @@ pub enum Artifact {
     /// Raw file bytes.
     Bytes(Vec<u8>),
     /// Files expanded from a container.
-    Files(Vec<VirtualFile>),
+    Files(Expanded),
     /// A parsed AST.
     Ast(Ast),
     /// Observables extracted from content.
     Indicators(Indicators),
     /// Security findings.
     Matches(Vec<Match>),
+}
+
+/// What a container task got out of a container.
+#[derive(Debug, Clone, Default)]
+pub struct Expanded {
+    /// The files read out of it.
+    pub files: Vec<VirtualFile>,
+    /// False when part of the container was left out (a cap, a read error, a
+    /// cut-off stream), so the container must not count as fully examined.
+    pub complete: bool,
+}
+
+impl Expanded {
+    /// Every file in the container, nothing left out.
+    pub fn all(files: Vec<VirtualFile>) -> Self {
+        Self {
+            files,
+            complete: true,
+        }
+    }
+
+    /// Nothing could be read out of the container.
+    pub fn unreadable() -> Self {
+        Self {
+            files: Vec::new(),
+            complete: false,
+        }
+    }
 }
 
 impl Artifact {
@@ -218,6 +246,9 @@ pub struct FileArtifacts {
     pub indicators: Option<Indicators>,
     /// Tasks that failed on this file. Other tasks' results are kept.
     pub errors: Vec<anyhow::Error>,
+    /// A container task left part of this file out, so its contents were
+    /// only partly searched.
+    pub incomplete: bool,
 }
 
 impl Pipeline {
@@ -334,8 +365,12 @@ impl Pipeline {
             match produced {
                 Artifact::Matches(mut m) => out.matches.append(&mut m),
                 Artifact::Files(mut f) => {
-                    out.expanded.append(&mut f);
-                    available.insert(ArtifactKind::Files, Artifact::Files(Vec::new()));
+                    out.expanded.append(&mut f.files);
+                    out.incomplete |= !f.complete;
+                    available.insert(
+                        ArtifactKind::Files,
+                        Artifact::Files(Expanded::all(Vec::new())),
+                    );
                 }
                 Artifact::Ast(ast) => {
                     // Persisted, and also an input for Ast -> Matches tasks.
@@ -592,7 +627,10 @@ mod tests {
     #[test]
     fn artifact_kind_tags_match_variants() {
         assert_eq!(Artifact::Bytes(vec![]).kind(), ArtifactKind::Bytes);
-        assert_eq!(Artifact::Files(vec![]).kind(), ArtifactKind::Files);
+        assert_eq!(
+            Artifact::Files(Expanded::default()).kind(),
+            ArtifactKind::Files
+        );
         assert_eq!(Artifact::Ast(Ast::default()).kind(), ArtifactKind::Ast);
         assert_eq!(Artifact::Matches(vec![]).kind(), ArtifactKind::Matches);
     }
@@ -603,10 +641,10 @@ mod tests {
             name: "expand",
             needs: ArtifactKind::Bytes,
             output: || {
-                Artifact::Files(vec![VirtualFile {
+                Artifact::Files(Expanded::all(vec![VirtualFile {
                     path: "a.zip!inner".into(),
                     content: b"x".to_vec(),
-                }])
+                }]))
             },
             applies: true,
             binary_safe: false,
@@ -617,6 +655,23 @@ mod tests {
             .unwrap();
         assert_eq!(out.expanded.len(), 1);
         assert_eq!(out.expanded[0].path, "a.zip!inner");
+        assert!(!out.incomplete);
+    }
+
+    #[test]
+    fn a_partial_expansion_marks_the_file_incomplete() {
+        let pipeline = Pipeline::new(vec![Box::new(Producer {
+            name: "expand",
+            needs: ArtifactKind::Bytes,
+            output: || Artifact::Files(Expanded::unreadable()),
+            applies: true,
+            binary_safe: false,
+        })])
+        .unwrap();
+        let out = pipeline
+            .run_file(Path::new("a.zip"), b"pk".to_vec())
+            .unwrap();
+        assert!(out.incomplete);
     }
 
     #[test]

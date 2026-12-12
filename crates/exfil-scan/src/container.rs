@@ -9,8 +9,12 @@
 //!   depending on whether a prefix is still readable.
 //! - [`Limits::max_total_bytes`] bounds the whole container's output, and is
 //!   the only cap that ends the walk.
+//!
+//! Anything a cap or an error leaves out is recorded, so the container is
+//! reported as not fully examined instead of looking clean.
 
 use exfil_core::VirtualFile;
+use exfil_task::Expanded;
 
 /// Whether an expander should keep walking its container. Returned by every
 /// [`Emitter`] push.
@@ -63,6 +67,7 @@ pub struct Emitter {
     limits: Limits,
     files: Vec<VirtualFile>,
     bytes: usize,
+    left_out: bool,
 }
 
 impl Emitter {
@@ -73,6 +78,7 @@ impl Emitter {
             limits,
             files: Vec::new(),
             bytes: 0,
+            left_out: false,
         }
     }
 
@@ -92,6 +98,7 @@ impl Emitter {
     pub fn push(&mut self, inner: &str, content: Vec<u8>) -> Flow {
         if content.len() > self.limits.max_file_bytes {
             // Skip, don't stop: one fat entry must not hide its siblings.
+            self.left_out = true;
             return self.flow();
         }
         self.accept(inner, content)
@@ -103,17 +110,22 @@ impl Emitter {
     /// For formats where a prefix is still worth scanning (flattened tables,
     /// ISO members).
     pub fn push_clamped(&mut self, inner: &str, mut content: Vec<u8>) -> Flow {
-        content.truncate(self.limits.max_file_bytes);
+        if content.len() > self.limits.max_file_bytes {
+            content.truncate(self.limits.max_file_bytes);
+            self.left_out = true;
+        }
         self.accept(inner, content)
     }
 
     /// Record one accepted entry against the file and byte budgets.
     fn accept(&mut self, inner: &str, content: Vec<u8>) -> Flow {
         if self.files.len() >= self.limits.max_files {
+            self.left_out = true;
             return Flow::Stop;
         }
         // Checked before pushing so the last entry can't overshoot the total.
         if self.bytes + content.len() > self.limits.max_total_bytes {
+            self.left_out = true;
             return Flow::Stop;
         }
         self.bytes += content.len();
@@ -133,9 +145,18 @@ impl Emitter {
         }
     }
 
+    /// Record that part of the container was not read: an entry that failed
+    /// to read, a stream cut off, or entries left after the caps filled up.
+    pub fn left_out(&mut self) {
+        self.left_out = true;
+    }
+
     /// The files collected, in the order the container yielded them.
-    pub fn finish(self) -> Vec<VirtualFile> {
-        self.files
+    pub fn finish(self) -> Expanded {
+        Expanded {
+            files: self.files,
+            complete: !self.left_out,
+        }
     }
 }
 
@@ -156,7 +177,9 @@ mod tests {
     fn emitted_files_carry_the_container_path() {
         let mut e = Emitter::new("dist.zip", limits());
         assert_eq!(e.push("app/.env", b"k=1".to_vec()), Flow::Continue);
-        let files = e.finish();
+        let out = e.finish();
+        assert!(out.complete, "nothing was left out");
+        let files = out.files;
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "dist.zip!app/.env");
         assert_eq!(files[0].content, b"k=1");
@@ -173,7 +196,9 @@ mod tests {
         }
         assert!(!e.is_full(), "nothing was emitted, so nothing was spent");
         assert_eq!(e.push("payload", b"secret".to_vec()), Flow::Continue);
-        let files = e.finish();
+        let out = e.finish();
+        assert!(!out.complete, "the skipped entries were never searched");
+        let files = out.files;
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "c!payload");
     }
@@ -186,7 +211,9 @@ mod tests {
         }
         assert!(e.is_full());
         assert_eq!(e.push("f3", b"x".to_vec()), Flow::Stop);
-        assert_eq!(e.finish().len(), 3, "capped at max_files");
+        let out = e.finish();
+        assert_eq!(out.files.len(), 3, "capped at max_files");
+        assert!(!out.complete, "f3 was refused");
     }
 
     #[test]
@@ -196,7 +223,9 @@ mod tests {
         assert_eq!(e.push("b", vec![b'x'; 9]), Flow::Continue);
         // 9 + 9 + 9 exceeds the 20-byte total, so the third is refused.
         assert_eq!(e.push("c", vec![b'x'; 9]), Flow::Stop);
-        let files = e.finish();
+        let out = e.finish();
+        assert!(!out.complete);
+        let files = out.files;
         assert_eq!(files.len(), 2);
         assert_eq!(files.iter().map(|f| f.content.len()).sum::<usize>(), 18);
     }
@@ -205,9 +234,20 @@ mod tests {
     fn push_clamped_keeps_a_prefix_instead_of_dropping_the_entry() {
         let mut e = Emitter::new("disc.iso", limits());
         e.push_clamped("big.txt", vec![b'x'; 50]);
-        let files = e.finish();
+        let out = e.finish();
+        assert!(!out.complete, "the rest of big.txt was not searched");
+        let files = out.files;
         assert_eq!(files.len(), 1, "clamped, not skipped");
         assert_eq!(files[0].content.len(), 10, "cut to max_file_bytes");
+    }
+
+    #[test]
+    fn filling_the_caps_exactly_leaves_nothing_out() {
+        let mut e = Emitter::new("c", limits());
+        e.push("a", vec![b'x'; 10]);
+        e.push_clamped("b", vec![b'x'; 10]);
+        assert!(e.is_full());
+        assert!(e.finish().complete);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! ISO 9660 disc-image expansion: a [`FileTask`] that turns a `.iso`'s
-//! directory tree into [`VirtualFile`]s. Same `Bytes -> Files` edge as
+//! directory tree into [`VirtualFile`](exfil_core::VirtualFile)s. Same `Bytes -> Files` edge as
 //! [`ArchiveExpander`](crate::ArchiveExpander) and
 //! [`SqliteExpander`](crate::SqliteExpander).
 //!
@@ -29,8 +29,8 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::Result;
-use exfil_core::VirtualFile;
-use exfil_task::{Artifact, ArtifactKind, FileTask};
+
+use exfil_task::{Artifact, ArtifactKind, Expanded, FileTask};
 
 /// ISO 9660 logical sector size. Fixed by the standard.
 const SECTOR: usize = 2048;
@@ -235,10 +235,17 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     fn descend(&mut self, extent: u32, size: u32, prefix: &str, depth: usize) {
-        if depth > self.max_depth || self.out.is_full() || !self.seen.insert(extent) {
+        // A revisited extent is a cycle, already walked; anything else that
+        // stops here leaves files unread.
+        if !self.seen.insert(extent) {
+            return;
+        }
+        if depth > self.max_depth || self.out.is_full() {
+            self.out.left_out();
             return;
         }
         let Some(dir) = extent_bytes(self.image, extent, size) else {
+            self.out.left_out();
             return;
         };
 
@@ -255,6 +262,7 @@ impl Walk<'_> {
                     continue; // "." or ".."
                 }
                 if self.out.is_full() {
+                    self.out.left_out();
                     return;
                 }
                 let child = if prefix.is_empty() {
@@ -267,9 +275,9 @@ impl Walk<'_> {
                 } else if let Some(data) = extent_bytes(self.image, rec.extent, rec.size) {
                     // Clamped, not skipped: members are uncompressed, so a
                     // prefix is still readable.
-                    if self.out.push_clamped(&child, data.to_vec()).is_stop() {
-                        return;
-                    }
+                    self.out.push_clamped(&child, data.to_vec());
+                } else {
+                    self.out.left_out();
                 }
             }
         }
@@ -287,9 +295,9 @@ fn is_joliet(svd: &[u8]) -> bool {
 /// Prefers the Joliet tree when present. Plain ISO 9660 folds names to
 /// uppercase 8.3 (`package.json` -> `PACKAGE.JSO`), which breaks scanners
 /// that match on file names.
-pub fn expand(image: &[u8], container: &str, limits: Limits) -> Vec<VirtualFile> {
+pub fn expand(image: &[u8], container: &str, limits: Limits) -> Expanded {
     if image.len() > limits.max_input_bytes {
-        return Vec::new();
+        return Expanded::unreadable();
     }
     // Joliet (a supplementary descriptor) if present, else the primary.
     let joliet = volume_descriptors(image).find(|(kind, d)| *kind == 2 && is_joliet(d));
@@ -297,14 +305,14 @@ pub fn expand(image: &[u8], container: &str, limits: Limits) -> Vec<VirtualFile>
         Some((_, d)) => (true, d),
         None => match volume_descriptors(image).find(|(k, _)| *k == 1) {
             Some((_, d)) => (false, d),
-            None => return Vec::new(),
+            None => return Expanded::unreadable(),
         },
     };
     let Some(root) = descriptor
         .get(ROOT_RECORD_OFFSET..ROOT_RECORD_OFFSET + 34)
         .and_then(|r| parse_record(r, false))
     else {
-        return Vec::new();
+        return Expanded::unreadable();
     };
 
     let mut walk = Walk {
@@ -346,7 +354,7 @@ impl FileTask for IsoExpander {
         };
         // A name match only means: check the magic.
         if !is_iso(bytes) {
-            return Ok(Artifact::Files(Vec::new()));
+            return Ok(Artifact::Files(Expanded::all(Vec::new())));
         }
         Ok(Artifact::Files(expand(
             bytes,
@@ -439,7 +447,9 @@ mod tests {
 
     #[test]
     fn expands_files_and_recurses_into_directories() {
-        let files = expand(&build_iso(), "disc.iso", Limits::default());
+        let out = expand(&build_iso(), "disc.iso", Limits::default());
+        assert!(out.complete);
+        let files = out.files;
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         assert!(paths.contains(&"disc.iso!KEY.ENV"), "{paths:?}");
         assert!(paths.contains(&"disc.iso!SUB/NOTES.TXT"), "{paths:?}");
@@ -455,7 +465,7 @@ mod tests {
         assert!(!is_iso(b"not a disc image at all"));
         assert!(!is_iso(&vec![0u8; 64 * SECTOR]));
         assert!(is_iso(&build_iso()));
-        assert!(expand(b"junk", "x.iso", Limits::default()).is_empty());
+        assert!(expand(b"junk", "x.iso", Limits::default()).files.is_empty());
     }
 
     #[test]
@@ -463,14 +473,17 @@ mod tests {
         let full = build_iso();
         // Cut the image short: parsing must not panic or read out of bounds.
         for cut in [SECTOR, 17 * SECTOR, 21 * SECTOR, full.len() - 1] {
-            let files = expand(&full[..cut], "disc.iso", Limits::default());
+            let files = expand(&full[..cut], "disc.iso", Limits::default()).files;
             assert!(files.len() <= 2, "cut at {cut} produced {}", files.len());
         }
-        // A record claiming an extent past the end is skipped, not fatal.
+        // A record claiming an extent past the end is skipped, not fatal, and
+        // the image no longer counts as fully read.
         let mut bad = full.clone();
-        let off = ROOT_LBA_OFFSET + 2;
+        let off = ROOT_LBA_OFFSET + 34 + 34 + 2; // KEY.ENV's extent, after . and ..
         bad[off..off + 4].copy_from_slice(&9_999_999u32.to_le_bytes());
-        let _ = expand(&bad, "disc.iso", Limits::default());
+        let out = expand(&bad, "disc.iso", Limits::default());
+        assert!(out.files.iter().all(|f| !f.path.ends_with("KEY.ENV")));
+        assert!(!out.complete);
     }
 
     /// Sector 20 (the root directory), third record, is the KEY.ENV entry.
@@ -482,7 +495,7 @@ mod tests {
         // Point SUB's extent back at the root.
         let sub_rec = ROOT_LBA_OFFSET + 34 + 34 + (33 + 9 + 1); // ., .., KEY.ENV
         img[sub_rec + 2..sub_rec + 6].copy_from_slice(&20u32.to_le_bytes());
-        let files = expand(&img, "disc.iso", Limits::default());
+        let files = expand(&img, "disc.iso", Limits::default()).files;
         assert!(files.len() < 100, "cycle produced {} files", files.len());
     }
 
@@ -493,30 +506,39 @@ mod tests {
             max_files: 1,
             ..Limits::default()
         };
-        assert_eq!(expand(&iso, "disc.iso", capped).len(), 1);
+        let out = expand(&iso, "disc.iso", capped);
+        assert_eq!(out.files.len(), 1);
+        assert!(!out.complete, "the second file was never read");
 
         let tiny = Limits {
             max_file_bytes: 4,
             ..Limits::default()
         };
-        assert!(expand(&iso, "disc.iso", tiny)
-            .iter()
-            .all(|f| f.content.len() <= 4));
+        let out = expand(&iso, "disc.iso", tiny);
+        assert!(out.files.iter().all(|f| f.content.len() <= 4));
+        assert!(!out.complete, "the files were cut short");
 
         // An image larger than the input cap is not read at all.
         let strict = Limits {
             max_input_bytes: 10,
             ..Limits::default()
         };
-        assert!(expand(&iso, "disc.iso", strict).is_empty());
+        let out = expand(&iso, "disc.iso", strict);
+        assert!(out.files.is_empty());
+        assert!(!out.complete);
 
         let shallow = Limits {
             max_depth: 0,
             ..Limits::default()
         };
         // Depth 0 still reads the root, but does not descend into SUB.
-        let files = expand(&iso, "disc.iso", shallow);
-        assert!(files.iter().all(|f| !f.path.contains("SUB/")), "{files:?}");
+        let out = expand(&iso, "disc.iso", shallow);
+        assert!(
+            out.files.iter().all(|f| !f.path.contains("SUB/")),
+            "{:?}",
+            out.files
+        );
+        assert!(!out.complete, "SUB was never read");
     }
 
     #[test]
@@ -534,7 +556,7 @@ mod tests {
         let out = t
             .run(Path::new("x.iso"), &Artifact::Bytes(b"nope".to_vec()))
             .unwrap();
-        assert!(matches!(out, Artifact::Files(f) if f.is_empty()));
+        assert!(matches!(out, Artifact::Files(f) if f.files.is_empty() && f.complete));
     }
 }
 
@@ -560,7 +582,7 @@ mod real_image_tests {
         }
         assert!(is_iso(&out.stdout), "genisoimage output not recognised");
 
-        let files = expand(&out.stdout, "src.iso", Limits::default());
+        let files = expand(&out.stdout, "src.iso", Limits::default()).files;
         assert!(!files.is_empty(), "no files extracted from a real image");
 
         // The crate's sources are on the disc; check one round-tripped.
