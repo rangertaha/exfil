@@ -351,10 +351,11 @@ async fn kill(browser: &mut Browser) {
 
 /// Delete Chrome's profile. Its helper processes (crash handler, zygote)
 /// can outlive the main process by a moment and keep writing into it, so
-/// one `remove_dir_all` may fail; try for a few seconds.
+/// one `remove_dir_all` may fail. Keep trying for up to 10 s, which a
+/// loaded machine can need, and still inside the CLI's 15 s wait on Ctrl-C.
 async fn remove_profile(profile: tempfile::TempDir) {
     let dir = profile.keep();
-    for _ in 0..30 {
+    for _ in 0..100 {
         match std::fs::remove_dir_all(&dir) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
