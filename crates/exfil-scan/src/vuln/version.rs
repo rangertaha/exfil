@@ -14,18 +14,58 @@ use super::Ecosystem;
 /// Compare two versions under `eco`'s rules; `None` when either does not
 /// parse as a version of that ecosystem.
 pub fn compare(eco: Ecosystem, a: &str, b: &str) -> Option<Ordering> {
-    match eco {
-        Ecosystem::Npm | Ecosystem::CratesIo => Some(semver_of(a)?.cmp_precedence(&semver_of(b)?)),
-        Ecosystem::Go => Some(go_of(a)?.cmp_precedence(&go_of(b)?)),
-        Ecosystem::PyPI => Some(pep440_of(a)?.cmp(&pep440_of(b)?)),
-        Ecosystem::RubyGems => Some(compare_gem(&gem_of(a)?, &gem_of(b)?)),
-        Ecosystem::Packagist => Some(composer_of(a)?.cmp(&composer_of(b)?)),
-        Ecosystem::NuGet => Some(compare_nuget(&nuget_of(a)?, &nuget_of(b)?)),
-        Ecosystem::Maven => Some(compare_maven(nonempty(a)?, nonempty(b)?)),
-        Ecosystem::Debian | Ecosystem::Ubuntu => Some(compare_dpkg(nonempty(a)?, nonempty(b)?)),
-        Ecosystem::Alpine => Some(compare_apk(nonempty(a)?, nonempty(b)?)),
-        Ecosystem::RockyLinux | Ecosystem::AlmaLinux | Ecosystem::RedHat => {
-            Some(compare_rpm(nonempty(a)?, nonempty(b)?))
+    Some(Version::parse(eco, a)?.order(&Version::parse(eco, b)?))
+}
+
+/// A version parsed under one ecosystem's rules, so a package's version is
+/// parsed once and then compared against every advisory event.
+#[derive(Debug, Clone)]
+pub(crate) enum Version {
+    Semver(semver::Version),
+    Pep440(pep440_rs::Version),
+    Gem(Vec<GemSeg>),
+    Composer(([u64; 4], u8, u64)),
+    NuGet(([u64; 4], Vec<NuGetPre>)),
+    Maven(MvnItem),
+    Dpkg(String),
+    Apk(String),
+    Rpm(String),
+}
+
+impl Version {
+    /// Parse `v` as a version of `eco`; `None` when it isn't one.
+    pub fn parse(eco: Ecosystem, v: &str) -> Option<Self> {
+        Some(match eco {
+            Ecosystem::Npm | Ecosystem::CratesIo => Self::Semver(semver_of(v)?),
+            Ecosystem::Go => Self::Semver(go_of(v)?),
+            Ecosystem::PyPI => Self::Pep440(pep440_of(v)?),
+            Ecosystem::RubyGems => Self::Gem(gem_canonical(&gem_of(v)?)),
+            Ecosystem::Packagist => Self::Composer(composer_of(v)?),
+            Ecosystem::NuGet => Self::NuGet(nuget_of(v)?),
+            Ecosystem::Maven => Self::Maven(parse_maven(nonempty(v)?)),
+            Ecosystem::Debian | Ecosystem::Ubuntu => Self::Dpkg(nonempty(v)?.to_string()),
+            Ecosystem::Alpine => Self::Apk(nonempty(v)?.to_string()),
+            Ecosystem::RockyLinux | Ecosystem::AlmaLinux | Ecosystem::RedHat => {
+                Self::Rpm(nonempty(v)?.to_string())
+            }
+        })
+    }
+
+    /// Order two versions parsed under the same ecosystem. Versions from
+    /// different ecosystems never compare equal.
+    pub fn order(&self, other: &Self) -> Ordering {
+        use Version::*;
+        match (self, other) {
+            (Semver(a), Semver(b)) => a.cmp_precedence(b),
+            (Pep440(a), Pep440(b)) => a.cmp(b),
+            (Gem(a), Gem(b)) => compare_gem(a, b),
+            (Composer(a), Composer(b)) => a.cmp(b),
+            (NuGet(a), NuGet(b)) => compare_nuget(a, b),
+            (Maven(a), Maven(b)) => mvn_item_cmp(a, Some(b)),
+            (Dpkg(a), Dpkg(b)) => compare_dpkg(a, b),
+            (Apk(a), Apk(b)) => compare_apk(a, b),
+            (Rpm(a), Rpm(b)) => compare_rpm(a, b),
+            _ => Ordering::Less,
         }
     }
 }
@@ -346,7 +386,7 @@ fn pep440_of(v: &str) -> Option<pep440_rs::Version> {
 
 /// One segment of a RubyGems version.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum GemSeg {
+pub(crate) enum GemSeg {
     Num(u64),
     Str(String),
 }
@@ -409,8 +449,8 @@ fn gem_canonical(v: &[GemSeg]) -> Vec<GemSeg> {
 
 /// `Gem::Version#<=>`: missing segments count as 0, and a string segment
 /// (a prerelease marker) sorts before any number.
+/// Both sides must already be canonical (see [`gem_canonical`]).
 fn compare_gem(a: &[GemSeg], b: &[GemSeg]) -> Ordering {
-    let (a, b) = (gem_canonical(a), gem_canonical(b));
     let zero = GemSeg::Num(0);
     for i in 0..a.len().max(b.len()) {
         let (x, y) = (a.get(i).unwrap_or(&zero), b.get(i).unwrap_or(&zero));
@@ -469,7 +509,7 @@ fn composer_of(v: &str) -> Option<([u64; 4], u8, u64)> {
 
 /// One dot-separated identifier of a NuGet prerelease label.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum NuGetPre {
+pub(crate) enum NuGetPre {
     Num(u64),
     Str(String),
 }
@@ -548,7 +588,7 @@ fn compare_nuget_pre(a: &[NuGetPre], b: &[NuGetPre]) -> Ordering {
 /// it: a non-negative integer, a qualifier string, or a nested list. `-`, and
 /// any digit↔letter transition, begins a nested list.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum MvnItem {
+pub(crate) enum MvnItem {
     /// Digits, leading zeros stripped; `""` is zero.
     Int(String),
     /// The qualifier after alias folding; `""` is the release qualifier.
@@ -687,10 +727,6 @@ fn mvn_normalize(items: &mut Vec<MvnItem>) {
             break;
         }
     }
-}
-
-fn compare_maven(a: &str, b: &str) -> Ordering {
-    mvn_item_cmp(&parse_maven(a), Some(&parse_maven(b)))
 }
 
 /// Compare one item to another (or to an absent item, `None`, which a shorter

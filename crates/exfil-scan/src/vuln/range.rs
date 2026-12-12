@@ -11,24 +11,54 @@
 
 use std::cmp::Ordering;
 
-use super::version::compare;
+use super::version::Version;
 use super::{Advisory, Ecosystem, Event, Range, RangeKind};
+
+/// A package version parsed once, under its ecosystem and as SemVer, since a
+/// SEMVER range is SemVer whatever the ecosystem.
+struct Target {
+    eco: Ecosystem,
+    native: Version,
+    semver: Option<Version>,
+}
+
+impl Target {
+    fn new(eco: Ecosystem, version: &str) -> Option<Self> {
+        Some(Self {
+            eco,
+            native: Version::parse(eco, version)?,
+            semver: Version::parse(Ecosystem::Go, version),
+        })
+    }
+
+    fn eco_for(&self, kind: RangeKind) -> Ecosystem {
+        match kind {
+            RangeKind::Semver => Ecosystem::Go,
+            RangeKind::Ecosystem => self.eco,
+        }
+    }
+
+    fn version(&self, kind: RangeKind) -> Option<&Version> {
+        match kind {
+            RangeKind::Semver => self.semver.as_ref(),
+            RangeKind::Ecosystem => Some(&self.native),
+        }
+    }
+}
 
 /// Whether `adv` affects `version` of a package in `eco`.
 pub fn affects(eco: Ecosystem, adv: &Advisory, version: &str) -> bool {
-    if !super::version::parses(eco, version) {
+    let Some(t) = Target::new(eco, version) else {
         return false;
-    }
+    };
     if adv
         .versions
         .iter()
-        .any(|v| v == version || compare(eco, v, version) == Some(Ordering::Equal))
+        .any(|v| v == version || Version::parse(eco, v).is_some_and(|v| v.order(&t.native).is_eq()))
     {
         return true;
     }
-    adv.ranges
-        .iter()
-        .any(|r| interval_end(eco, r, version).is_some())
+    adv.ranges.iter().any(|r| interval_end(&t, r).is_some())
 }
 
 /// The `fixed` version that ends the affected interval `version` lies in,
@@ -37,67 +67,66 @@ pub fn affects(eco: Ecosystem, adv: &Advisory, version: &str) -> bool {
 /// Every affecting range is consulted, and the lowest fix wins: one range may
 /// say only `last_affected` while another names the release that fixed it.
 pub fn fixed_in(eco: Ecosystem, adv: &Advisory, version: &str) -> Option<String> {
+    let t = Target::new(eco, version)?;
     adv.ranges
         .iter()
-        .filter_map(|r| interval_end(eco, r, version).flatten())
-        .min_by(|a, b| compare(eco, a, b).unwrap_or(Ordering::Equal))
-}
-
-/// The point a range's version strings are ordered under: a SEMVER range is
-/// SemVer whatever its ecosystem (the Go comparator also accepts the `v`
-/// prefix and `+incompatible`); an ECOSYSTEM range uses the ecosystem's own.
-fn order(eco: Ecosystem, kind: RangeKind, a: &str, b: &str) -> Option<Ordering> {
-    match kind {
-        RangeKind::Semver => compare(Ecosystem::Go, a, b),
-        RangeKind::Ecosystem => compare(eco, a, b),
-    }
+        .filter_map(|r| interval_end(&t, r).flatten())
+        .map(|v| (Version::parse(eco, &v), v))
+        .min_by(|a, b| match (&a.0, &b.0) {
+            (Some(x), Some(y)) => x.order(y),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        })
+        .map(|(_, v)| v)
 }
 
 /// Evaluate one range. `None`: not affected. `Some(fix)`: affected, where
 /// `fix` is the `fixed` event that closes the interval, if any.
-fn interval_end(eco: Ecosystem, range: &Range, version: &str) -> Option<Option<String>> {
+fn interval_end(t: &Target, range: &Range) -> Option<Option<String>> {
+    let version = t.version(range.kind)?;
+    let eco = t.eco_for(range.kind);
     // Every event version must parse, or the range is not evaluated;
-    // `introduced: "0"` stands for "the beginning" and sorts first.
-    let parses = |e: &Event| match e {
-        Event::Introduced(v) if v == "0" => true,
-        e => order(eco, range.kind, event_version(e), event_version(e)).is_some(),
-    };
-    if !range.events.iter().all(parses) {
-        return None;
+    // `introduced: "0"` stands for "the beginning" and sorts first (`None`).
+    let mut events = Vec::with_capacity(range.events.len());
+    for e in &range.events {
+        let parsed = if is_zero(e) {
+            None
+        } else {
+            Some(Version::parse(eco, event_version(e))?)
+        };
+        events.push((e, parsed));
     }
-    let mut events: Vec<&Event> = range.events.iter().collect();
-    events.sort_by(|a, b| {
-        let (va, vb) = (event_version(a), event_version(b));
-        match (is_zero(a), is_zero(b)) {
-            (true, true) => Ordering::Equal,
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-            _ => order(eco, range.kind, va, vb).unwrap_or(Ordering::Equal),
-        }
+    events.sort_by(|(_, a), (_, b)| match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (Some(a), Some(b)) => a.order(b),
     });
 
-    let cmp = |e: &Event| order(eco, range.kind, version, event_version(e));
+    // How the package version orders against an event; the zero event is
+    // below everything.
+    let cmp = |p: &Option<Version>| p.as_ref().map_or(Ordering::Greater, |p| version.order(p));
     let mut vulnerable = false;
-    for e in &events {
+    for (e, p) in &events {
         match e {
-            Event::Introduced(_) if is_zero(e) => vulnerable = true,
             Event::Introduced(_) => {
-                if cmp(e)? != Ordering::Less {
+                if cmp(p) != Ordering::Less {
                     vulnerable = true;
                 }
             }
             Event::Fixed(_) => {
-                if cmp(e)? != Ordering::Less {
+                if cmp(p) != Ordering::Less {
                     vulnerable = false;
                 }
             }
             Event::LastAffected(_) => {
-                if cmp(e)? == Ordering::Greater {
+                if cmp(p) == Ordering::Greater {
                     vulnerable = false;
                 }
             }
             Event::Limit(_) => {
-                if cmp(e)? != Ordering::Less {
+                if cmp(p) != Ordering::Less {
                     return None;
                 }
             }
@@ -107,8 +136,8 @@ fn interval_end(eco: Ecosystem, range: &Range, version: &str) -> Option<Option<S
         return None;
     }
     // The interval's end is the first `fixed` above the version.
-    let fix = events.iter().find_map(|e| match e {
-        Event::Fixed(v) if cmp(e) == Some(Ordering::Less) => Some(v.clone()),
+    let fix = events.iter().find_map(|(e, p)| match e {
+        Event::Fixed(v) if cmp(p) == Ordering::Less => Some(v.clone()),
         _ => None,
     });
     Some(fix)
