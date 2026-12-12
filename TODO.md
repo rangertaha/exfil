@@ -71,7 +71,7 @@ big into a GitHub issue.
 - [ ] Remote Windows hosts over WinRM or SMB
 - [x] Package targets: `npm://`, `pypi://`, `crates://`
 - [ ] More package targets: Maven Central, RubyGems, Go modules, NuGet
-- [ ] Git repository targets, including secrets in history
+- [x] Git repository targets, including secrets in history
 - [ ] Cloud storage targets: `s3://`, `gs://`, `az://`
 - [ ] Datastore targets: Elasticsearch, OpenSearch, FTP
 - [ ] Kubernetes in-cluster scanning: a `k8s://` target, an exfil container

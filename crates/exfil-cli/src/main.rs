@@ -1265,6 +1265,7 @@ fn announce(target: &Target, swept: bool) {
             target::Render::Static => eprintln!("crawling {url}\u{2026}"),
         },
         Target::Image { reference, .. } => eprintln!("pulling {reference}\u{2026}"),
+        Target::Git(r) if r.is_remote() => eprintln!("cloning {}\u{2026}", r.display()),
         Target::Package(p) => eprintln!(
             "downloading {}\u{2026}",
             p.display(p.version.as_deref().unwrap_or("latest"))
@@ -1307,8 +1308,12 @@ fn summary_line(outcome: &target::Outcome) -> String {
             "crawled {} page(s): {} matches, {} unreadable ({mode})",
             s.files, s.matches, s.errors
         ),
-        Target::Image { .. } | Target::SavedImage { .. } | Target::Package(_) => format!(
+        Target::Image { .. } | Target::SavedImage { .. } => format!(
             "scanned {} image file(s): {} matches, {} unreadable ({mode})",
+            s.files, s.matches, s.errors
+        ),
+        Target::Package(_) | Target::Git(_) => format!(
+            "scanned {} file(s): {} matches, {} unreadable ({mode})",
             s.files, s.matches, s.errors
         ),
     }

@@ -45,6 +45,9 @@ pub enum Target {
         /// `os/arch[/variant]` to pull from a multi-platform image.
         platform: Option<String>,
     },
+    /// A git repository, every commit on every ref (`git+https://`,
+    /// `git+ssh://`, `git+file://`).
+    Git(crate::git::Repo),
     /// A published package downloaded from its registry (`npm://`,
     /// `pypi://`, `crates://`).
     Package(crate::package::PackageRef),
@@ -104,9 +107,12 @@ impl Target {
     pub fn default_mode(&self) -> Mode {
         match self {
             Target::Path(_) | Target::Processes | Target::SavedImage { .. } => Mode::Passive,
-            Target::Tcp(_) | Target::Web { .. } | Target::Image { .. } | Target::Package(_) => {
-                Mode::Active
-            }
+            Target::Git(r) if !r.is_remote() => Mode::Passive,
+            Target::Tcp(_)
+            | Target::Web { .. }
+            | Target::Image { .. }
+            | Target::Package(_)
+            | Target::Git(_) => Mode::Active,
         }
     }
 
@@ -133,6 +139,10 @@ impl Target {
             ..
         } = self
         {
+            anyhow::ensure!(p.exists(), "{} does not exist", p.display());
+            return Ok(());
+        }
+        if let Target::Git(crate::git::Repo::Local(p)) = self {
             anyhow::ensure!(p.exists(), "{} does not exist", p.display());
             return Ok(());
         }
@@ -169,7 +179,10 @@ impl Target {
             Target::Processes => "processes",
             Target::Tcp(_) => "banner(s)",
             Target::Web { .. } => "page(s)",
-            Target::Image { .. } | Target::SavedImage { .. } | Target::Package(_) => "file(s)",
+            Target::Image { .. }
+            | Target::SavedImage { .. }
+            | Target::Package(_)
+            | Target::Git(_) => "file(s)",
         }
     }
 }
@@ -237,6 +250,9 @@ pub fn parse(spec: Option<&str>, opts: &Options) -> Result<Target> {
             reference: reference.to_string(),
             platform: opts.platform.clone(),
         });
+    }
+    if let Some(repo) = crate::git::Repo::parse(spec) {
+        return Ok(Target::Git(repo?));
     }
     if let Some(p) = crate::package::PackageRef::parse(spec) {
         return Ok(Target::Package(p?));
@@ -422,6 +438,19 @@ pub async fn run(
             if let Some(helper) = fs.helper_used() {
                 notes.push(format!("credentials from docker-credential-{helper}"));
             }
+            scope = Some(fs.root().to_string());
+            summary
+        }
+        Target::Git(repo) => {
+            let fs = tokio::task::spawn_blocking({
+                let repo = repo.clone();
+                move || crate::git::GitFs::open(&repo)
+            })
+            .await
+            .context("read the repository")?
+            .with_context(|| format!("read {}", repo.display()))?;
+            let summary = exfil_engine::scan_remote(&fs, "", pipeline, store, events).await?;
+            notes.push(fs.summary_line());
             scope = Some(fs.root().to_string());
             summary
         }
@@ -614,6 +643,17 @@ mod tests {
             panic!("expected a tcp sweep");
         };
         assert_eq!(targets, vec!["10.0.0.1:22", "10.0.0.1:80"]);
+    }
+
+    #[test]
+    fn git_targets_are_active_only_when_cloned() {
+        let o = Options::default();
+        let r = parse(Some("git+https://example.test/o/r"), &o).unwrap();
+        assert_eq!(r.default_mode(), Mode::Active);
+        assert!(r.check_allowed("x", None).is_ok());
+        let l = parse(Some("git+file:///nonexistent/repo"), &o).unwrap();
+        assert_eq!(l.default_mode(), Mode::Passive);
+        assert!(l.check_allowed("x", None).is_err());
     }
 
     #[test]

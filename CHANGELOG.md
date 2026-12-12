@@ -91,6 +91,11 @@ and this project adheres to
   unpacks it. The global `--catalog <dir>` flag scans against it, so a scan
   can be rerun on the same data.
 
+- `exfil scan git+https://URL`, `git+ssh://URL` and `git+file://PATH` scan a
+  git repository's history: every file at HEAD, and every other version any
+  commit on a branch or tag held, at the commit that added it. Findings that
+  are only in history say so, and old lockfiles aren't matched against
+  vulnerabilities.
 - `exfil scan npm://NAME[@VERSION]`, `pypi://NAME[==VERSION]` and
   `crates://NAME[@VERSION]` download a published package, check it against
   the digest the registry publishes, and scan its files. Scoped npm names
