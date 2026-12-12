@@ -100,7 +100,7 @@ impl PiiScanner {
                 re: Regex::new(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b")
                     .unwrap(),
                 validate: Some(iban_valid),
-                window: None,
+                window: Some(iban_window),
                 severity: Severity::Medium,
                 cwe: "CWE-359",
             },
@@ -167,9 +167,11 @@ impl Scanner for PiiScanner {
 fn in_url_credentials(hit: &crate::text::Hit) -> bool {
     let start = hit.text.as_ptr() as usize - hit.line_text.as_ptr() as usize;
     let before = &hit.line_text[..start];
+    // Past the whole separator: a no-break space is two bytes.
     let token = before
-        .rfind(|c: char| c.is_whitespace() || "\"'`<>(".contains(c))
-        .map_or(before, |i| &before[i + 1..]);
+        .char_indices()
+        .rfind(|&(_, c)| c.is_whitespace() || "\"'`<>(".contains(c))
+        .map_or(before, |(i, c)| &before[i + c.len_utf8()..]);
     token.contains("://")
 }
 
@@ -262,6 +264,17 @@ fn ssn_valid(raw: &str) -> bool {
         return false;
     };
     area != 0 && area != 666 && area < 900 && group != 0 && serial != 0
+}
+
+/// The longest valid IBAN at the start of `raw`, cut at a space. The regex is
+/// greedy, so `ES91 2100 0418 4502 0005 1332 EUR` takes the word after it.
+fn iban_window(raw: &str) -> Option<(usize, usize)> {
+    raw.char_indices()
+        .filter(|&(_, c)| c == ' ')
+        .map(|(i, _)| i)
+        .rev()
+        .find(|&end| iban_valid(&raw[..end]))
+        .map(|end| (0, end))
 }
 
 /// IBAN mod-97 check (ISO 7064): move the first four chars to the end, map
@@ -394,6 +407,26 @@ mod tests {
         assert!(!rules(&m).contains(&"pii-email"), "{:?}", rules(&m));
         let m = scan("contact: admin@example.com\n");
         assert!(rules(&m).contains(&"pii-email"), "{:?}", rules(&m));
+    }
+
+    #[test]
+    fn a_valid_iban_is_found_before_a_trailing_word() {
+        for line in [
+            "IBAN ES91 2100 0418 4502 0005 1332 EUR\n",
+            "BE68539007547034 2024\n",
+        ] {
+            let found = scan(line);
+            assert!(
+                found.iter().any(|m| m.rule == "pii-iban"),
+                "{line}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_no_break_space_before_an_email_does_not_panic() {
+        let found = scan("x\u{a0}alice@example.com\n");
+        assert!(found.iter().any(|m| m.rule == "pii-email"), "{found:?}");
     }
 
     #[test]

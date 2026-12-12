@@ -63,7 +63,9 @@ impl LeakScanner {
                     path: path.to_string(),
                     line: 0,
                     col: 1,
-                    snippet: Snippet::describe(format!("email in breach corpus: {email}")),
+                    // Masked like every other email finding: a report must
+                    // not carry the address it warns about.
+                    snippet: Snippet::mask_value("email in breach corpus", email),
                     severity: Some(Severity::High),
                     cwe: Some("CWE-359".into()),
                     cve: None,
@@ -141,7 +143,12 @@ mod tests {
         let m = s.analyze(&ind(&["Alice@Corp.com"]), "f");
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].rule, "breach-email");
-        assert!(m[0].snippet.contains("Alice@Corp.com"));
+        assert!(m[0].snippet.contains("email in breach corpus"));
+        assert!(
+            !m[0].snippet.contains("Alice@Corp.com"),
+            "{:?}",
+            m[0].snippet
+        );
     }
 
     #[test]

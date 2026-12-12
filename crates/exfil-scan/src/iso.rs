@@ -274,8 +274,13 @@ impl Walk<'_> {
                     self.descend(rec.extent, rec.size, &child, depth + 1);
                 } else if let Some(data) = extent_bytes(self.image, rec.extent, rec.size) {
                     // Clamped, not skipped: members are uncompressed, so a
-                    // prefix is still readable.
-                    self.out.push_clamped(&child, data.to_vec());
+                    // prefix is still readable. Copy only the prefix: records
+                    // can all point at one huge extent.
+                    let keep = data.len().min(self.out.limits().max_file_bytes);
+                    if keep < data.len() {
+                        self.out.left_out();
+                    }
+                    self.out.push_clamped(&child, data[..keep].to_vec());
                 } else {
                     self.out.left_out();
                 }

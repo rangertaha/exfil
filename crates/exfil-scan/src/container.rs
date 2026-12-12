@@ -68,6 +68,10 @@ pub struct Emitter {
     files: Vec<VirtualFile>,
     bytes: usize,
     left_out: bool,
+    /// An entry was refused for the file or total cap. Nothing more is taken
+    /// after that, so callers that check [`is_full`](Self::is_full) stop
+    /// reading instead of inflating every later entry to throw it away.
+    stopped: bool,
 }
 
 impl Emitter {
@@ -79,6 +83,7 @@ impl Emitter {
             files: Vec::new(),
             bytes: 0,
             left_out: false,
+            stopped: false,
         }
     }
 
@@ -89,7 +94,9 @@ impl Emitter {
 
     /// Whether no further file can be accepted.
     pub fn is_full(&self) -> bool {
-        self.files.len() >= self.limits.max_files || self.bytes >= self.limits.max_total_bytes
+        self.stopped
+            || self.files.len() >= self.limits.max_files
+            || self.bytes >= self.limits.max_total_bytes
     }
 
     /// Offer one entry, skipping it whole if it exceeds [`Limits::max_file_bytes`].
@@ -119,13 +126,19 @@ impl Emitter {
 
     /// Record one accepted entry against the file and byte budgets.
     fn accept(&mut self, inner: &str, content: Vec<u8>) -> Flow {
+        if self.stopped {
+            self.left_out = true;
+            return Flow::Stop;
+        }
         if self.files.len() >= self.limits.max_files {
             self.left_out = true;
+            self.stopped = true;
             return Flow::Stop;
         }
         // Checked before pushing so the last entry can't overshoot the total.
         if self.bytes + content.len() > self.limits.max_total_bytes {
             self.left_out = true;
+            self.stopped = true;
             return Flow::Stop;
         }
         self.bytes += content.len();
@@ -228,6 +241,18 @@ mod tests {
         let files = out.files;
         assert_eq!(files.len(), 2);
         assert_eq!(files.iter().map(|f| f.content.len()).sum::<usize>(), 18);
+    }
+
+    #[test]
+    fn nothing_is_taken_after_the_total_cap_refuses_an_entry() {
+        let mut e = Emitter::new("c", limits());
+        assert_eq!(e.push("a", vec![b'x'; 9]), Flow::Continue);
+        assert_eq!(e.push("b", vec![b'x'; 9]), Flow::Continue);
+        assert_eq!(e.push("c", vec![b'x'; 9]), Flow::Stop);
+        // Small enough to fit, but the walk already ended.
+        assert!(e.is_full());
+        assert_eq!(e.push("d", vec![b'x'; 1]), Flow::Stop);
+        assert_eq!(e.finish().files.len(), 2);
     }
 
     #[test]

@@ -693,21 +693,22 @@ impl FileTask for DangerousCallScanner {
         };
         let path_str = path.to_string_lossy().into_owned();
         let mut matches = Vec::new();
+        // `walk` pushes each call symbol together with its `Call`, so the
+        // n-th call symbol is the n-th call.
+        let mut calls = ast.calls.iter();
         for sym in &ast.symbols {
             if sym.kind != "call" {
                 continue;
             }
+            let call = calls
+                .next()
+                .filter(|c| c.callee == sym.name && c.line == sym.line);
             if let Some(sink) = sink_for(&sym.name) {
                 // A subprocess call whose arguments are all literals runs a
                 // fixed command: nothing to inject. `shell=True` with a
                 // literal string is still fixed.
                 if sink.rule == "ast-subprocess"
-                    && ast.calls.iter().any(|c| {
-                        c.callee == sym.name
-                            && c.line == sym.line
-                            && c.arg_idents.is_empty()
-                            && c.arg_calls.is_empty()
-                    })
+                    && call.is_some_and(|c| c.arg_idents.is_empty() && c.arg_calls.is_empty())
                 {
                     continue;
                 }
@@ -847,6 +848,16 @@ mod tests {
             .map(|x| x.line)
             .collect();
         assert_eq!(lines, [2], "{m:?}");
+    }
+
+    #[test]
+    fn a_literal_call_does_not_hide_another_on_its_line() {
+        let m = findings(
+            "m.py",
+            "subprocess.run([\"true\"]) if dry else subprocess.run(cmd)\n",
+        );
+        let n = m.iter().filter(|x| x.rule == "ast-subprocess").count();
+        assert_eq!(n, 1, "{m:?}");
     }
 
     #[test]
