@@ -1,57 +1,54 @@
-# 10 · Rust Primer — Every Concept exfil Uses
+# 10 · Rust Primer: Every Concept exfil Uses
 
 ← [Ranked scanning](./ranking.md) · [Back to index](./README.md)
 
-This page teaches the Rust concepts the rest of the guide relies on, each with the
-*exact code in exfil that uses it*. You don't need to read it top to bottom — the
-other pages link into specific sections. But if you're new to Rust, reading it once
-will make everything else click.
+The Rust concepts the rest of the guide uses, each with the exfil code that uses
+it. Other pages link to single sections, so you don't need to read it in order.
 
-Rust's big ideas, in one breath: **the compiler proves your program is memory-safe
-and thread-safe before it runs**, using ownership (who owns each value), borrowing
-(temporary access without owning), traits (shared behavior), and enums (a value
-that is one of several shapes). There is no garbage collector and no null.
+The compiler checks that a program is memory-safe and thread-safe before it runs,
+using ownership (who owns each value), borrowing (access without owning), traits
+(shared behavior) and enums (a value that's one of several shapes). There's no
+garbage collector and no null.
 
 ---
 
 ## Crates and modules {#crates-and-modules}
 
-A **crate** is the unit of compilation — a library or a binary. exfil is a
-*workspace* of 12 crates ([overview](./overview.md#1-why-a-cargo-workspace-of-many-crates)).
-Inside a crate, code is organized into **modules**. `lib.rs` is the crate root; a
+A crate is a library or a binary, the unit of compilation. exfil is a workspace
+of 12 crates ([overview](./overview.md#1-why-a-cargo-workspace-of-many-crates)).
+Inside a crate, code is split into modules. `lib.rs` is the crate root, and a
 `pub mod ast;` line pulls in `ast.rs` as a submodule
 ([`scan/lib.rs`](../../crates/exfil-scan/src/lib.rs)).
 
-- `pub` makes an item visible outside its module/crate. No `pub` = private.
-- `pub(crate)` means visible within this crate only — e.g. `LangSpec`
-  ([`ast.rs:45`](../../crates/exfil-scan/src/ast.rs#L45)) is an internal type.
+- `pub` makes an item visible outside its module or crate. Without it, it's private.
+- `pub(crate)` means visible inside this crate only. `LangSpec` in
+  [`ast.rs`](../../crates/exfil-scan/src/ast.rs) is an internal type.
 - `use` brings a path into scope: `use exfil_core::Match;`.
 
 ---
 
 ## Structs and enums
 
-A **struct** groups named fields. `Match` ([`core/lib.rs:97`](../../crates/exfil-core/src/lib.rs#L97))
+A struct groups named fields. `Match` ([`core/lib.rs`](../../crates/exfil-core/src/lib.rs))
 is one hit: `rule`, `path`, `line`, `col`, `snippet`, plus optional classification.
 
 ### Enums with no data (C-like) {#enums-c-like}
 
-`Severity` ([`core/lib.rs:29`](../../crates/exfil-core/src/lib.rs#L29)) is a closed
-set of named values:
+`Severity` is a closed set of named values:
 
 ```rust
 pub enum Severity { Info, Low, Medium, High, Critical }
 ```
 
-You handle one with `match`, and `match` is **exhaustive** — if you add a variant,
-every `match` that doesn't handle it fails to compile. That's a feature: the
-compiler finds every place you forgot to update.
+You handle one with `match`, which is exhaustive. Add a variant and every `match`
+that doesn't handle it fails to compile, so the compiler finds the places you
+forgot to update.
 
 ### Enums with data (sum types) {#enums-with-data}
 
-This is the one that surprises newcomers and is everywhere in exfil. An enum
-variant can *carry a value*, so the enum is "exactly one of these shapes, each with
-its own data." `Artifact` ([`task/lib.rs:92`](../../crates/exfil-task/src/lib.rs#L92)):
+An enum variant can carry a value, so the enum is one of several shapes, each
+with its own data. exfil uses these a lot. `Artifact`
+([`task/lib.rs`](../../crates/exfil-task/src/lib.rs)):
 
 ```rust
 pub enum Artifact {
@@ -62,8 +59,8 @@ pub enum Artifact {
 }
 ```
 
-One `Artifact` value is *either* bytes *or* an AST *or* findings — never two at
-once, never none. You pattern-match to get at the payload:
+An `Artifact` is bytes, files, an AST or findings: always exactly one. You
+pattern-match to get the payload:
 
 ```rust
 match produced {
@@ -73,72 +70,64 @@ match produced {
 }
 ```
 
-This models "a value that varies in shape" with *compile-time* guarantees — no
-casting, no checking a type tag by hand.
+The compiler checks the shapes, so there's no casting or hand-checked type tag.
 
 ---
 
 ## `Option` and the question mark {#option-and-the-question-mark}
 
-Rust has **no null**. A value that might be absent is an
-`Option<T>` — either `Some(value)` or `None`. `Match.severity` is
-`Option<Severity>` ([`core/lib.rs:111`](../../crates/exfil-core/src/lib.rs#L111)):
-a finding may or may not be classified.
+Rust has no null. A value that might be missing is an `Option<T>`, either
+`Some(value)` or `None`. `Match.severity` is `Option<Severity>`, since a finding
+may or may not be classified. The compiler makes you handle `None`.
 
-You can't accidentally use a missing value — the compiler forces you to handle
-`None`. Common tools:
-
-- **`?` on an `Option`** returns `None` from the function early if the value is
-  absent. In MCP, `id.as_ref()?;` ([`mcp/lib.rs:66`](../../crates/exfil-mcp/src/lib.rs#L66))
-  drops a notification (no id → return `None`).
-- **`.or_else(|| ...)`** tries an alternative only if `None` — the AST
-  `assignment_parts` chains field lookups this way
-  ([`ast.rs:182`](../../crates/exfil-scan/src/ast.rs#L182)).
-- **`.map(...)`, `.and_then(...)`, `.unwrap_or(...)`** transform or supply a default.
+- `?` on an `Option` returns `None` early if the value is missing. In MCP,
+  `id.as_ref()?;` ([`mcp/lib.rs`](../../crates/exfil-mcp/src/lib.rs)) drops a
+  notification (no id, return `None`).
+- `.or_else(|| ...)` tries an alternative only on `None`. The AST
+  `assignment_parts` chains field lookups this way.
+- `.map(...)`, `.and_then(...)` and `.unwrap_or(...)` transform or supply a default.
 
 ---
 
 ## `Result` and error handling {#result-and-error-handling}
 
-A fallible operation returns `Result<T, E>` — either `Ok(value)` or `Err(error)`.
-exfil uses the [`anyhow`](https://docs.rs/anyhow) crate so every error is one type
+Something that can fail returns `Result<T, E>`, either `Ok(value)` or `Err(error)`.
+exfil uses the [`anyhow`](https://docs.rs/anyhow) crate, so every error is one type
 (`anyhow::Error`) and functions return `Result<T>`.
 
-The **`?` operator** is the workhorse: on `Ok`, it unwraps the value; on `Err`, it
-returns the error from the current function. So this:
+The `?` operator unwraps an `Ok` and returns an `Err` from the current function.
+This:
 
 ```rust
 let src = std::fs::read_to_string(&path)
     .with_context(|| format!("read config {}", path.display()))?;
 ```
 
-reads a file, and if it fails, returns an error *annotated* with which file
-([`config/lib.rs:98`](../../crates/exfil-config/src/lib.rs#L98)). `with_context`
-adds a human message; `bail!("...")` returns an error immediately. This is how the
-whole codebase propagates failure without exceptions.
+reads a file and, if that fails, returns an error saying which file
+([`config/lib.rs`](../../crates/exfil-config/src/lib.rs)). `with_context` adds a
+message and `bail!("...")` returns an error right away. There are no exceptions.
 
-> `.ok()?` converts a `Result` into an `Option` and short-circuits — `database_override`
-> uses it so an unreadable config means "no `[database]` override, use the embedded
-> store" instead of a hard failure
-> ([`engine/setup.rs:24`](../../crates/exfil-engine/src/setup.rs#L24)).
+`.ok()?` turns a `Result` into an `Option` and returns early on failure.
+`database_override` ([`engine/setup.rs`](../../crates/exfil-engine/src/setup.rs))
+uses it so an unreadable config means "no `[database]` override, use the embedded
+store" instead of an error.
 
 ---
 
-## Traits — shared behavior {#traits}
+## Traits: shared behavior {#traits}
 
-A **trait** is an interface: a set of methods a type promises to implement. This is
-how Rust does polymorphism (there's no class inheritance). `FileTask`
-([`task/lib.rs:120`](../../crates/exfil-task/src/lib.rs#L120)) is the plugin
-interface — anything implementing `name`/`needs`/`provides`/`run` *is* a plugin.
+A trait is an interface: methods a type promises to implement. Rust has no class
+inheritance, so traits are how it does polymorphism. `FileTask`
+([`task/lib.rs`](../../crates/exfil-task/src/lib.rs)) is the plugin interface.
+Anything that implements `name`/`needs`/`provides`/`run` is a plugin.
 
-exfil is built almost entirely on a handful of traits: `FileTask`, `Scanner`,
-`Reporter`, `Source`, `RemoteFs`, `RunStage`. Define a trait, implement it,
-register it — that's the extension pattern everywhere.
+exfil is built mostly on a few traits: `FileTask`, `Scanner`, `Reporter`,
+`Source`, `RemoteFs`, `RunStage`. You define a trait, implement it and register it.
 
 ### Trait default methods {#trait-default-methods}
 
-A trait can supply a default so implementors only override what differs. `FileTask::applies`
-defaults to `true` ([`task/lib.rs:134`](../../crates/exfil-task/src/lib.rs#L134)):
+A trait can supply a default so implementors only override what differs.
+`FileTask::applies` defaults to `true`:
 
 ```rust
 fn applies(&self, _path: &Path) -> bool { true }
@@ -149,118 +138,106 @@ run only on source files.
 
 ### `Send + Sync` bounds
 
-`pub trait FileTask: Send + Sync` ([`task/lib.rs:120`](../../crates/exfil-task/src/lib.rs#L120))
-requires every plugin to be safe to *send* between threads (`Send`) and *share*
-between threads (`Sync`). The compiler **proves** this — it's why the
-[engine](./engine.md#4-the-two-worlds-concurrency-model) can run plugins on many
-threads without data races.
+`pub trait FileTask: Send + Sync` requires every plugin to be safe to send
+between threads (`Send`) and share between threads (`Sync`). The compiler checks
+it, so the [engine](./engine.md#4-the-two-worlds-concurrency-model) can run plugins
+on many threads without data races.
 
 ---
 
-## Trait objects — `Box<dyn Trait>` {#box-dyn}
+## Trait objects: `Box<dyn Trait>` {#box-dyn}
 
-When you need a *list of different types that share a trait*, you use a **trait
-object**: `Box<dyn FileTask>`. The `Pipeline` holds
-`Vec<Box<dyn FileTask>>` ([`task/lib.rs:148`](../../crates/exfil-task/src/lib.rs#L148))
-— a heterogeneous list of different plugin types, each behind the `FileTask`
-interface.
+For a list of different types that share a trait, you use a trait object:
+`Box<dyn FileTask>`. The `Pipeline` holds a `Vec<Box<dyn FileTask>>`, a list of
+different plugin types behind the `FileTask` interface.
 
-- `dyn FileTask` = "some type implementing `FileTask`, decided at runtime" —
-  dispatched through a vtable (a table of function pointers).
-- `Box<...>` puts it on the heap, because different implementors have different
-  sizes and a `Vec` needs uniform-sized elements.
+- `dyn FileTask` is some type implementing `FileTask`, picked at runtime and called
+  through a vtable (a table of function pointers).
+- `Box<...>` puts it on the heap, since implementors have different sizes and a
+  `Vec` needs same-sized elements.
 
-The same pattern holds every plugin list: `Vec<Box<dyn Source>>`,
-`&[Box<dyn RunStage>]`. Trait objects are how a plugin architecture works in Rust.
+Every plugin list works this way: `Vec<Box<dyn Source>>`, `&[Box<dyn RunStage>]`.
 
 ---
 
 ## Generics {#generics}
 
-Where trait objects choose a type at *runtime*, **generics** choose at *compile
-time* and get specialized code. `ScanTask<S: Scanner>`
-([`scan/lib.rs:66`](../../crates/exfil-scan/src/lib.rs#L66)) works for any `S` that
-implements `Scanner`.
+Trait objects pick a type at runtime. Generics pick it at compile time and get
+specialized code. `ScanTask<S: Scanner>` works for any `S` that implements
+`Scanner`.
 
-The store uses generics to steer the database: `res.take(0)?` deserializes rows
-into whatever type you annotate — `let rows: Vec<FileStat> = res.take(0)?;`
-([`store/lib.rs:139`](../../crates/exfil-store/src/lib.rs#L139)). The config's
-`plugin::<T>` ([`config/lib.rs:115`](../../crates/exfil-config/src/lib.rs#L115))
+The store uses generics too: `decode::<T>` turns a row's JSON into whatever type
+you ask for, as in `let f: FileStat = decode(row, 0)?;`
+([`store/lib.rs`](../../crates/exfil-store/src/lib.rs)). The config's `plugin::<T>`
 decodes a TOML table into any type you ask for.
 
 ---
 
 ## Ownership, borrowing, lifetimes {#ownership}
 
-This is Rust's core idea. Every value has exactly one **owner**; when the owner goes
-out of scope, the value is freed — no GC, no manual `free`. You can lend temporary
-access with a **borrow**:
+Every value has one owner. When the owner goes out of scope, the value is freed,
+with no GC and no manual `free`. You lend access with a borrow:
 
-- `&T` — a shared (read-only) borrow. Many at once.
-- `&mut T` — an exclusive (mutable) borrow. Only one at a time.
+- `&T` is a shared (read-only) borrow. You can have many.
+- `&mut T` is an exclusive (mutable) borrow. You can have one.
 
-Most methods take `&self` and borrow their arguments (`&Path`, `&str`, `&Match`) so
-they don't take ownership; the store clones only when handing data to the database.
-This is why you see `&` everywhere.
+Most methods take `&self` and borrow their arguments (`&Path`, `&str`, `&Match`)
+instead of taking ownership, and the store clones only when handing data to the
+database. That's why you see `&` everywhere.
 
-**Lifetimes** name how long a borrow is valid. Usually inferred; occasionally
-written as `'a` or the anonymous `'_`, as in `Formatter<'_>`
-([`task/lib.rs:152`](../../crates/exfil-task/src/lib.rs#L152)). `&'static`
-([`ast.rs:47`](../../crates/exfil-scan/src/ast.rs#L47)) means "lives for the whole
-program" — the `LangSpec` table is `&'static` because it's baked into the binary.
+Lifetimes say how long a borrow is valid. They're usually inferred, sometimes
+written as `'a` or the anonymous `'_`, as in `Formatter<'_>`. `&'static` means it
+lives for the whole program. The `LangSpec` table is `&'static` because it's built
+into the binary.
 
 ### `move` closures {#move-closures}
 
-A **closure** is an anonymous function that can capture variables. `move` transfers
-*ownership* of the captures into the closure — essential for threads, since a thread
-may outlive the code that spawned it. The engine's per-thread worker is
-`Box::new(move |entry| ...)` ([`engine/lib.rs:170`](../../crates/exfil-engine/src/lib.rs#L170)):
-each thread owns its cloned `tx`/`host`/`index`, so no thread borrows another's
-locals — the compiler enforces it.
+A closure is an anonymous function that can capture variables. `move` gives the
+closure ownership of what it captures. Threads need this, since a thread can
+outlive the code that started it. The engine's per-thread worker is
+`Box::new(move |entry| ...)` ([`engine/lib.rs`](../../crates/exfil-engine/src/lib.rs)).
+Each thread owns its cloned `tx`/`host`/`index`, so no thread borrows another's
+locals, and the compiler enforces it.
 
 ---
 
 ## Concurrency: threads, `Arc`, channels {#concurrency}
 
-exfil mixes two concurrency models on purpose
+exfil mixes two concurrency models
 ([engine](./engine.md#4-the-two-worlds-concurrency-model)):
 
-- **Threads** for CPU-bound file work (the parallel walk).
-- **`Arc<T>`** — an *atomically reference-counted* shared pointer — lets many
-  threads share one read-only value. The stat index is `Arc<HashMap<...>>`
-  ([`engine/lib.rs:152`](../../crates/exfil-engine/src/lib.rs#L152)); cloning an
-  `Arc` just bumps a counter, it doesn't copy the map.
-- **`Arc<Mutex<T>>`** when the shared value must be *mutated* — the report sink is
-  `Arc<Mutex<dyn Write + Send>>` ([`run.rs:121`](../../crates/exfil-engine/src/run.rs#L121)).
-- **Channels (`mpsc`)** pass values between threads. Worker threads send
-  `WalkOutcome`s; the main task receives them
-  ([`engine/lib.rs:161`](../../crates/exfil-engine/src/lib.rs#L161)). Dropping the
-  last sender closes the channel — that's the loop's natural end.
+- Threads for CPU-bound file work (the parallel walk).
+- `Arc<T>`, an atomically reference-counted pointer, lets many threads share one
+  read-only value. The stat index is `Arc<HashMap<...>>`. Cloning an `Arc` bumps a
+  counter, it doesn't copy the map.
+- `Arc<Mutex<T>>` when the shared value has to change. The report sink is
+  `Arc<Mutex<dyn Write + Send>>` ([`run.rs`](../../crates/exfil-engine/src/run.rs)).
+- Channels (`mpsc`) pass values between threads. Worker threads send
+  `WalkOutcome`s and the main task receives them. Dropping the last sender closes
+  the channel, which ends the loop.
 
 ---
 
 ## Async / await {#async-await}
 
-`async fn` marks a function that can *pause* (at `.await` points) without blocking a
-thread — ideal for I/O like database and network calls. The store and MCP are async;
-`scan()` is `async` ([`engine/lib.rs:139`](../../crates/exfil-engine/src/lib.rs#L139)).
-The [tokio](https://tokio.rs) runtime drives these futures.
+An `async fn` can pause at `.await` points without blocking a thread, which suits
+I/O like database and network calls. The store and MCP are async, and so is
+`scan()`. The [tokio](https://tokio.rs) runtime runs these futures.
 
 ### `#[async_trait]` {#async-traits}
 
-A plain `async fn` inside a trait can't yet be used behind `dyn` (a technical "object
-safety" limit). The `#[async_trait]` macro rewrites each async trait method to
-return a boxed future, which *is* object-safe — so `Box<dyn RunStage>` works
-([`run.rs:41`](../../crates/exfil-engine/src/run.rs#L41)). You'll see it on
-`RunStage`, `RemoteFs`, and `Source`.
+A plain `async fn` in a trait can't be used behind `dyn` yet (it isn't "object
+safe"). The `#[async_trait]` macro rewrites each async trait method to return a
+boxed future, which is, so `Box<dyn RunStage>` works. It's on `RunStage`,
+`RemoteFs` and `Source`.
 
 ### Bridging async and blocking
 
-Some work is unavoidably blocking (a synchronous DNS resolver, a WHOIS client)
-but must not stall the async runtime's worker threads. `tokio::task::spawn_blocking`
-moves a closure onto a dedicated blocking-thread pool and returns a future you can
-`.await` for its result. `cmd_check_dns` does exactly this for each observed domain
-([`main.rs:779`](../../crates/exfil-cli/src/main.rs#L779)):
+Some work blocks (a synchronous DNS resolver, a WHOIS client) and mustn't stall
+the async runtime's worker threads. `tokio::task::spawn_blocking` runs a closure on
+a separate blocking-thread pool and returns a future you `.await` for the result.
+`cmd_check_dns` ([`main.rs`](../../crates/exfil-cli/src/main.rs)) does this for
+each observed domain:
 
 ```rust
 let finding =
@@ -270,57 +247,54 @@ let finding =
         .flatten();
 ```
 
-`cmd_check_whois` ([`main.rs:840`](../../crates/exfil-cli/src/main.rs#L840)) does the
-same for the blocking WHOIS lookup. The async task stays free to run other work
-while the blocking call proceeds on its own thread; `.await` picks the result back
-up once it finishes.
+`cmd_check_whois` does the same for the WHOIS lookup. The async task can do other
+work while the blocking call runs on its own thread.
 
 ---
 
 ## Derive macros {#derive-macros}
 
-`#[derive(...)]` auto-generates trait implementations at compile time — no
-reflection, no runtime cost. Common ones in exfil:
+`#[derive(...)]` generates trait implementations at compile time, with no
+reflection and no runtime cost. Common ones in exfil:
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Severity { ... }
 ```
 
-- `Debug` → printable with `{:?}`.
-- `Clone` / `Copy` → duplicable (`Copy` for cheap, bitwise-copyable types).
-- `PartialEq` / `Eq` → comparable with `==`.
-- `Hash` → usable as a `HashMap`/`HashSet` key (that's why `ArtifactKind` derives it
-  — [`task/lib.rs:33`](../../crates/exfil-task/src/lib.rs#L33)).
-- `Serialize` / `Deserialize` → convertible to/from JSON/TOML via
+- `Debug`: printable with `{:?}`
+- `Clone` / `Copy`: can be duplicated (`Copy` for cheap, bitwise-copyable types)
+- `PartialEq` / `Eq`: comparable with `==`
+- `Hash`: usable as a `HashMap`/`HashSet` key, which is why `ArtifactKind`
+  ([`task/lib.rs`](../../crates/exfil-task/src/lib.rs)) derives it
+- `Serialize` / `Deserialize`: converts to and from JSON/TOML with
   [serde](https://serde.rs). Attributes like `#[serde(default)]` and
-  `#[serde(rename = "ref")]` ([`config/lib.rs:57`](../../crates/exfil-config/src/lib.rs#L57),
-  because `ref` is a keyword) tune the mapping.
+  `#[serde(rename = "ref")]` ([`config/lib.rs`](../../crates/exfil-config/src/lib.rs),
+  since `ref` is a keyword) adjust the mapping
 
 ---
 
 ## The newtype pattern {#newtype-pattern}
 
-Wrapping a type in a one-field struct to add behavior without touching the original.
-`ScanTask<S: Scanner>(pub S)` ([`scan/lib.rs:66`](../../crates/exfil-scan/src/lib.rs#L66))
-wraps any `Scanner` to give it a `FileTask` impl — adapting one interface to another
-cleanly.
+A newtype wraps a type in a one-field struct to add behavior without changing the
+original. `ScanTask<S: Scanner>(pub S)` ([`scan/lib.rs`](../../crates/exfil-scan/src/lib.rs))
+wraps any `Scanner` to give it a `FileTask` impl.
 
 ---
 
 ## Conditional compilation {#conditional-compilation}
 
 `#[cfg(...)]` compiles code only for certain targets. `ownership()` has three
-definitions — `#[cfg(unix)]`, `#[cfg(windows)]`, and a fallback
-([`platform.rs:31`](../../crates/exfil-core/src/platform.rs#L31)) — and exactly one
-is compiled per platform. `#[cfg(test)]` marks test-only code, so tests don't ship
-in the release binary. `#[tokio::test]` and `#[cfg(unix)]` gate individual tests.
+definitions (`#[cfg(unix)]`, `#[cfg(windows)]` and a fallback, in
+[`platform.rs`](../../crates/exfil-core/src/platform.rs)), and one is compiled per
+platform. `#[cfg(test)]` marks test-only code so tests don't ship in the release
+binary. `#[tokio::test]` and `#[cfg(unix)]` gate individual tests.
 
 ---
 
 ## Putting the idioms in context
 
-If you've read this page, here's the recurring shape of the whole codebase:
+Most of the codebase follows this shape:
 
 ```mermaid
 flowchart TD
@@ -331,8 +305,7 @@ flowchart TD
     E --> C["Threads share via Arc,<br/>communicate via channels,<br/>I/O via async/await"]
 ```
 
-Every crate is a variation on this. Once the pattern is familiar, a new feature is
-almost always "one more trait impl" — which is exactly the point of the design.
+A new feature is usually one more trait impl.
 
 ---
 

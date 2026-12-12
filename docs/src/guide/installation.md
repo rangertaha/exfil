@@ -1,6 +1,6 @@
 # Installation
 
-exfil is a single portable binary — pure Rust, building on Linux, macOS, and
+exfil is a single binary written in pure Rust. It builds on Linux, macOS and
 Windows.
 
 ## From a source checkout

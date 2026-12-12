@@ -1,10 +1,10 @@
 # Introduction
 
-**exfil** — ***EX**amine **F**iles, **I**nfrastructure & **L**ibraries* — is an offline, plugin-based DevSecOps
-engine that scans your whole delivery surface for security problems and files
-every finding into a queryable graph — so you catch leaked secrets, vulnerable
-code, and risky configuration before they ship, with nothing leaving your
-machine.
+exfil (*EXamine Files, Infrastructure & Libraries*) is an offline, plugin-based
+DevSecOps engine. It scans your code, config, dependencies, hosts and sites for
+security problems and saves every finding to a graph you can query. You catch
+leaked secrets, vulnerable code and risky config before they ship. Nothing
+leaves your machine.
 
 ```mermaid
 flowchart LR
@@ -16,33 +16,32 @@ flowchart LR
 
 ### What it scans
 
-- **Code** — 17 languages via tree-sitter (dangerous calls + taint flow), plus secret/regex rules over any text
-- **Infrastructure & config** — Terraform/HCL, Dockerfiles, Kubernetes/YAML
-- **Dependencies** — `package.json`, `requirements*.txt`, `Cargo.toml`
-- **Archives & container layers** — zip/jar/war/tar/tar.gz/gz, unpacked and scanned in place
-- **Hosts** — the local filesystem and running processes
-- **Web & network** — crawled sites (incl. JavaScript-rendered pages via WebDriver) and TCP service banners
+- Code: 17 languages via tree-sitter (dangerous calls and taint flow), plus secret and regex rules over any text
+- Infrastructure and config: Terraform/HCL, Dockerfiles, Kubernetes/YAML
+- Dependencies: `package.json`, `requirements*.txt`, `Cargo.toml`
+- Archives and container layers: zip/jar/war/tar/tar.gz/gz, unpacked and scanned in place
+- Hosts: the local filesystem and running processes
+- Web and network: crawled sites (rendered in headless Chrome, or through WebDriver with `--driver`) and TCP service banners
 
 ### What it finds and reports
 
-- **Findings** — leaked credentials, code-injection flows, supply-chain risks
-  (malicious & typosquatted dependencies), malware signatures (YARA · ClamAV),
-  IOCs (bad domains/IPs/hashes), and PII.
-- **Stored as a graph** — files → findings → rules in an embedded
-  [SQLite](https://sqlite.org) database: a file next to your project, no
+- Findings: leaked credentials, code-injection flows, supply-chain risks
+  (malicious and typosquatted dependencies), malware signatures (YARA, ClamAV),
+  IOCs (bad domains, IPs, hashes) and PII.
+- Stored as a graph: files, findings and rules linked in an embedded
+  [SQLite](https://sqlite.org) database. It's a file next to your project, no
   server to run.
-- **Reported many ways** — query with `search`, render
-  `text`/`json`/`markdown`/`junit`/`sarif` reports, gate CI with `--fail-on`, or
-  expose the graph to AI agents over MCP. Enriched offline with authoritative
-  MITRE CWE names.
+- Reports: query with `search`, render `text`/`json`/`markdown`/`junit`/`sarif`
+  reports, gate CI with `--fail-on`, or give AI agents the graph over MCP.
+  CWE names come from the MITRE catalog, offline.
 
 ## Where to go next
 
-- **New here?** Start with [Installation](guide/installation.md) and the
+- New here? Start with [Installation](guide/installation.md) and the
   [Quick Start](guide/quick-start.md).
-- **Day-to-day use** — the [Commands](guide/commands.md) reference and
+- Day-to-day use: the [Commands](guide/commands.md) reference and
   [Configuration](guide/configuration.md).
-- **What it covers** — [What exfil Analyzes](guide/surfaces.md) and the full
+- What it covers: [What exfil Analyzes](guide/surfaces.md) and the full
   [Features](guide/features.md) list.
-- **How it's built** — the [Architecture Guide](architecture/README.md), a
+- How it's built: the [Architecture Guide](architecture/README.md), a
   multi-page tour written for readers new to Rust.

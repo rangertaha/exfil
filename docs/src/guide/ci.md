@@ -1,13 +1,13 @@
 # Continuous Integration
 
-exfil fits a pipeline two ways, and they compose:
+There are two ways to use exfil in a pipeline, and you can do both:
 
-1. **Gate the build** — fail the job when findings cross a severity threshold.
-2. **Report findings** — upload a machine-readable report so they show up in
-   your platform's UI (GitHub code scanning, a JUnit test view, a dashboard).
+1. Gate the build: fail the job when findings cross a severity threshold.
+2. Report findings: upload a machine-readable report so they show up in your
+   platform's UI (GitHub code scanning, a JUnit test view, a dashboard).
 
-The core filesystem, code, and archive scanning is fully offline, so it runs on
-any runner without network access.
+Filesystem, code and archive scanning is offline, so it runs on any runner
+without network access.
 
 ## Gate a build with `--fail-on`
 
@@ -15,17 +15,16 @@ any runner without network access.
 or above the given level (`info|low|medium|high|critical`):
 
 ```sh
-exfil scan --fail-on high  # exit 1 if any high/critical finding exists
+exfil scan --fail-on high  # exit 2 if any high/critical finding exists
 ```
 
-That single line is enough to break a build on real problems. The check runs
-against the whole store, so an incremental scan gates on the cumulative state.
+The check runs against the whole store, so an incremental scan gates on
+everything found so far, not just what changed.
 
 ## GitHub code scanning (SARIF)
 
-[SARIF](https://sarifweb.azurewebsites.net/) is the standard GitHub code
-scanning ingests to annotate findings inline on pull requests. Scan, render a
-SARIF report, and upload it:
+GitHub code scanning reads [SARIF](https://sarifweb.azurewebsites.net/) and
+uses it to annotate pull requests. Scan, render a SARIF report and upload it:
 
 ```yaml
 name: exfil
@@ -56,12 +55,12 @@ jobs:
           sarif_file: exfil.sarif
 ```
 
-Findings then appear under the repository's **Security → Code scanning** tab and
-as inline annotations on the pull request. Note the `security-events: write`
-permission — the upload step needs it.
+Findings show up under the repository's Security → Code scanning tab and as
+annotations on the pull request. The upload step needs the
+`security-events: write` permission.
 
-To *also* fail the job on high-severity findings, gate the scan step and let the
-SARIF upload run regardless:
+To also fail the job on high-severity findings, gate the scan step and let the
+SARIF upload run anyway:
 
 ```yaml
       - name: Scan
@@ -74,13 +73,12 @@ SARIF upload run regardless:
 
 ## Other CI systems (JUnit)
 
-Systems that ingest JUnit XML (Jenkins, GitLab CI, GitHub Actions test
-reporters) can read a JUnit report, where each finding is a failing test case:
+Jenkins, GitLab CI and GitHub Actions test reporters read JUnit XML. In a JUnit
+report each finding is a failing test case:
 
 ```sh
 exfil scan .
 exfil report --format junit --out exfil-junit.xml
 ```
 
-A clean scan produces a passing suite (zero failures), so the report goes green
-when there is nothing to report.
+A clean scan gives a passing suite with zero failures.

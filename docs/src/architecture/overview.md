@@ -2,39 +2,32 @@
 
 ← [Back to index](./README.md) · Next: [The plugin DAG →](./pipeline.md)
 
-This page gives you the map before the territory: the repository's **file
-structure**, the **layers** the code is organized into, how the crates **depend**
-on each other, and the **end-to-end flow** of a single scan. Later pages zoom
-into each box.
+This page is the map: the repo's file structure, the layers the code is split
+into, how the crates depend on each other, and how one scan flows end to end.
+Later pages go into each box.
 
 ---
 
 ## 1. Why a Cargo *workspace* of many crates?
 
-exfil is not one big program — it is **11 small libraries plus one binary**,
-assembled in a *Cargo workspace*. A workspace is a set of related packages
-("crates") that share one `Cargo.lock`, one `target/` build directory, and one
-set of lint rules, but compile as separate units.
+exfil is 11 small libraries plus one binary, in a Cargo workspace. The crates
+share one `Cargo.lock`, one `target/` build directory and one set of lint rules,
+but compile as separate units. (See [crates and modules](./rust-primer.md#crates-and-modules)
+in the primer.)
 
-> **Rust term — crate.** A *crate* is the unit of compilation and distribution in
-> Rust, like a package/module in other languages. A crate is either a *library*
-> (code other crates use) or a *binary* (an executable). See the
-> [Rust primer](./rust-primer.md#crates-and-modules).
+Splitting it into 12 crates gets you three things:
 
-Why split one tool into 12 crates? Three concrete payoffs:
-
-1. **Enforced layering.** A crate can only use another crate if it explicitly
-   depends on it. `exfil-core` depends on *nothing*, so nothing in the core
-   types can accidentally reach into the database or the UI. The compiler
-   enforces the architecture — you cannot create a dependency cycle between
+1. Enforced layering. A crate can only use another crate it explicitly depends
+   on. `exfil-core` depends on nothing, so the core types can't reach into the
+   database or the UI. The compiler won't allow a dependency cycle between
    crates.
-2. **Parallel, incremental builds.** Change the CLI and only `exfil-cli`
-   recompiles, not the scanner or the database layer.
-3. **Clear seams for plugins.** Each analysis capability (regex, AST, YARA…)
-   lives behind a trait in one crate, so adding one is a local change.
+2. Faster builds. Change the CLI and only `exfil-cli` recompiles, not the
+   scanner or the database layer.
+3. Clear seams for plugins. Each analysis capability (regex, AST, YARA...) sits
+   behind a trait in one crate, so adding one is a local change.
 
-The workspace root [`Cargo.toml`](../../Cargo.toml) declares shared settings that
-every crate opts into:
+The workspace root [`Cargo.toml`](../../Cargo.toml) sets shared lints that every
+crate opts into:
 
 ```toml
 [workspace.lints.rust]
@@ -44,9 +37,9 @@ unsafe_code  = "deny"      # this codebase forbids `unsafe`
 all = { level = "warn", priority = -1 }
 ```
 
-Every crate ends with `[lints] workspace = true` to inherit these. **`unsafe_code
-= "deny"`** is a strong claim: there is no hand-written unsafe memory access
-anywhere in exfil's own code.
+Every crate ends with `[lints] workspace = true` to inherit these. With
+`unsafe_code = "deny"` there's no hand-written unsafe memory access anywhere in
+exfil's own code.
 
 ---
 
@@ -100,7 +93,7 @@ exfil/
 └── target/               ← build output (git-ignored, regenerated)
 ```
 
-Every crate follows the same internal shape — the Rust convention:
+Every crate has the same layout:
 
 ```text
 crates/exfil-<name>/
@@ -109,21 +102,19 @@ crates/exfil-<name>/
     └── lib.rs     ← the crate root (or main.rs for the binary)
 ```
 
-`lib.rs` is the **crate root**: it is the file the compiler starts from, and its
-`pub` items are the crate's public API. Larger crates split into more files
-(`ast.rs`, `taint.rs`…) declared as modules with `pub mod ast;` inside `lib.rs`.
+`lib.rs` is the crate root and its `pub` items are the crate's public API.
+Larger crates split into more files (`ast.rs`, `taint.rs`...) declared with
+`pub mod ast;` in `lib.rs`.
 
 ---
 
 ## 3. The layers
 
-The 12 crates stack into layers. **Arrows point "depends on" — always downward,
-never up or sideways in a cycle.** That downward-only rule is what keeps the
-design honest.
+The 12 crates stack into layers. Arrows mean "depends on" and always point down,
+never up or around in a cycle.
 
-Each box is a crate; the **nested boxes are that crate's own components** (its
-internal scope), so you can see both the layering *and* what lives inside each
-layer.
+Each box is a crate. The nested boxes are that crate's own parts, so you can see
+the layering and what lives inside each layer.
 
 ```mermaid
 flowchart TD
@@ -186,62 +177,57 @@ flowchart TD
     REPORT & ANY & TASK --> CORE
 ```
 
-**How to read it, top to bottom:**
+Top to bottom:
 
 | Layer | Crates | Responsibility |
 |-------|--------|----------------|
-| ① Binary | `exfil-cli` | The one executable. Parses arguments, wires every other crate together. Depends on all of them. |
-| ② Remote | `exfil-remote` | Non-local scan sources behind the engine's `RemoteFs` trait — running processes, TCP banners, web crawls — plus the shared target dispatch. |
-| ③ Orchestration | `exfil-engine` | Drives a whole scan: walk the tree, run the pipeline per file, persist results. The subject of [page 2](./engine.md). |
-| ④ Capabilities | `exfil-scan`, `-source`, `-report`, `-mcp`, `-model` | The actual features. Each is independent and plugs into the store or the pipeline. |
-| ⑤ Storage | `exfil-store` | The findings graph, in SQLite via SeaORM. Everything that produces or reads results goes through here. [Page 6](./store.md). |
-| ⑥ Primitives | `exfil-task`, `exfil-config` | The plugin-DAG machinery and config loading. `exfil-task` is [page 1](./pipeline.md). |
-| ⑦ Foundation | `exfil-core` | The shared types every layer speaks: `Match`, `Rule`, `Severity`, `FileMeta`, `Symbol`, `VirtualFile`. Depends on nothing. |
+| ① Binary | `exfil-cli` | The one executable. Parses arguments and wires the other crates together. Depends on all of them. |
+| ② Remote | `exfil-remote` | Non-local scan sources behind the engine's `RemoteFs` trait (running processes, TCP banners, web crawls), plus the shared target dispatch. |
+| ③ Orchestration | `exfil-engine` | Runs a whole scan: walk the tree, run the pipeline per file, save results. See [page 2](./engine.md). |
+| ④ Capabilities | `exfil-scan`, `-source`, `-report`, `-mcp`, `-model` | The features. Each is independent and plugs into the store or the pipeline. |
+| ⑤ Storage | `exfil-store` | The findings graph, in SQLite via SeaORM. Everything that writes or reads results goes through here. [Page 6](./store.md). |
+| ⑥ Primitives | `exfil-task`, `exfil-config` | The plugin DAG and config loading. `exfil-task` is [page 1](./pipeline.md). |
+| ⑦ Foundation | `exfil-core` | The shared types every layer uses: `Match`, `Rule`, `Severity`, `FileMeta`, `Symbol`, `VirtualFile`. Depends on nothing. |
 
-Notice `exfil-core` sits alone at the bottom depending on nothing, and
-`exfil-cli` sits alone at the top depending on everything. That is the signature
-of a clean layered design.
+`exfil-core` is alone at the bottom and depends on nothing. `exfil-cli` is alone
+at the top and depends on everything.
 
 ---
 
 ## 4. The foundation vocabulary (`exfil-core`)
 
-Because every layer speaks these types, learn them first. They live in
+Every layer uses these types, so learn them first. They're in
 [`exfil-core/src/lib.rs`](../../crates/exfil-core/src/lib.rs):
 
-| Type | File:line | What it is |
+| Type | File | What it is |
 |------|-----------|------------|
-| `Severity` | `lib.rs:29` | `Info < Low < Medium < High < Critical`; `.weight()` (`lib.rs:48`) maps to a risk number (0/1/2/5/10) |
-| `Rule` | `lib.rs:66` | One named detection pattern + optional severity/CWE/CVE |
-| `Dataset` | `lib.rs:87` | A named `Vec<Rule>` — the unit a source fetches |
-| `Match` | `lib.rs:97` | One hit: a rule firing at `path:line:col` with a `snippet` |
-| `FileMeta` | `lib.rs:146` | A file's metadata: path, ownership, size, mtime, and its blake3 `hash` |
-| `Symbol` | `lib.rs:134` | One AST element: a `kind` ("call"/"function"), `name`, and `line` |
-| `VirtualFile` | `lib.rs:125` | Bytes produced *without a disk file* — e.g. an entry expanded from a zip, path `archive.zip!inner` |
+| `Severity` | `lib.rs` | `Info < Low < Medium < High < Critical`; `.weight()` maps to a risk number (0/1/2/5/10) |
+| `Rule` | `lib.rs` | One named detection pattern, with optional severity/CWE/CVE |
+| `Dataset` | `lib.rs` | A named `Vec<Rule>`, the unit a source fetches |
+| `Match` | `lib.rs` | One hit: a rule firing at `path:line:col` with a `snippet` |
+| `FileMeta` | `lib.rs` | A file's metadata: path, ownership, size, mtime, and its blake3 `hash` |
+| `Symbol` | `lib.rs` | One AST element: a `kind` ("call"/"function"), `name`, and `line` |
+| `VirtualFile` | `lib.rs` | Bytes that don't come from a disk file, e.g. an entry expanded from a zip, path `archive.zip!inner` |
 
-Two design choices in these types are worth calling out because they recur
-everywhere:
+Two choices in these types show up everywhere:
 
-- **Content addressing.** `FileMeta.hash` is a blake3 hash of the file's bytes.
-  The store uses this hash *as the record's identity* — two files with identical
-  content are the same node. This is why archive expansion and deduplication
-  "just work."
-- **`mtime` is a `String`.** Odd at first glance, but it keeps stored records
-  portable across platforms with different time representations
-  (`lib.rs:169`).
+- Content addressing. `FileMeta.hash` is a blake3 hash of the file's bytes. The
+  store uses it as the record's identity, so two files with the same content are
+  the same node. That's why archive expansion and deduplication just work.
+- `mtime` is a `String`. It keeps stored records portable across platforms with
+  different time representations.
 
-`exfil-core` also isolates the only OS-specific logic in
-[`platform.rs`](../../crates/exfil-core/src/platform.rs): `ownership()` has
-three definitions — one for Unix (`platform.rs:32`), one for Windows
-(`platform.rs:47`), one fallback (`platform.rs:53`) — and the compiler picks
-exactly one per target via `#[cfg(unix)]` / `#[cfg(windows)]`. See
+`exfil-core` also holds the only OS-specific code, in
+[`platform.rs`](../../crates/exfil-core/src/platform.rs). `ownership()` has three
+definitions (Unix, Windows and a fallback) and the compiler picks one per target
+with `#[cfg(unix)]` / `#[cfg(windows)]`. See
 [conditional compilation](./rust-primer.md#conditional-compilation).
 
 ---
 
 ## 5. The end-to-end flow of one scan
 
-Putting the layers in motion, here is what happens when you run `exfil scan .`:
+Here's what happens when you run `exfil scan .`:
 
 ```mermaid
 sequenceDiagram
@@ -267,22 +253,21 @@ sequenceDiagram
     E-->>U: Summary {files, matches, unchanged, errors}
 ```
 
-Every arrow on that diagram is a later page:
+Each part of that diagram has its own page:
 
-- **`run_file` → scanners** is the [plugin DAG](./pipeline.md).
-- **The walk, hashing, and incremental "unchanged?" fast-path** are the
+- `run_file` → scanners is the [plugin DAG](./pipeline.md).
+- The walk, hashing and the incremental "unchanged?" fast path are the
   [engine](./engine.md).
-- **`ast` → `taint`** is the [AST scanner](./ast.md) feeding
+- `ast` → `taint` is the [AST scanner](./ast.md) feeding
   [taint analysis](./taint.md).
-- **`upsert_file` / `add_finding` / edges** are the [graph store](./store.md).
+- `upsert_file` / `add_finding` / edges are the [graph store](./store.md).
 
 ---
 
 ## 6. Where to go next
 
-- To understand **how plugins are scheduled without wiring them by hand**, read
-  **[The plugin DAG →](./pipeline.md)**.
-- To understand **how the engine drives a whole scan** (parallelism, incremental
-  rescans, archives, remote hosts), jump to **[The engine →](./engine.md)**.
-- If any Rust syntax above was unfamiliar, the **[Rust primer](./rust-primer.md)**
-  explains every idiom this codebase uses.
+- How plugins get scheduled without wiring them by hand:
+  [The plugin DAG →](./pipeline.md).
+- How the engine runs a whole scan (parallelism, incremental rescans, archives,
+  remote hosts): [The engine →](./engine.md).
+- If any Rust syntax was unfamiliar, see the [Rust primer](./rust-primer.md).

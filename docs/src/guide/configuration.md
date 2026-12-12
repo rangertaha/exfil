@@ -20,24 +20,24 @@ Show the resolved config path and contents at any time with:
 exfil config
 ```
 
-Some plugins also publish typed, validated settings beyond their
-`[plugins.<name>]` table — see [`exfil plugin config`](commands.md#plugin-settings)
+Some plugins also have typed, validated settings beyond their
+`[plugins.<name>]` table. Use [`exfil plugin config`](commands.md#plugin-settings)
 to override them interactively without editing this file. An override always
-takes precedence over the value here.
+wins over the value here.
 
 ## The findings store
 
-The findings store (default `.exfil/`, override with `--store`) is local to the
-scanned project and removed by `exfil store clean`. Downloaded rules/datasets
-(the catalog) live in the user **data** directory instead — e.g.
-`~/.local/share/exfil/catalog` on Linux — alongside the catalog database
-(`catalog.db`), so they survive cleaning. Override with `$EXFIL_CATALOG_DIR`.
+The findings store (default `.exfil/`, override with `--store`) lives in the
+scanned project and `exfil store clean` removes it. Downloaded rules and
+datasets (the catalog) live in the user data directory instead (e.g.
+`~/.local/share/exfil/catalog` on Linux), next to the catalog database
+(`catalog.db`), so cleaning doesn't touch them. Override with
+`$EXFIL_CATALOG_DIR`.
 
 ### System paths when running as root/Administrator
 
-Running exfil with elevated privileges switches config, catalog, and the
-default findings store to system-wide paths instead of the per-user ones
-above:
+Run as root or Administrator, exfil uses system-wide paths for the config,
+catalog and default findings store instead of the per-user ones above:
 
 | | Config | Catalog (downloaded rules) | Findings store (default) |
 |---|---|---|---|
@@ -45,10 +45,10 @@ above:
 | Windows, elevated | `%ProgramData%\exfil\config.toml` | `%ProgramData%\exfil\catalog` | `%ProgramData%\exfil\store` |
 | Otherwise (incl. macOS root) | per-user config dir | per-user data dir | `.exfil/` in the current directory |
 
-`--store` and `$EXFIL_CATALOG_DIR` always override these. Note macOS and
-Windows don't distinguish a config dir from a data dir, so the per-user
-catalog and config paths coincide there — only Linux splits them
-(`~/.config` vs `~/.local/share`).
+`--store` and `$EXFIL_CATALOG_DIR` always override these. macOS and Windows
+don't separate a config dir from a data dir, so the per-user catalog and config
+paths are the same there. Only Linux splits them (`~/.config` vs
+`~/.local/share`).
 
 ## Dependency vulnerabilities (`[plugins.vuln]`)
 
@@ -94,25 +94,25 @@ file too: exfil installs nothing it cannot verify.
 policies = ["/opt/trivy-checks/checks", "/opt/trivy-checks/lib", "policies/"]
 ```
 
-Each entry is a `.rego` file or a directory searched for them (`_test.rego`
-files are skipped; `~` is not expanded). Checks follow Trivy's conventions: a `# METADATA` block
-gives `custom.id`, `custom.severity` and `custom.input.selector` (`dockerfile`,
-`kubernetes`, `terraform` or `cloudformation`), and findings come from `deny` (or `warn`,
-`violation`) rules, usually through `result.new(msg, cause)`. Without metadata, the
-package name decides (`package mine.kubernetes.TEAM1` reads manifests and
-reports `misconfig:TEAM1`). A module that does not parse is skipped and
-reported; the built-in checks always run unless a configured check takes
-their ID.
+Each entry is a `.rego` file or a directory to search for them (`_test.rego`
+files are skipped, and `~` is not expanded). Checks follow Trivy's conventions.
+A `# METADATA` block gives `custom.id`, `custom.severity` and
+`custom.input.selector` (`dockerfile`, `kubernetes`, `terraform` or
+`cloudformation`). Findings come from `deny` (or `warn`, `violation`) rules,
+usually through `result.new(msg, cause)`. Without metadata, the package name
+decides (`package mine.kubernetes.TEAM1` reads manifests and reports
+`misconfig:TEAM1`). A module that doesn't parse is skipped and reported. The
+built-in checks always run unless a configured check takes their ID.
 
 Dockerfiles, Kubernetes manifests, Terraform (`.tf`) files, Helm charts and
-CloudFormation templates are all checked. Terraform is read as conftest reads
-it (`input.resource.<type>.<name>`); CloudFormation templates (YAML or JSON,
-recognised by content) as the template object (`input.Resources.<id>`). Trivy's
-own Terraform and CloudFormation checks read a cloud model built by its Go code
-and do not run. A Helm chart (a directory with a `Chart.yaml`) is rendered with
-`helm template` — so `helm` must be on `PATH`, and it runs offline — and the
-rendered manifests are checked; without `helm`, the chart is reported as
-unchecked.
+CloudFormation templates are all checked. Terraform is read the way conftest
+reads it (`input.resource.<type>.<name>`). CloudFormation templates (YAML or
+JSON, recognised by content) are read as the template object
+(`input.Resources.<id>`). Trivy's own Terraform and CloudFormation checks read
+a cloud model built by its Go code, so they don't run. A Helm chart (a
+directory with a `Chart.yaml`) is rendered offline with `helm template`, which
+needs `helm` on `PATH`, and the rendered manifests are checked. Without `helm`,
+the chart is reported as unchecked.
 
 ## Container images (`[plugins.image]`)
 
@@ -141,10 +141,10 @@ and `exfil dataset prune-browser` deletes it. See
 
 ## Database (`[database]`)
 
-exfil keeps its data in SQLite: the findings in `findings.db` under the store
+exfil keeps its data in SQLite: findings in `findings.db` under the store
 directory (`--store`, default `.exfil/`), and the catalog in `catalog.db` in the
-user data directory. There is no server to run. To put both somewhere else, set
-an endpoint:
+user data directory. No server to run. To put both somewhere else, set an
+endpoint:
 
 ```toml
 [database]
@@ -160,14 +160,14 @@ endpoint = "sqlite:///var/lib/exfil/db"   # or mem://
 When an endpoint is set, both the findings and the catalog databases live there
 (the `--store` path is unused).
 
-Several exfil processes can use the same store at once (for example a scan and
-an `exfil mcp` server): SQLite lets one write at a time, and the others wait.
+Several exfil processes can share a store (say a scan and an `exfil mcp`
+server). SQLite lets one write at a time and the others wait.
 
 To keep results between short-lived CI jobs, cache the store directory (or the
 endpoint's directory) between runs.
 
 > Remote SurrealDB endpoints (`ws://`, `http://`) and `surrealkv://` are no
-> longer supported: exfil moved to SQLite, because SurrealDB's Business Source
-> License is not an open-source license. A store written by an older exfil is
-> not read; rescan to rebuild the findings, and run `exfil dataset update` to
-> re-pull the catalog.
+> longer supported. exfil moved to SQLite because SurrealDB's Business Source
+> License isn't an open-source license. A store written by an older exfil
+> can't be read: rescan to rebuild the findings, and run `exfil dataset update`
+> to pull the catalog again.

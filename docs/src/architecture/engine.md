@@ -2,25 +2,24 @@
 
 ← [The plugin DAG](./pipeline.md) · Next: [The AST scanner →](./ast.md)
 
-The engine is the heart of exfil. Everything else is a plugin or a data type;
-the engine is the thing that **puts them in motion**: it walks the filesystem on
-many threads, reads and hashes each file once, drives the [plugin DAG](./pipeline.md)
-over its bytes, and streams the results into the [graph store](./store.md).
+Everything else in exfil is a plugin or a data type. The engine runs them: it
+walks the filesystem on many threads, reads and hashes each file once, runs the
+[plugin DAG](./pipeline.md) over its bytes and streams the results into the
+[graph store](./store.md).
 
-This page is deliberately diagram-heavy. Read the diagrams first, then the prose.
+This page has a lot of diagrams. Read them first, then the text.
 
 Source:
 [`crates/exfil-engine/src/lib.rs`](../../crates/exfil-engine/src/lib.rs) (the
 scan machinery) and
 [`crates/exfil-engine/src/run.rs`](../../crates/exfil-engine/src/run.rs) (the
-coarse fetch → scan → report stages).
+fetch → scan → report stages).
 
 ---
 
 ## 1. Two levels of orchestration
 
-The engine orchestrates at **two altitudes**, and it helps to keep them separate
-in your head:
+The engine works at two levels:
 
 ```mermaid
 flowchart TD
@@ -40,21 +39,18 @@ flowchart TD
     class W,PF,PERSIST lo
 ```
 
-- **Run level** (`run.rs`): a run is a sequence of `RunStage`s —
-  **fetch → scan → report**. Stages never call each other; they coordinate only
-  through the shared graph. This is "plugins communicate through a graph
-  interface."
-- **File level** (`lib.rs::scan`): the `ScanStage` calls `scan()`, which does the
-  real work — the parallel walk, hashing, pipeline, and persistence.
+- Run level (`run.rs`): a run is a sequence of `RunStage`s, fetch → scan →
+  report. Stages never call each other, they only share the graph.
+- File level (`lib.rs::scan`): the `ScanStage` calls `scan()`, which does the
+  real work: the parallel walk, hashing, pipeline and saving.
 
-We cover the run level briefly, then spend most of the page on the file level.
+The run level is short, so most of this page is about the file level.
 
 ---
 
 ## 2. Run level: fetch → scan → report
 
-A `RunStage` ([`run.rs:41`](../../crates/exfil-engine/src/run.rs#L41)) is one
-phase of a run:
+A `RunStage` is one phase of a run:
 
 ```rust
 #[async_trait]
@@ -64,8 +60,8 @@ pub trait RunStage: Send + Sync {
 }
 ```
 
-`run_stages` ([`run.rs:52`](../../crates/exfil-engine/src/run.rs#L52)) executes
-them in order and stops at the first error, tagging it with the stage name:
+`run_stages` runs them in order and stops at the first error, tagging it with
+the stage name:
 
 ```mermaid
 sequenceDiagram
@@ -89,30 +85,22 @@ sequenceDiagram
 
 The three stages:
 
-| Stage | File:line | Does |
+| Stage | File | Does |
 |-------|-----------|------|
-| `FetchStage` | [`run.rs:67`](../../crates/exfil-engine/src/run.rs#L67) | Refresh datasets/rules. A **declared no-op today** — the shape is in place for when sources land, so nothing else has to be reshaped later. |
-| `ScanStage` | [`run.rs:84`](../../crates/exfil-engine/src/run.rs#L84) | Calls `scan(root, pipeline, store, skip_dir, events)`. |
-| `ReportStage` | [`run.rs:114`](../../crates/exfil-engine/src/run.rs#L114) | Reads findings via `gather_analysis`, picks a `reporter_for(format)`, renders into a shared sink. |
+| `FetchStage` | [`run.rs`](../../crates/exfil-engine/src/run.rs) | Refresh datasets/rules. A declared no-op for now. It's there so nothing else has to change when sources land. |
+| `ScanStage` | [`run.rs`](../../crates/exfil-engine/src/run.rs) | Calls `scan(root, pipeline, store, skip_dir, events)`. |
+| `ReportStage` | [`run.rs`](../../crates/exfil-engine/src/run.rs) | Reads findings with `gather_analysis`, picks a `reporter_for(format)`, renders into a shared sink. |
 
-They share `RunCtx` ([`run.rs:32`](../../crates/exfil-engine/src/run.rs#L32)),
-which holds an `Arc<Store>` (a cheap-to-clone, thread-safe graph handle) and an
-optional progress-event sender. The scan stage *writes* findings to the graph;
-the report stage *reads them back*. That indirection — never a direct call
-between stages — is what lets you add or reorder stages freely.
-
-> **Rust idiom — `#[async_trait]`.** A plain `async fn` inside a trait can't yet
-> be used behind `dyn` (object safety). The `#[async_trait]` macro rewrites each
-> `async fn` to return a boxed future, which *is* object-safe, so
-> `Box<dyn RunStage>` works ([`run.rs:10-15`](../../crates/exfil-engine/src/run.rs#L10)).
-> See the [primer](./rust-primer.md#async-traits).
+They share a `RunCtx`, which holds an `Arc<Store>` (a cheap-to-clone,
+thread-safe graph handle) and an optional progress event sender. The scan stage
+writes findings to the graph and the report stage reads them back. Since stages
+never call each other directly, you can add or reorder them freely.
 
 ---
 
 ## 3. File level: the anatomy of `scan()`
 
-`scan()` ([`lib.rs:139`](../../crates/exfil-engine/src/lib.rs#L139)) is the big
-one. Its signature:
+`scan()` does most of the work. Its signature:
 
 ```rust
 pub async fn scan(
@@ -124,7 +112,7 @@ pub async fn scan(
 ) -> Result<Summary>
 ```
 
-Here is the whole flow before we dissect it:
+The whole flow:
 
 ```mermaid
 flowchart TD
@@ -154,25 +142,22 @@ flowchart TD
 
 The five phases:
 
-1. **Pre-count** ([`lib.rs:146`](../../crates/exfil-engine/src/lib.rs#L146)) — if
-   a progress channel is attached, do a cheap stat-only walk to count files and
-   send `ScanEvent::Total(n)` first, so a progress bar knows the denominator.
-2. **Load the stat index** ([`lib.rs:152`](../../crates/exfil-engine/src/lib.rs#L152))
-   — the incremental cache from the last scan, wrapped in `Arc` so every worker
-   thread shares one read-only copy.
-3. **Parallel walk** ([`lib.rs:164`](../../crates/exfil-engine/src/lib.rs#L164))
-   — worker threads each `process_file` and send a `WalkOutcome` over a channel.
-4. **Drain and persist** ([`lib.rs:211`](../../crates/exfil-engine/src/lib.rs#L211))
-   — this async task reads outcomes off the channel and writes to the store.
-5. **Commit** ([`lib.rs:245`](../../crates/exfil-engine/src/lib.rs#L245)) — write
-   the `scan` record linking every file this scan saw.
+1. Pre-count: if a progress channel is attached, do a quick stat-only walk to
+   count files and send `ScanEvent::Total(n)` first, so a progress bar knows the
+   total.
+2. Load the stat index: the incremental cache from the last scan, wrapped in
+   `Arc` so every worker thread shares one read-only copy.
+3. Parallel walk: worker threads each run `process_file` and send a
+   `WalkOutcome` over a channel.
+4. Drain and save: this async task reads outcomes off the channel and writes to
+   the store.
+5. Commit: write the `scan` record linking every file this scan saw.
 
 ---
 
 ## 4. The two-worlds concurrency model
 
-This is the part most worth understanding, because it mixes **threads** and
-**async** — two different concurrency models — on purpose.
+The engine mixes threads and async on purpose.
 
 ```mermaid
 flowchart LR
@@ -199,22 +184,19 @@ flowchart LR
     classDef as fill:#166534,color:#fff
 ```
 
-- **The walk is thread-based.** The [`ignore`](https://docs.rs/ignore) crate
-  spins up OS threads that each visit directory entries and read/hash/scan files.
-  CPU-bound file work belongs on threads.
-- **The database is async.** Store writes (SeaORM over SQLite) are `.await`ed by the single
-  `scan()` task after workers produce results. I/O-bound DB work belongs on the
-  async runtime.
-- **They meet at an `mpsc` channel** ([`lib.rs:15`](../../crates/exfil-engine/src/lib.rs#L15)):
-  *multi-producer* (every worker gets a clone of the sender `tx`),
-  *single-consumer* (only `scan()` reads `rx`).
+- The walk uses threads. The [`ignore`](https://docs.rs/ignore) crate starts OS
+  threads that visit directory entries and read, hash and scan files. CPU-bound
+  file work belongs on threads.
+- The database is async. Store writes (SeaORM over SQLite) are `.await`ed by the
+  single `scan()` task after workers produce results. I/O-bound DB work belongs
+  on the async runtime.
+- They meet at an `mpsc` channel: multi-producer (every worker gets a clone of
+  the sender `tx`), single-consumer (only `scan()` reads `rx`).
 
-There is an elegant detail in how the loop *ends*. There is no "I'm done" signal.
-Each worker holds a clone of `tx`; the original is explicitly dropped with
-`drop(tx)` ([`lib.rs:204`](../../crates/exfil-engine/src/lib.rs#L204)). When the
-last worker finishes and its clone drops, the channel has no senders left, so
-`rx.recv()` returns `Err` and the `while let Ok(res) = rx.recv()` drain loop
-([`lib.rs:211`](../../crates/exfil-engine/src/lib.rs#L211)) naturally exits.
+There's no "done" signal. Each worker holds a clone of `tx`, and the original is
+dropped with `drop(tx)`. When the last worker finishes and its clone drops, the
+channel has no senders left, `rx.recv()` returns `Err` and the
+`while let Ok(res) = rx.recv()` drain loop exits.
 
 ```mermaid
 flowchart LR
@@ -224,19 +206,15 @@ flowchart LR
     Z -->|no| END["rx.recv() → Err<br/>→ drain loop ends"]
 ```
 
-> **Rust idiom — `move` closures own their captures.** The per-thread closure is
-> `Box::new(move |entry| ...)` ([`lib.rs:170`](../../crates/exfil-engine/src/lib.rs#L170)).
-> `move` transfers ownership of the cloned `tx`/`host`/`index` into the closure,
-> so each thread owns its handles outright — the compiler forbids one thread from
-> borrowing another's locals. See the [primer](./rust-primer.md#move-closures).
+The per-thread closure is a `move` closure, so each thread owns its cloned
+`tx`/`host`/`index` handles. See the [primer](./rust-primer.md#move-closures).
 
 ---
 
 ## 5. Processing one file: `process_file`
 
-Each worker calls `process_file`
-([`lib.rs:379`](../../crates/exfil-engine/src/lib.rs#L379)). This is where the
-**incremental fast-path** lives — the reason a rescan is fast.
+Each worker calls `process_file`. This is where the incremental fast path lives,
+which is why a rescan is fast.
 
 ```mermaid
 flowchart TD
@@ -255,7 +233,7 @@ flowchart TD
     class FAST fast
 ```
 
-The fast-path condition ([`lib.rs:395`](../../crates/exfil-engine/src/lib.rs#L395)):
+The fast-path check:
 
 ```rust
 if let Some(prev) = index.get(&abs.display().to_string()) {
@@ -265,33 +243,30 @@ if let Some(prev) = index.get(&abs.display().to_string()) {
 }
 ```
 
-The incremental key is **canonical path → (size, mtime-in-seconds, stored hash)**.
-If size and mtime both match the last scan, the file is assumed unchanged: it is
-**not read, not hashed, not scanned** — its stored records and findings are reused
-as-is, and the stored hash keeps it in this scan's file list. This is what makes
-rescanning a large tree cheap: only changed files pay the read/hash/scan cost.
+The incremental key is canonical path → (size, mtime in seconds, stored hash).
+If size and mtime both match the last scan, the file is treated as unchanged:
+it isn't read, hashed or scanned. Its stored records and findings are reused
+as-is, and the stored hash keeps it in this scan's file list. So on a rescan of a
+large tree, only changed files cost a read, hash and scan.
 
-The three possible outcomes of a file are the `WalkOutcome` enum
-([`lib.rs:77`](../../crates/exfil-engine/src/lib.rs#L77)):
+A file has one of three outcomes, the `WalkOutcome` enum:
 
 | Outcome | Meaning | Effect on `Summary` |
 |---------|---------|---------------------|
-| `Scanned(Vec<FileResult>)` | Read, hashed, scanned — the container plus any expanded inner files | `files += n`, `matches += hits` |
-| `Unchanged { hash }` | Fast-path hit — reused unread | `files += 1`, `unchanged += 1` |
-| `Error` | Could not stat/read (permissions, race) — skipped, not fatal | `errors += 1` |
+| `Scanned(Vec<FileResult>)` | Read, hashed, scanned: the container plus any expanded inner files | `files += n`, `matches += hits` |
+| `Unchanged { hash }` | Fast-path hit, reused without reading | `files += 1`, `unchanged += 1` |
+| `Error` | Couldn't stat/read (permissions, race). Skipped, not fatal | `errors += 1` |
 
-That last row matters operationally: an unreadable file (permission denied,
-deleted mid-scan) **counts but never aborts the scan**
-([`lib.rs:184-187`](../../crates/exfil-engine/src/lib.rs#L184)). There is a Unix
-test that sets a file to `0o000` and asserts the scan still completes with
-`errors == 1` ([`lib.rs:614`](../../crates/exfil-engine/src/lib.rs#L614)).
+An unreadable file (permission denied, deleted mid-scan) is counted but never
+stops the scan. A Unix test sets a file to `0o000` and checks the scan still
+finishes with `errors == 1`.
 
 ---
 
 ## 6. What actually gets scanned: `run_pipeline`
 
-`run_pipeline` ([`lib.rs:870`](../../crates/exfil-engine/src/lib.rs#L870)) decides
-*how* a file's bytes are handled before handing them to the [plugin DAG](./pipeline.md):
+`run_pipeline` decides how a file's bytes are handled before they go to the
+[plugin DAG](./pipeline.md):
 
 ```mermaid
 flowchart TD
@@ -300,62 +275,58 @@ flowchart TD
     BIN -->|no, text| SCAN["pipeline.run_file → matches + ast + expanded"]
 ```
 
-One guard, `binary_safe`, does all the work:
+It all comes down to `binary_safe`:
 
-- **Binary content only reaches binary-safe tasks.** A NUL byte in the first
-  8 KB (`BINARY_SNIFF_LEN`) marks a file as binary. It still gets a file record
-  (full filesystem coverage), and [`FileTask::binary_safe`](../../crates/exfil-task/src/lib.rs)
-  tasks still run on the raw bytes via `run_file_binary_only`. Text-pattern
-  tasks (regex, PII, IOC, AST, taint…) default to `binary_safe() == false` and
-  are skipped, since they'd just match binary noise as if it were text.
-- **Containers are binary-safe, so they still expand.** The expanders (archive,
-  SQLite) declare `binary_safe() == true` — parsing binary formats is precisely
-  their job. A `.zip` or `.db` is therefore expanded, and its raw bytes reach
-  YARA and ClamAV (worth doing: a packed binary is exactly where a signature
-  match matters), while the text scanners that *would* match compression noise
-  by coincidence never see them.
+- Binary content only reaches binary-safe tasks. A NUL byte in the first 8 KB
+  (`BINARY_SNIFF_LEN`) marks a file as binary. It still gets a file record, and
+  [`FileTask::binary_safe`](../../crates/exfil-task/src/lib.rs) tasks still run
+  on the raw bytes through `run_file_binary_only`. Text-pattern tasks (regex,
+  PII, IOC, AST, taint...) default to `binary_safe() == false` and are skipped,
+  since they'd just match binary noise.
+- Containers are binary-safe, so they still expand. The expanders (archive,
+  SQLite) declare `binary_safe() == true` because parsing binary formats is their
+  job. A `.zip` or `.db` gets expanded and its raw bytes reach YARA and ClamAV (a
+  packed binary is where a signature match matters), while text scanners never
+  see the compressed bytes.
 
-There is deliberately **no name-based container check**. Expanders match on
-filename alone, so keying "is this a container?" off `applies(path)` would mean
-a plain text file named `notes.db` — a common enough thing — got treated as a
-container, expanded to nothing, and then scanned by nothing at all. Letting
-content decide keeps that file on the text path, where it belongs. Regression
-test: `text_file_with_a_container_extension_is_still_scanned`.
+There's no name-based container check. Expanders match on filename alone, so
+deciding "is this a container?" from `applies(path)` would treat a plain text
+file named `notes.db` as a container, expand it to nothing and scan nothing. The
+content decides instead, so that file stays on the text path. Regression test:
+`text_file_with_a_container_extension_is_still_scanned`.
 
 ### The size cap, upstream of all of this
 
-`run_pipeline` needs the whole file in memory, and the walk is parallel, so
-`process_file` refuses to read anything over `MAX_SCAN_BYTES` (512 MiB). That
-bounds peak memory at roughly *threads × 512 MiB* rather than *threads ×
-largest-file-in-the-tree* — the difference between a scan that survives a VM
-image or a database dump in the tree and one that gets OOM-killed.
+`run_pipeline` needs the whole file in memory and the walk is parallel, so
+`process_file` won't read anything over `MAX_SCAN_BYTES` (512 MiB). That caps
+peak memory at about threads × 512 MiB instead of threads × the largest file in
+the tree. A VM image or database dump in the tree won't get the scan OOM-killed.
 
-An oversize file is **not** an error and **not** invisible: it is still stat'ed,
-still hashed (via `hash_file_streaming`, one 1 MiB buffer at a time), and still
-recorded, so filesystem coverage stays complete and the stat fast-path keeps
-working on the next run. Only its *content* goes unscanned. Because the stored
-hash is a real digest, `streamed_hash_matches_the_in_memory_hash` pins the
-streaming and in-memory hashes together — if they diverged, rescans and
-`contained_in` links would break silently.
+An oversize file isn't an error and isn't skipped entirely. It's still stat'ed,
+hashed (with `hash_file_streaming`, one 1 MiB buffer at a time) and recorded, so
+filesystem coverage stays complete and the stat fast path still works next run.
+Only its content goes unscanned. The stored hash is a real digest, and
+`streamed_hash_matches_the_in_memory_hash` checks the streaming and in-memory
+hashes match. If they didn't, rescans and `contained_in` links would break
+without any error.
 
-`scan_remote` applies the same rule, with one caveat: [`RemoteFs`](../../crates/exfil-engine/src/lib.rs)
-hands back a whole `Vec<u8>` with no stat to size it up front, so there the cap
-bounds the scanning work but not the allocation. That loop is sequential, so
-peak memory is one file rather than one per thread.
+`scan_remote` applies the same rule with one difference:
+[`RemoteFs`](../../crates/exfil-engine/src/lib.rs) returns a whole `Vec<u8>`
+with no stat to check the size first, so there the cap limits the scanning work
+but not the allocation. That loop runs one file at a time, so peak memory is one
+file, not one per thread.
 
 ---
 
 ## 7. Containers: recursive expansion {#archives}
 
-When `run_pipeline` expands a container, `expand_into`
-([`lib.rs:481`](../../crates/exfil-engine/src/lib.rs#L481)) turns each entry into
-its own `FileResult`, scans it, and **recurses into nested containers** — a zip
-inside a tar inside a zip. This is generic over *any* `Bytes → Files` task, not
-just `ArchiveExpander`: `SqliteExpander` (a `.db`'s tables, one virtual file per
-table) goes through the identical mechanism, `contained_in` edge and all —
-there's a test doing exactly that
-([`lib.rs`](../../crates/exfil-engine/src/lib.rs), search
-`scans_inside_sqlite_databases_and_links_container`).
+When `run_pipeline` expands a container, `expand_into` turns each entry into its
+own `FileResult`, scans it and recurses into nested containers (a zip inside a
+tar inside a zip). This works for any `Bytes → Files` task, not just
+`ArchiveExpander`. `SqliteExpander` (one virtual file per table of a `.db`) goes
+through the same path, `contained_in` edge and all. There's a test for it in
+[`lib.rs`](../../crates/exfil-engine/src/lib.rs), search for
+`scans_inside_sqlite_databases_and_links_container`.
 
 ```mermaid
 flowchart TD
@@ -368,30 +339,23 @@ flowchart TD
     class Z,B,C c
 ```
 
-Key facts:
+- Each entry is a `VirtualFile` with a `!`-joined path like `dist.zip!app/.env`.
+  It stays in memory and never touches disk. This also blocks zip-slip: entry
+  names like `../../etc/passwd` become display paths, never filesystem writes.
+  See [scanners](./scanners.md#archive-safety).
+- Every expanded file gets a `contained_in` edge to its container's hash, so the
+  graph knows which archive a finding came from.
+- Recursion stops at `MAX_EXPAND_DEPTH = 8`, a limit against hostile
+  zip-in-zip-in-zip bombs.
 
-- Each entry is a `VirtualFile` with a `!`-joined path like `dist.zip!app/.env`
-  — it never touches disk; it lives in memory. (This is also the mitigation for
-  *zip-slip*: entry names like `../../etc/passwd` become display paths, never
-  filesystem writes. See [scanners](./scanners.md#archive-safety).)
-- Every expanded file records a `contained_in` edge to its container's hash
-  ([`lib.rs:513`](../../crates/exfil-engine/src/lib.rs#L513)), so the graph knows
-  which archive a finding came from.
-- Recursion stops at `MAX_EXPAND_DEPTH = 8`
-  ([`lib.rs:47`](../../crates/exfil-engine/src/lib.rs#L47), checked at
-  [`lib.rs:489`](../../crates/exfil-engine/src/lib.rs#L489)) — a bound against
-  hostile zip-in-zip-in-zip "bombs."
-
-There is a test that zips a secret with no copy on disk, scans, and asserts both
-the archive and its inner file are recorded and linked
-([`lib.rs:858`](../../crates/exfil-engine/src/lib.rs#L858)).
+A test zips a secret with no copy on disk, scans it, and checks that both the
+archive and its inner file are recorded and linked.
 
 ---
 
 ## 8. Persistence: replace, don't append
 
-Back in the drain loop, for each scanned file the engine writes
-([`lib.rs:213-234`](../../crates/exfil-engine/src/lib.rs#L213)):
+Back in the drain loop, the engine writes each scanned file:
 
 ```mermaid
 flowchart LR
@@ -406,34 +370,31 @@ flowchart LR
     CI -->|yes| RC["relate_contained_in(hash, container)"]
 ```
 
-The critical line is `clear_findings` **before** `add_finding`
-([`lib.rs:220`](../../crates/exfil-engine/src/lib.rs#L220)): findings are
-**replaced, not appended**. Rescanning the same content removes the previous
-scan's findings for that file hash before inserting fresh ones — so a rescan can
-never *duplicate* findings. The engine's integration test rescans a tree three
-times and asserts the finding count stays correct
-([`lib.rs:524`](../../crates/exfil-engine/src/lib.rs#L524)).
+`clear_findings` runs before `add_finding`, so findings are replaced, not
+appended. Rescanning the same content removes the old findings for that file
+hash before inserting new ones, so a rescan can't duplicate findings. The
+engine's integration test rescans a tree three times and checks the finding
+count stays correct.
 
-Because a file's record id is the blake3 hash of its path and content (so the
-same bytes at two paths are two records, each with its own findings), editing a
-file produces a *new* record at the new id, and the old content's record,
-anything expanded out of it and their findings are dropped before the new one
-is written. After the walk, records for files under the scanned root that are
-no longer on disk are dropped too.
+A file's record id is the blake3 hash of its path and content, so the same bytes
+at two paths are two records, each with its own findings. Editing a file gives a
+new record at a new id. The old content's record, anything expanded from it and
+their findings are dropped before the new one is written. After the walk,
+records for files under the scanned root that are no longer on disk are dropped
+too.
 
-Finally, `commit_scan` ([`lib.rs:302`](../../crates/exfil-engine/src/lib.rs#L302))
-writes a `scan` record with an `includes` edge to every file hash this scan saw —
-whether freshly scanned or reused via the fast-path. That is what ties a scan
-together and lets `gc` later keep "the latest scan and everything it reaches."
+Last, `commit_scan` writes a `scan` record with an `includes` edge to every file
+hash this scan saw, whether freshly scanned or reused through the fast path.
+That ties a scan together and lets `gc` keep "the latest scan and everything it
+reaches."
 
 ---
 
 ## 9. Live progress: the `ScanEvent` channel
 
-The engine **never prints**. It reports through an optional channel of
-`ScanEvent`s ([`lib.rs:92`](../../crates/exfil-engine/src/lib.rs#L92)) and lets
-the caller decide how to render — a plain line printer, a
-[ratatui gauge](./cli.md#2-the-progress-gauge-progressrs), or nothing at all:
+The engine never prints. It reports through an optional channel of
+`ScanEvent`s and the caller decides how to show them: a plain line printer, a
+[ratatui gauge](./cli.md#progress), or nothing.
 
 ```mermaid
 flowchart LR
@@ -448,18 +409,17 @@ flowchart LR
     end
 ```
 
-`Total` is sent once up front; `Match` streams as each hit is found (so you see
-secrets appear live, mid-scan); `FileDone` ticks once per completed file. Passing
-`None` for the channel skips reporting entirely — that is how the non-interactive
-and test paths run silently.
+`Total` is sent once up front. `Match` streams as each hit is found, so you see
+secrets show up mid-scan. `FileDone` ticks once per finished file. Passing
+`None` for the channel turns reporting off, which is how the non-interactive and
+test paths run quietly.
 
 ---
 
 ## 10. Remote scans: `scan_remote`
 
 Scanning a non-local source (processes, TCP banners, a crawled site) reuses
-*everything* above except the walk. The engine defines a `RemoteFs` trait
-([`lib.rs:273`](../../crates/exfil-engine/src/lib.rs#L273)):
+everything above except the walk. The engine defines a `RemoteFs` trait:
 
 ```rust
 #[async_trait]
@@ -470,10 +430,9 @@ pub trait RemoteFs: Send + Sync {
 }
 ```
 
-`scan_remote` ([`lib.rs:636`](../../crates/exfil-engine/src/lib.rs#L636)) lists
-files, reads each one's bytes, and runs the **exact same** `run_pipeline` +
-`expand_into` + persistence. The scanners never know the bytes came from
-somewhere other than a local disk:
+`scan_remote` lists files, reads each one's bytes and runs the same
+`run_pipeline`, `expand_into` and persistence. The scanners can't tell the bytes
+didn't come from a local disk.
 
 ```mermaid
 flowchart TD
@@ -489,37 +448,33 @@ flowchart TD
     IMPLS -.implements.-> RF
 ```
 
-Differences from a local scan, by design:
+How it differs from a local scan:
 
-- **Serial, not parallel** — one source, read sequentially.
-- **No incremental fast-path** — every item is read (no local stat cache to
-  trust).
-- **Files are tagged with the source's host** (`abs = "{host}:{path}"`), so
-  findings say where they came from.
+- Serial, not parallel: one source, read in order.
+- No incremental fast path: every item is read, since there's no local stat
+  cache to trust.
+- Files are tagged with the source's host (`abs = "{host}:{path}"`), so findings
+  say where they came from.
 
 The real implementations are [`ProcessFs`/`TcpFs`/`WebFs`/`WebDriverFs`](./integrations.md#remote)
-in `exfil-remote`. Tests use an in-memory `MemoryFs`
-([`lib.rs:667`](../../crates/exfil-engine/src/lib.rs#L667)) so this logic is
-verified without touching a network — the trait is the seam that makes that
-possible.
+in `exfil-remote`. Tests use an in-memory `MemoryFs`, so this code is tested
+without a network.
 
 ---
 
 ## 11. The `Summary` you get back
 
-Every scan returns a `Summary` ([`lib.rs:50`](../../crates/exfil-engine/src/lib.rs#L50)):
+Every scan returns a `Summary`:
 
 | Field | Meaning |
 |-------|---------|
 | `files` | All regular files recorded (including unchanged ones) |
-| `matches` | Matches in files *(re)scanned this run* — findings on unchanged files are already stored and not re-counted |
-| `unchanged` | Files skipped via the stat fast-path |
-| `errors` | Files that could not be read |
+| `matches` | Matches in files (re)scanned this run. Findings on unchanged files are already stored and not counted again |
+| `unchanged` | Files skipped by the stat fast path |
+| `errors` | Files that couldn't be read |
 
-That `matches`-only-counts-rescanned-files nuance is exactly what the incremental
-design implies: on a no-change rescan you get `unchanged == files` and
-`matches == 0`, because nothing was re-read — yet the findings are all still in
-the store from before.
+So on a rescan with no changes you get `unchanged == files` and `matches == 0`,
+because nothing was read again. The findings are all still in the store.
 
 ---
 
@@ -551,11 +506,10 @@ flowchart TD
     class FAST,U hot
 ```
 
-**Where to go next:**
+Where to go next:
 
 - The `run_pipeline → DAG` box is the [plugin DAG](./pipeline.md) (previous page).
-- The `ast` node inside the DAG is the [AST scanner](./ast.md) — the next page,
-  and the other component you asked about in depth.
+- The `ast` node inside the DAG is the [AST scanner](./ast.md), the next page.
 - The `upsert_file / edges / commit_scan` writes are the
   [graph store](./store.md).
-- The progress channel feeds the [CLI progress bar](./cli.md#2-the-progress-gauge-progressrs).
+- The progress channel feeds the [CLI progress bar](./cli.md#progress).

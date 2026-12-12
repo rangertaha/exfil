@@ -2,21 +2,23 @@
 
 ← [The CLI](./cli.md) · Next: [Ranked scanning →](./ranking.md)
 
-The final layer is how exfil talks to the outside world: an **MCP server** giving
-AI agents the whole tool, **non-local scan sources** (processes, TCP banners, web
-crawling), and **reporters** that render findings for humans and CI. Each is a
-small crate behind a trait.
+This layer is how exfil talks to the outside world:
+
+- an MCP server that gives AI agents the whole tool
+- non-local scan sources (processes, TCP banners, web crawling)
+- reporters that render findings for people and CI
+
+Each one is a small crate behind a trait.
 
 ---
 
-## 1. MCP server — exfil for AI agents (`exfil-mcp`)
+## 1. MCP server: exfil for AI agents (`exfil-mcp`)
 
-[MCP](https://modelcontextprotocol.io/) (Model Context Protocol) is the standard by
-which AI agents call tools. `exfil mcp` runs a JSON-RPC 2.0 server over stdio that
-exposes **everything the CLI can do** — not just reading the findings graph, but
-scanning, managing the catalog, running post-scan passes, and maintaining the
-store. An agent (like Claude) can drive a whole investigation: scan a tree, query
-what it found, follow the graph, and render a report.
+[MCP](https://modelcontextprotocol.io/) (Model Context Protocol) is how AI agents
+call tools. `exfil mcp` runs a JSON-RPC 2.0 server over stdio that exposes
+everything the CLI can do: scanning, reading the findings graph, managing the
+catalog, post-scan passes and store maintenance. An agent can scan a tree, query
+what it found, follow the graph and render a report.
 
 Source: [`crates/exfil-mcp/`](../../crates/exfil-mcp/).
 
@@ -46,7 +48,7 @@ sequenceDiagram
     S-->>A: { structuredContent: { findings: [{ id, … }], next_cursor } }
 ```
 
-The design splits the *logic* from the *I/O* so it's testable:
+Logic and I/O are split so the logic can be tested:
 
 - `handle(ctx, req)` is a pure function: one JSON request in, one JSON response
   out (or `None` for a notification, a request with no `id`).
@@ -55,19 +57,19 @@ The design splits the *logic* from the *I/O* so it's testable:
 
 ### The context, not a connection
 
-`serve` takes a `Ctx { store_dir, config }` rather than an already open `Store`,
-and every operation opens what it needs and drops it on return. That costs a
-little per call and buys two things a long-lived handle can't give you: `clean`
-can delete the store directory without a live handle writing into unlinked files,
-and a `pull` is visible to the very next `scan` with no cache to invalidate.
+`serve` takes a `Ctx { store_dir, config }` instead of an open `Store`. Each
+operation opens what it needs and drops it on return. That costs a little per
+call, but `clean` can delete the store directory without a live handle writing
+into unlinked files, and a `pull` shows up in the next `scan` with no cache to
+invalidate.
 
 ### Protocol eras
 
 The server answers every request on its own; nothing is remembered between them.
 
-- **Legacy** (2024-11-05 to 2025-11-25): `initialize` echoes the client's
+- Legacy (2024-11-05 to 2025-11-25): `initialize` echoes the client's
   version when it is one of these, and offers 2025-11-25 otherwise.
-- **Stateless 2026-07-28**: `server/discover` lists the supported versions,
+- Stateless 2026-07-28: `server/discover` lists the supported versions,
   capabilities and instructions. Each request names its version in
   `_meta["io.modelcontextprotocol/protocolVersion"]` and must carry
   `_meta["io.modelcontextprotocol/clientCapabilities"]`. Server info is in
@@ -82,8 +84,8 @@ runs. Capabilities are `{tools, resources, prompts}`.
 
 Each tool has a title, a strict `inputSchema` (`additionalProperties: false`,
 with `required`, `enum`, `default` and ranges), an `outputSchema`, and
-annotations. Its description starts with its **access class**, so an agent, and
-whoever reads its transcript, sees the consequence *before* the call:
+annotations. Its description starts with its access class, so the agent (and
+anyone reading the transcript) sees what the call does before it runs:
 
 | Tag | Meaning |
 |-----|---------|
@@ -135,10 +137,10 @@ Arguments are validated before anything runs. An unknown argument lists the real
 ones; a whole-number float is accepted for an integer; `null` and an empty
 optional string mean "absent".
 
-> **Authorized use.** `scan` with a remote target, `check_dns`, `check_whois`, and
-> `pull` all reach out over the network, and `clean` destroys your findings store.
-> Exposing them to an agent is a deliberate choice: exfil's answer is to *label*
-> them rather than hide them, so consent is informed at the point of the call.
+`scan` with a remote target, `check_dns`, `check_whois` and `pull` reach out over
+the network, and `clean` deletes your findings store. They're exposed to agents on
+purpose, and labeled instead of hidden, so you know what you're approving when the
+call is made.
 
 ### Results
 
@@ -222,8 +224,8 @@ Malformed protocol is a JSON-RPC error instead:
 | `-32602` | Unknown tool, malformed params, unknown resource or prompt, missing prompt argument, a 2026-07-28 request without client capabilities |
 | `-32022` | Unsupported protocol version; `data` lists `supported` and `requested` |
 
-That split is what lets an agent see "your query was malformed" and adapt,
-without the connection dying.
+That way an agent can see its query was malformed and try again without the
+connection dropping.
 
 ### Withholding
 
@@ -243,7 +245,7 @@ found.
 
 ### Instructions, resources and prompts
 
-The server sends **instructions** on connect: the usual flow (scan, search, get or
+The server sends instructions on connect: the usual flow (scan, search, get or
 neighbors, analyze), the query syntax, paging, how to read coverage and warnings,
 which tools reach the network, and the withholding rule.
 
@@ -265,8 +267,7 @@ are cached like the lists.
 ### One catalog, no drift
 
 The tool table pairs each advertised schema with the `ops` call it dispatches to,
-so the two cannot disagree. More importantly, `ops` makes the *same library calls
-the CLI makes*:
+so the two can't disagree. `ops` also makes the same library calls the CLI makes:
 
 ```mermaid
 flowchart TD
@@ -282,16 +283,16 @@ Store opening and pipeline building live in
 [`exfil_engine::setup`](../../crates/exfil-engine/src/setup.rs); scan-target
 resolution lives in
 [`exfil_remote::target`](../../crates/exfil-remote/src/target.rs). Neither front
-end owns them. That is what makes "an agent-run scan applies exactly the ruleset a
-shell-run scan would" a structural fact rather than a promise.
+end owns them, so a scan run by an agent uses the same ruleset as one run from the
+shell.
 
 ---
 
 ## 2. Non-local scan sources (`exfil-remote`) {#remote}
 
-`exfil scan` dispatches on the shape of its target: the literal `processes`, a
-`host:port` (or a host/CIDR swept with `--ports`), or an `http(s)://` URL all
-route to a source in `exfil-remote`, each implementing the engine's
+`exfil scan` picks a source by the shape of its target. The literal `processes`,
+a `host:port` (or a host/CIDR swept with `--ports`), or an `http(s)://` URL each
+go to a source in `exfil-remote`. Each source implements the engine's
 [`RemoteFs`](./engine.md#10-remote-scans-scan_remote) trait.
 
 ```mermaid
@@ -303,32 +304,31 @@ flowchart TD
 ```
 
 - `ProcessFs` ([`remote/proc.rs`](../../crates/exfil-remote/src/proc.rs)) lists the
-  local host's running processes and presents each one's name, exe path, and
-  command line as scannable bytes.
+  local host's running processes and hands each one's name, exe path and command
+  line to the scanners as bytes.
 - `TcpFs` ([`remote/tcp.rs`](../../crates/exfil-remote/src/tcp.rs)) connects to each
   `host:port` target and reads back its banner; `netscan::expand_targets`
   ([`remote/netscan.rs`](../../crates/exfil-remote/src/netscan.rs)) turns a host or
   IPv4 CIDR plus a `--ports` spec (list, ranges, or `common`) into that target list.
 - `WebFs` / `webdriver::WebDriverFs` ([`remote/web.rs`](../../crates/exfil-remote/src/web.rs),
   [`remote/webdriver.rs`](../../crates/exfil-remote/src/webdriver.rs)) crawl a seed
-  URL up to the `web` plugin's `max-pages`/`max-depth`; the WebDriver variant renders each page
-  first, for JavaScript-heavy sites a plain HTTP fetch can't see.
+  URL up to the `web` plugin's `max-pages`/`max-depth`. The WebDriver variant renders
+  each page first, for JavaScript-heavy sites a plain HTTP fetch can't see.
 
-Because each implements `RemoteFs`, the scanners "never know the bytes came from
-the network" — the exact same [pipeline](./pipeline.md) runs regardless of source.
+Since each one implements `RemoteFs`, the scanners don't know the bytes came from
+the network. The same [pipeline](./pipeline.md) runs whatever the source.
 
-> SSH/SFTP remote-host scanning (walking another machine's filesystem by logging
-> into it) was removed — these sources reach a target's processes, ports, or
-> served pages, not its filesystem.
+SSH/SFTP scanning (logging into another machine and walking its filesystem) was
+removed. These sources reach a target's processes, ports or served pages, not its
+filesystem.
 
 ---
 
 ## 3. Reporting (`exfil-report`) {#reporting}
 
-Reporters turn an `Analysis` (findings + store counts) into output. Each format is
-a `Reporter` ([`report/lib.rs:72`](../../crates/exfil-report/src/lib.rs#L72));
-`reporter_for(name)` ([`report/lib.rs:82`](../../crates/exfil-report/src/lib.rs#L82))
-picks one.
+Reporters turn an `Analysis` (findings and store counts) into output. Each format
+is a `Reporter`, and `reporter_for(name)` picks one
+([`report/lib.rs`](../../crates/exfil-report/src/lib.rs)).
 
 ```mermaid
 flowchart LR
@@ -344,15 +344,15 @@ flowchart LR
 | `text` | Console reading | Findings + severity summary + risk score |
 | `json` | Piping / tooling | `{ summary, findings }`; `Match`'s own serde shape is the wire format |
 | `markdown` | Paste into a PR/issue | Severity + findings tables; pipes in snippets escaped |
-| `junit` | **CI gating** | Each finding is a failing `<testcase>`; a clean scan is a passing suite |
+| `junit` | CI gating | Each finding is a failing `<testcase>`; a clean scan is a passing suite |
 
-The **JUnit** reporter ([`report/lib.rs`](../../crates/exfil-report/src/lib.rs),
-`JunitReporter`) is built for CI: runners like Jenkins, GitLab CI, and GitHub
-Actions ingest JUnit XML natively, so `exfil report -f junit -o results.xml` lets a
-pipeline **fail the build on findings** and show each one as a failed test. Every
-XML metacharacter in rule names, messages, and snippets is escaped so a crafted
-snippet can't break the document. Zero findings → `tests="0" failures="0"` → the
-build goes green.
+The JUnit reporter (`JunitReporter` in
+[`report/lib.rs`](../../crates/exfil-report/src/lib.rs)) is for CI. Jenkins,
+GitLab CI and GitHub Actions read JUnit XML, so `exfil report -f junit -o results.xml`
+fails the build on findings and shows each one as a failed test. XML
+metacharacters in rule names, messages and snippets are escaped, so a crafted
+snippet can't break the document. No findings gives `tests="0" failures="0"` and
+a green build.
 
 ```mermaid
 flowchart LR
@@ -363,16 +363,14 @@ flowchart LR
     CI -->|"0 failures"| GREEN["✅ build passes"]
 ```
 
-The trait writes to any `&mut dyn Write` — a file, stdout, or an in-memory buffer —
-which is how every reporter is tested without touching the filesystem
-([`report/lib.rs:8-11`](../../crates/exfil-report/src/lib.rs#L8)).
+The trait writes to any `&mut dyn Write` (a file, stdout or an in-memory buffer),
+so every reporter is tested without touching the filesystem.
 
 ---
 
 ## 4. How it all connects
 
-Every integration in this section is a **trait implementation** plugging into a
-seam the rest of exfil already defined:
+Each integration here implements a trait the rest of exfil already defines:
 
 ```mermaid
 flowchart TD
@@ -386,16 +384,15 @@ flowchart TD
     class MCP,REP,RFS,TGT t
 ```
 
-- `Reporter` (report), `RemoteFs` (remote), `Source` (source), `FileTask`
-  (task) — all the same pattern: **define a trait, implement it, register it.**
-- The MCP server is the one that inverts it: rather than adding a seam, it *reuses*
-  every existing one, which is why exposing the full surface cost a tool table and
-  not a second implementation of anything.
-- That is the through-line of the whole architecture. Once you've seen
-  [`FileTask`](./pipeline.md), every other extension point reads the same way.
+- `Reporter` (report), `RemoteFs` (remote), `Source` (source) and `FileTask`
+  (task) follow the same pattern: define a trait, implement it, register it.
+- The MCP server doesn't add a trait. It reuses the existing ones, so exposing
+  everything took a tool table, not a second implementation.
+- If you've read [`FileTask`](./pipeline.md), the other extension points work the
+  same way.
 
 ---
 
-**Next:** [Ranked scanning](./ranking.md) — the path model that decides what a
+Next: [Ranked scanning](./ranking.md), covering the path model that decides what a
 scan looks at first, work budgets, and the ruleset fingerprint that keeps an
-incremental scan honest.
+incremental scan accurate.

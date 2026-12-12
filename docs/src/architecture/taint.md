@@ -2,20 +2,18 @@
 
 ← [The AST scanner](./ast.md) · Next: [The other scanners →](./scanners.md)
 
-The [AST scanner](./ast.md) flags *any* call to a dangerous sink. Taint analysis
-asks the sharper, higher-confidence question: **does attacker-controlled data
-actually flow into that sink?** A call to `os.system("ls")` is fine;
-`os.system(user_input)` is a command-injection bug. Taint tracking tells them
-apart.
+The [AST scanner](./ast.md) flags any call to a dangerous sink. Taint analysis
+checks whether attacker-controlled data actually flows into that sink.
+`os.system("ls")` is fine, `os.system(user_input)` is a command-injection bug,
+and taint tracking tells them apart.
 
-Source: [`crates/exfil-scan/src/taint.rs`](../../crates/exfil-scan/src/taint.rs)
-(259 lines).
+Source: [`crates/exfil-scan/src/taint.rs`](../../crates/exfil-scan/src/taint.rs).
 
 ---
 
 ## 1. Source → propagation → sink
 
-Classic taint analysis has three ingredients:
+Taint analysis has three parts:
 
 ```mermaid
 flowchart LR
@@ -30,25 +28,19 @@ flowchart LR
     classDef sink fill:#7c2d12,color:#fff
 ```
 
-1. **Sources** produce tainted data — `is_source`
-   ([`taint.rs:36`](../../crates/exfil-scan/src/taint.rs#L36)).
-2. **Propagation** spreads taint through assignments — the forward pass in
-   `analyze` ([`taint.rs:124`](../../crates/exfil-scan/src/taint.rs#L124)).
-3. **Sinks** are where tainted data becomes dangerous — `taint_sink`
-   ([`taint.rs:69`](../../crates/exfil-scan/src/taint.rs#L69)).
+1. Sources produce tainted data: `is_source`.
+2. Propagation spreads taint through assignments: the forward pass in `analyze`.
+3. Sinks are where tainted data becomes dangerous: `taint_sink`.
 
-Crucially, this task consumes the `Ast` the extractor **already produced** — it is
-an `Ast → Matches` plugin, so it adds *no extra parse*
-([`taint.rs:1-12`](../../crates/exfil-scan/src/taint.rs#L1)). It reuses the
-`calls` and `assigns` facts the [AST walk](./ast.md#5-extraction-walking-the-tree)
-recorded.
+This task is an `Ast → Matches` plugin. It uses the `Ast` the extractor already
+produced, so there's no extra parse. It reads the `calls` and `assigns` facts
+the [AST walk](./ast.md#5-extraction-walking-the-tree) recorded.
 
 ---
 
 ## 2. The algorithm
 
-`analyze` ([`taint.rs:124`](../../crates/exfil-scan/src/taint.rs#L124)) is a
-**single forward pass**, intentionally simple and cheap:
+`analyze` is a single forward pass, simple and cheap on purpose:
 
 ```mermaid
 flowchart TD
@@ -66,7 +58,7 @@ flowchart TD
     Q3 -->|no| SKIP3["ignore — constant arg"]
 ```
 
-In code, the propagation pass ([`taint.rs:122-129`](../../crates/exfil-scan/src/taint.rs#L122)):
+The propagation pass:
 
 ```rust
 let mut tainted: HashSet<&str> = HashSet::new();
@@ -79,12 +71,11 @@ for a in &ast.assigns {
 }
 ```
 
-Then the sink check ([`taint.rs:132-156`](../../crates/exfil-scan/src/taint.rs#L132)):
-a call is flagged if a tainted variable is among its arguments (`via_var`), or a
-source call is nested directly in its arguments like `os.system(input())`
-(`direct`).
+Then the sink check: a call is flagged if a tainted variable is one of its
+arguments (`via_var`), or if a source call is nested directly in its arguments,
+like `os.system(input())` (`direct`).
 
-Worked example (`a = request.args.get('x'); b = a; eval(b)`):
+Example (`a = request.args.get('x'); b = a; eval(b)`):
 
 ```mermaid
 flowchart LR
@@ -96,19 +87,16 @@ flowchart LR
     class BUG bug
 ```
 
-The `transitive_taint_across_two_vars` test
-([`taint.rs:214`](../../crates/exfil-scan/src/taint.rs#L214)) is exactly this
-case. And `untainted_constant_is_not_flagged`
-([`taint.rs:221`](../../crates/exfil-scan/src/taint.rs#L221)) proves the opposite:
-`cmd = 'ls -la'; os.system(cmd)` produces **nothing**, because `cmd` was never
+The `transitive_taint_across_two_vars` test covers this case.
+`untainted_constant_is_not_flagged` covers the opposite:
+`cmd = 'ls -la'; os.system(cmd)` produces nothing, because `cmd` was never
 tainted.
 
 ---
 
 ## 3. What counts as a source
 
-`is_source` ([`taint.rs:36`](../../crates/exfil-scan/src/taint.rs#L36)) recognizes
-untrusted-input surfaces across languages:
+`is_source` recognizes untrusted input across languages:
 
 | Language | Sources |
 |----------|---------|
@@ -118,19 +106,17 @@ untrusted-input surfaces across languages:
 | Rust | `std::env::var`, `std::env::args` |
 | C# | `Console.ReadLine`, `Request.Query`, `Request.Form`, `QueryString` |
 
-There's a subtlety the code handles: most sources are **member reads**
-(`os.Args`, `process.argv`), not calls. The [AST walk](./ast.md) records member
-accesses as source-check candidates ([`ast.rs:287`](../../crates/exfil-scan/src/ast.rs#L287))
-precisely so `process.argv[2]` is recognized as untrusted.
+Most sources are member reads (`os.Args`, `process.argv`), not calls. The
+[AST walk](./ast.md) records member accesses as source candidates so that
+`process.argv[2]` is recognized as untrusted.
 
 ---
 
 ## 4. What counts as a sink
 
-`taint_sink` ([`taint.rs:74`](../../crates/exfil-scan/src/taint.rs#L74)) mirrors
-the dangerous-call sinks but classifies them as injection when fed taint. It uses
-the same **cross-language prefix check first, then `match`** structure as
-`sink_for`:
+`taint_sink` mirrors the dangerous-call sinks but classifies them as injection
+when they get tainted input. Like `sink_for`, it does a cross-language prefix
+check first, then a `match`:
 
 ```mermaid
 flowchart TD
@@ -147,38 +133,31 @@ flowchart TD
     class CMD,R1,R2,R3,R4,R5 s
 ```
 
-The prefix check ([`taint.rs:74-87`](../../crates/exfil-scan/src/taint.rs#L74))
-exists because of a real bug: Go's `exec.Command` has *last component* `Command`,
-which matched no `match` arm, so Go taint silently returned nothing. Checking the
-full callee text first fixed it — and `go_taint_from_form_value`
-([`ast.rs:811`](../../crates/exfil-scan/src/ast.rs#L811)) now proves
+The prefix check is there because of a real bug. Go's `exec.Command` has the
+last component `Command`, which matched no `match` arm, so Go taint returned
+nothing. Checking the full callee text first fixed it, and the
+`go_taint_from_form_value` test now checks that
 `c := r.FormValue("cmd"); exec.Command(c)` is flagged.
 
-Every taint finding is `Severity::Critical`
-([`taint.rs:151`](../../crates/exfil-scan/src/taint.rs#L151)) — a proven data flow
-from untrusted input to a dangerous sink is the real, exploitable bug, not a
-maybe.
+Every taint finding is `Severity::Critical`. A proven flow from untrusted input
+to a dangerous sink is an exploitable bug, not a maybe.
 
 ---
 
 ## 5. Honest limitations
 
-The module documents its own blind spots
-([`taint.rs:24-25`](../../crates/exfil-scan/src/taint.rs#L24)), and that honesty
-is a feature:
+The module documents its own blind spots:
 
-- **Intra-file only** — no cross-function or cross-file flow.
-- **Flow-insensitive** — a single forward pass; it doesn't reason about branches
-  or order beyond "assignments in source order."
-- **Call expressions only** — subscript sources like `sys.argv[1]` aren't fully
+- Intra-file only: no cross-function or cross-file flow.
+- Flow-insensitive: a single forward pass. It doesn't reason about branches or
+  order beyond "assignments in source order."
+- Call expressions only: subscript sources like `sys.argv[1]` aren't fully
   modeled.
 
-The guiding principle is **false negatives over false positives**: it would rather
-miss a convoluted flow than cry wolf on a safe one. A noisy scanner gets ignored;
-a quiet, high-confidence one gets trusted.
+It prefers false negatives over false positives. It would rather miss a
+convoluted flow than flag a safe one, since a noisy scanner gets ignored.
 
 ---
 
-**Next:** [the other scanners](./scanners.md) — regex secrets, archive expansion,
-IOC hashes, supply-chain checks, ClamAV, and YARA — round out the detection
-lineup.
+**Next:** [the other scanners](./scanners.md): regex secrets, archive expansion,
+IOC hashes, supply-chain checks, ClamAV, and YARA.

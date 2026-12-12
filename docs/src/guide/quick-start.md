@@ -17,10 +17,10 @@ exfil store clean
 
 ## Example scan output
 
-Each finding is `path:line:col SEVERITY [rule] snippet`. The severity tag is
-color-coded on a terminal (bright red for critical down to cyan for info) and
-plain text when piped, so `grep CRIT` still works. Set `NO_COLOR=1` to disable
-color, or use `--color always|never|auto` to override detection (e.g.
+Each finding is `path:line:col SEVERITY [rule] snippet`. On a terminal the
+severity is colored (bright red for critical down to cyan for info). When piped
+it's plain text, so `grep CRIT` still works. Set `NO_COLOR=1` to turn color off,
+or use `--color always|never|auto` to override detection (e.g.
 `exfil search --color always | less -R`).
 
 ```text

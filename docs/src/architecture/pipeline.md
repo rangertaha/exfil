@@ -2,45 +2,41 @@
 
 ← [Overview](./overview.md) · Next: [The engine →](./engine.md)
 
-This is the single most important design idea in exfil. Once you understand it,
-the engine, the scanners, and the AST analysis all fall into place — because they
-are all just *plugins on this one mechanism*.
+The engine, the scanners and the AST analysis are all plugins on this one
+mechanism, so it's the place to start.
 
 Source: [`crates/exfil-task/src/lib.rs`](../../crates/exfil-task/src/lib.rs)
-(442 lines, no external dependencies beyond `exfil-core` and serde).
+(no external dependencies beyond `exfil-core` and serde).
 
 ---
 
 ## 1. The problem it solves
 
-A naive scanner is a fixed sequence:
+A simple scanner is a fixed sequence:
 
 ```text
 read file  →  run regex  →  save findings
 ```
 
-But real analysis has *dependencies between steps*. To do taint analysis you
-first need a parsed AST. To scan files inside a `.zip` you first need to expand
-the archive. If you hard-code the order, every new capability means editing the
-one big function that wires everything together — and getting the order right by
-hand.
+Real analysis has dependencies between steps. Taint analysis needs a parsed AST
+first. Scanning files inside a `.zip` needs the archive expanded first. If you
+hard-code the order, every new capability means editing the one function that
+wires everything together and getting the order right by hand.
 
-exfil inverts this. Each capability is a **plugin that declares what kind of
-data it consumes and what kind it produces**, and a scheduler figures out the
-order. Adding taint analysis is just: "I consume an `Ast`, I produce `Matches`."
-Nobody edits a central sequence.
+exfil flips this. Each capability is a plugin that declares what kind of data it
+takes and what kind it produces, and a scheduler works out the order. Taint
+analysis just says "I take an `Ast`, I produce `Matches`." Nobody edits a central
+sequence.
 
-> This is a **directed acyclic graph** (DAG): plugins are nodes, and "A produces
-> what B consumes" is an edge. "Acyclic" means no cycles — you can't have A
-> depend on B while B depends on A. The scheduler is a *topological sort* of that
-> graph.
+This is a directed acyclic graph (DAG): plugins are nodes, and "A produces what
+B takes" is an edge. Acyclic means A can't depend on B while B depends on A. The
+scheduler is a topological sort of that graph.
 
 ---
 
 ## 2. The five data kinds
 
-Everything flowing through the pipeline is one of five `ArtifactKind`s
-([`lib.rs:34`](../../crates/exfil-task/src/lib.rs#L34)):
+Everything flowing through the pipeline is one of five `ArtifactKind`s:
 
 ```rust
 pub enum ArtifactKind {
@@ -52,14 +48,13 @@ pub enum ArtifactKind {
 }
 ```
 
-(`Indicators` feeds the checker plugins — DNS, WHOIS, network-IOC, and leak —
-that act on observables rather than raw bytes; the two-hop chains below focus
-on `Ast`, the other one with intermediate consumers, but the same
-producer/consumer pattern applies.)
+`Indicators` feeds the checker plugins (DNS, WHOIS, network-IOC and leak) that
+work on observables rather than raw bytes. The two-hop chains below focus on
+`Ast`, the other kind with intermediate consumers, but the same
+producer/consumer pattern applies.
 
-`ArtifactKind` is just the *tag* — a lightweight label. The actual data travels
-in the parallel `Artifact` enum ([`lib.rs:92`](../../crates/exfil-task/src/lib.rs#L92)),
-where each variant carries a real payload:
+`ArtifactKind` is just the tag. The data travels in the matching `Artifact`
+enum, where each variant carries a payload:
 
 ```rust
 pub enum Artifact {
@@ -70,21 +65,14 @@ pub enum Artifact {
 }
 ```
 
-> **Rust idiom — two enums, one tag / one payload.** `ArtifactKind` derives
-> `Copy + Hash + Eq` ([`lib.rs:33`](../../crates/exfil-task/src/lib.rs#L33)) so it
-> can be a cheap `HashMap` key. `Artifact` holds `Vec<u8>` and other big data, so
-> it is *not* `Copy`. `Artifact::kind()`
-> ([`lib.rs:105`](../../crates/exfil-task/src/lib.rs#L105)) bridges the two by
-> matching the payload and returning its tag. See the
-> [primer on enums](./rust-primer.md#enums-with-data).
+`ArtifactKind` is `Copy` so it can be a cheap `HashMap` key. `Artifact::kind()`
+returns the tag for a payload.
 
 ---
 
 ## 3. A plugin is a `FileTask`
 
-Every plugin implements the `FileTask` *trait*
-([`lib.rs:120`](../../crates/exfil-task/src/lib.rs#L120)) — Rust's word for an
-interface:
+Every plugin implements the `FileTask` trait:
 
 ```rust
 pub trait FileTask: Send + Sync {
@@ -97,22 +85,20 @@ pub trait FileTask: Send + Sync {
 }
 ```
 
-- `needs()` and `provides()` are the **edges** of the DAG. They are what the
-  scheduler reads.
-- `applies()` has a **default implementation** (`true`) — a plugin only overrides
-  it if it is selective (the AST scanner only applies to source files; the
-  archive expander only to `.zip`/`.tar`/…). See
-  [default methods](./rust-primer.md#trait-default-methods).
-- `binary_safe()` also defaults (`false`) — true text-pattern scanners would
-  just match noise on binary content, so the engine skips them there (see
+- `needs()` and `provides()` are the edges of the DAG. The scheduler reads them.
+- `applies()` defaults to `true`. A plugin only overrides it if it's selective
+  (the AST scanner only applies to source files, the archive expander only to
+  `.zip`/`.tar`/...). See [default methods](./rust-primer.md#trait-default-methods).
+- `binary_safe()` defaults to `false`. Text-pattern scanners would just match
+  noise on binary content, so the engine skips them there (see
   [§6 of the engine page](./engine.md#6-what-actually-gets-scanned-run_pipeline)).
-  YARA and ClamAV override it to `true`: matching raw binary bytes is exactly
-  what they're for.
-- `run()` does the actual work: input artifact in, output artifact out.
-- The `: Send + Sync` bound means every plugin is safe to share across threads —
-  required, because the engine runs the pipeline on many threads at once.
+  YARA and ClamAV override it to `true`, since matching raw binary bytes is what
+  they're for.
+- `run()` does the work: input artifact in, output artifact out.
+- `Send + Sync` means every plugin can be shared across threads. The engine runs
+  the pipeline on many threads at once, so this is required.
 
-Here are the real plugins and their edges (from
+The real plugins and their edges (from
 [`exfil-scan`](../../crates/exfil-scan/src/lib.rs)):
 
 | Plugin | `needs()` | `provides()` | `applies()` to |
@@ -128,9 +114,8 @@ Here are the real plugins and their edges (from
 | `DangerousCallScanner` | `Ast` | `Matches` | (runs where an `Ast` exists) |
 | `TaintScanner` | `Ast` | `Matches` | (runs where an `Ast` exists) |
 
-Notice the two-hop chain: `AstExtractor` turns `Bytes → Ast`, and both
-`DangerousCallScanner` and `TaintScanner` turn `Ast → Matches`. The AST is parsed
-**once** and reused by both — that reuse is the whole point.
+`AstExtractor` turns `Bytes → Ast`, then both `DangerousCallScanner` and
+`TaintScanner` turn `Ast → Matches`. The AST is parsed once and both use it.
 
 ---
 
@@ -167,21 +152,17 @@ flowchart LR
     classDef term fill:#166534,color:#fff
 ```
 
-Reading it: `Bytes` (blue) is where every run starts. Most scanners consume it
-directly and emit `Matches` (green). Two plugins are intermediate producers:
-`ArchiveExpander` makes `Files`, `AstExtractor` makes `Ast` (purple). The `Ast`
-then feeds the two data-flow scanners. `Matches` is terminal — nothing consumes
-it; it is the output.
+`Bytes` (blue) is where every run starts. Most scanners take it directly and
+emit `Matches` (green). Two plugins are intermediate producers: `ArchiveExpander`
+makes `Files` and `AstExtractor` makes `Ast` (purple). The `Ast` then feeds the
+two data-flow scanners. Nothing consumes `Matches`, it's the output.
 
 ---
 
-## 5. How the scheduler orders plugins — Kahn's algorithm
+## 5. How the scheduler orders plugins: Kahn's algorithm
 
-You hand `Pipeline::new`
-([`lib.rs:175`](../../crates/exfil-task/src/lib.rs#L175)) a `Vec` of plugins **in
-any order**. It calls `toposort`
-([`lib.rs:228`](../../crates/exfil-task/src/lib.rs#L228)) to sort them so every
-plugin runs after its input exists. The algorithm is small enough to read whole:
+You hand `Pipeline::new` a `Vec` of plugins in any order. It calls `toposort` to
+sort them so every plugin runs after its input exists:
 
 ```rust
 fn toposort(mut tasks: Vec<Box<dyn FileTask>>) -> Result<Vec<Box<dyn FileTask>>> {
@@ -206,21 +187,21 @@ fn toposort(mut tasks: Vec<Box<dyn FileTask>>) -> Result<Vec<Box<dyn FileTask>>>
 
 Step by step:
 
-1. `available` starts as just `{Bytes}` — the engine always provides raw bytes.
-2. Scan for a task whose `needs()` is already in `available`.
-3. Move it to the `ordered` output, and add its `provides()` to `available` so
-   downstream consumers become schedulable.
+1. `available` starts as just `{Bytes}`, since the engine always provides raw
+   bytes.
+2. Find a task whose `needs()` is already in `available`.
+3. Move it to `ordered` and add its `provides()` to `available`, so tasks that
+   need it become schedulable.
 4. Repeat until no tasks remain.
 
-**If the loop ever can't find a ready task but tasks remain**, that is a cycle or
-a plugin whose input nothing produces — and it fails *here, at build time*
-([`lib.rs:236-242`](../../crates/exfil-task/src/lib.rs#L236)), never mid-scan.
+If the loop can't find a ready task but tasks remain, there's a cycle or a
+plugin whose input nothing produces. It fails here, when the pipeline is built,
+never mid-scan.
 
-The key guarantee, and there is a test for exactly this
-([`lib.rs:302`](../../crates/exfil-task/src/lib.rs#L302)): even if you register
-`taint` (`Ast → Matches`) *before* `ast` (`Bytes → Ast`), the sort still schedules
-`ast` first — because on the first pass only `Bytes`-consumers are "available,"
-so `taint` is skipped until `Ast` joins `available`.
+There's a test for the main guarantee: even if you register `taint`
+(`Ast → Matches`) before `ast` (`Bytes → Ast`), `ast` still gets scheduled first.
+On the first pass only `Bytes` is available, so `taint` is skipped until `Ast`
+joins `available`.
 
 ```mermaid
 flowchart TD
@@ -231,20 +212,18 @@ flowchart TD
     E --> F["ordered: ast → regex → taint"]
 ```
 
-Two failure modes it catches, each with a test:
+It catches two failure modes, each with a test:
 
-- **Missing producer** ([`lib.rs:319`](../../crates/exfil-task/src/lib.rs#L319)):
-  register only `taint` (needs `Ast`) with nothing producing `Ast` → `Err`.
-- **Cycle** ([`lib.rs:331`](../../crates/exfil-task/src/lib.rs#L331)): `a: Ast →
-  Matches` and `b: Matches → Ast` depend on each other → neither can start → `Err`.
+- Missing producer: register only `taint` (needs `Ast`) with nothing producing
+  `Ast` → `Err`.
+- Cycle: `a: Ast → Matches` and `b: Matches → Ast` depend on each other, so
+  neither can start → `Err`.
 
 ---
 
 ## 6. Running the pipeline for one file
 
-Once sorted, `run_file`
-([`lib.rs:188`](../../crates/exfil-task/src/lib.rs#L188)) executes the plugins for
-one file's bytes:
+Once sorted, `run_file` runs the plugins over one file's bytes:
 
 ```mermaid
 sequenceDiagram
@@ -268,52 +247,42 @@ sequenceDiagram
     P-->>E: FileArtifacts { matches, expanded, ast }
 ```
 
-The rules that make this work (all in `run_file`):
+How `run_file` works:
 
-- **A map of what's available** ([`lib.rs:189`](../../crates/exfil-task/src/lib.rs#L189)),
-  seeded with `Bytes`. Each task's output is inserted so later tasks can read it.
-- **`Matches` accumulate** ([`lib.rs:204`](../../crates/exfil-task/src/lib.rs#L204)):
-  every scanner *appends*, so regex findings and taint findings all collect
-  together. Every other kind *overwrites* (keep the latest).
-- **The `Ast` is both surfaced and kept** ([`lib.rs:210-215`](../../crates/exfil-task/src/lib.rs#L210)):
-  it goes into `out.ast` (so the engine can persist it) *and* into `available` (so
-  `DangerousCallScanner` and `TaintScanner` can consume it).
-- **Tasks that don't apply, or whose input never appeared, are silently skipped**
-  ([`lib.rs:194-199`](../../crates/exfil-task/src/lib.rs#L194)). Build-time
-  validation guarantees a producer *exists in the pipeline*, not that it *ran for
-  this file* — e.g. `AstExtractor` doesn't apply to a `.txt`, so `TaintScanner`
-  finds no `Ast` and is skipped. No error; just nothing to do.
+- It keeps a map of what's available, seeded with `Bytes`. Each task's output
+  goes in so later tasks can read it.
+- `Matches` accumulate. Every scanner appends, so regex findings and taint
+  findings collect together. Every other kind overwrites (keep the latest).
+- The `Ast` goes two places: into `out.ast` so the engine can save it, and into
+  `available` so `DangerousCallScanner` and `TaintScanner` can use it.
+- Tasks that don't apply, or whose input never showed up, are skipped without an
+  error. Build-time validation guarantees a producer exists in the pipeline, not
+  that it ran for this file. `AstExtractor` doesn't apply to a `.txt`, so
+  `TaintScanner` finds no `Ast` and has nothing to do.
 
-> **Subtle point worth knowing.** When `ArchiveExpander` produces `Files`, the
-> real entries go into `out.expanded` for the *engine* to re-process as separate
-> files; the value left in the in-pipeline `available` map is an *empty* `Files`
-> placeholder ([`lib.rs:205-209`](../../crates/exfil-task/src/lib.rs#L205)). So a
-> hypothetical `Files → …` task would run but receive nothing — archive contents
-> are scanned by the engine looping them back through `run_file`, not by chaining
-> inside one run. The [engine page](./engine.md#archives) shows that loop.
+When `ArchiveExpander` produces `Files`, the real entries go into
+`out.expanded` for the engine to process as separate files. What's left in the
+`available` map is an empty `Files` placeholder. So a `Files → …` task would run
+but get nothing. Archive contents are scanned by the engine looping them back
+through `run_file`, not by chaining inside one run. The
+[engine page](./engine.md#archives) shows that loop.
 
-The result is `FileArtifacts`
-([`lib.rs:160`](../../crates/exfil-task/src/lib.rs#L160)): `matches` (all
-findings), `expanded` (archive entries to re-process), and `ast` (to persist).
+The result is `FileArtifacts`: `matches` (all findings), `expanded` (archive
+entries to process) and `ast` (to save).
 
 ---
 
 ## 7. Why this design pays off
 
-- **Adding a scanner is a local change.** Implement `FileTask`, declare
-  `needs`/`provides`, register it. The scheduler wires it in. No central sequence
-  to edit.
-- **Errors are caught early.** A misconfigured pipeline fails at `Pipeline::new`,
-  before a single file is read.
-- **Work is shared.** The AST is parsed once and consumed by every `Ast`-based
-  scanner.
-- **It is testable in isolation.** The tests
-  ([`lib.rs:252-441`](../../crates/exfil-task/src/lib.rs#L252)) use tiny fake
-  tasks to prove ordering, cycle detection, and accumulation — no real files
-  needed.
+- Adding a scanner is a local change. Implement `FileTask`, declare
+  `needs`/`provides`, register it. The scheduler wires it in.
+- Errors show up early. A misconfigured pipeline fails at `Pipeline::new`,
+  before any file is read.
+- Work is shared. The AST is parsed once and used by every `Ast`-based scanner.
+- It's easy to test. The tests use tiny fake tasks to check ordering, cycle
+  detection and accumulation, no real files needed.
 
 ---
 
-**Next:** the [engine](./engine.md) is what calls `run_file` — on many threads,
-once per file, with an incremental fast-path and archive recursion. That is where
-the DAG meets the real filesystem.
+Next: the [engine](./engine.md) calls `run_file` on many threads, once per file,
+with an incremental fast path and archive recursion.
