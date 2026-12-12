@@ -260,10 +260,17 @@ fn group_rating(g: &Group<'_>) -> Option<Severity> {
 }
 
 /// The command that upgrades OS package `name` on `eco`'s distributions.
-fn os_fix_command(eco: Ecosystem, name: &str) -> String {
+fn os_fix_command(eco: Ecosystem, name: &str, version: &str) -> String {
     match eco {
         Ecosystem::Debian | Ecosystem::Ubuntu => format!("apt-get install --only-upgrade {name}"),
         Ecosystem::Alpine => format!("apk upgrade {name}"),
+        // RHEL and CentOS 7 and older have yum, not dnf.
+        _ if [".el5", ".el6", ".el7"]
+            .iter()
+            .any(|el| version.contains(el)) =>
+        {
+            format!("yum update {name}")
+        }
         _ => format!("dnf upgrade {name}"),
     }
 }
@@ -580,7 +587,10 @@ impl VulnScanner {
     fn os_finding(&self, path: &Path, eco: Ecosystem, pkg: &OsPackage, g: &Group<'_>) -> Match {
         let link = format!("https://osv.dev/vulnerability/{}", g.advisories[0].id);
         let remedy = match &g.fix {
-            Some(v) => format!("fix: upgrade to {v} ({})", os_fix_command(eco, &pkg.name)),
+            Some(v) => format!(
+                "fix: upgrade to {v} ({})",
+                os_fix_command(eco, &pkg.name, &pkg.version)
+            ),
             None => "no fix released yet".to_string(),
         };
         let source = if pkg.source != pkg.name {
@@ -1249,7 +1259,8 @@ mod tests {
             b"",
         );
         assert_eq!(m[0].rule, RULE_OS_UNCHECKED);
-        assert!(m[0].snippet.contains("unsupported rpm database"));
+        // An unreadable database is reported, not passed over.
+        assert!(m[0].snippet.contains("BerkeleyDB"), "{}", m[0].snippet);
     }
 
     #[test]
@@ -1457,5 +1468,21 @@ mod tests {
         assert!(s
             .scan_os(DB, DbKind::Dpkg, Ok(&debian12()), STATUS.as_bytes())
             .is_empty());
+    }
+
+    #[test]
+    fn fix_commands_fit_the_release() {
+        assert_eq!(
+            os_fix_command(Ecosystem::RedHat, "bash", "4.2.46-34.el7"),
+            "yum update bash"
+        );
+        assert_eq!(
+            os_fix_command(Ecosystem::RockyLinux, "bash", "5.1.8-6.el9"),
+            "dnf upgrade bash"
+        );
+        assert_eq!(
+            os_fix_command(Ecosystem::Debian, "curl", "7.88.1-10"),
+            "apt-get install --only-upgrade curl"
+        );
     }
 }

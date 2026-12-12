@@ -947,8 +947,12 @@ mod tests {
             "no Ubuntu vulnerability data — run: exfil dataset update osv://ubuntu",
         )
         .await;
-        add("img2@sha256:2!/var/lib/rpm/Packages", RULE_OS_UNCHECKED,
-            "OS packages not checked for vulnerabilities: unsupported rpm database (BerkeleyDB Packages)").await;
+        add(
+            "img2@sha256:2!/var/lib/rpm/Packages",
+            RULE_OS_UNCHECKED,
+            "OS packages not checked for vulnerabilities: not a BerkeleyDB hash database",
+        )
+        .await;
         add(
             "/repo/package-lock.json",
             RULE_DATA_MISSING,

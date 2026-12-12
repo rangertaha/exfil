@@ -48,6 +48,9 @@ pub fn detect(os_release: &str) -> Result<OsRelease, String> {
         "rocky" if numeric(&major) => (Ecosystem::RockyLinux, major),
         "almalinux" if numeric(&major) => (Ecosystem::AlmaLinux, major),
         "rhel" if numeric(&major) => (Ecosystem::RedHat, major),
+        // CentOS Linux 7 and 8 rebuild RHEL with the same package versions,
+        // so Red Hat's advisories for the release apply.
+        "centos" if numeric(&major) => (Ecosystem::RedHat, major),
         _ => return Err(unrecognised()),
     };
     Ok(OsRelease {
@@ -64,6 +67,14 @@ mod tests {
     fn rel(text: &str) -> (Ecosystem, String) {
         let r = detect(text).unwrap();
         (r.eco, r.release)
+    }
+
+    #[test]
+    fn centos_is_checked_against_red_hat() {
+        assert_eq!(
+            rel("NAME=\"CentOS Linux\"\nID=\"centos\"\nVERSION_ID=\"7\"\n"),
+            (Ecosystem::RedHat, "7".into())
+        );
     }
 
     #[test]

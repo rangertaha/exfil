@@ -89,8 +89,9 @@ image downloads nothing. `exfil dataset prune-images` empties the cache.
   image and can still be extracted, so it's scanned too, at
   `REF@sha256:…!layer-N!/path`, and its findings say
   `layer N: <the build step>, deleted in layer M`.
-- OS packages (dpkg, apk, rpm sqlite) are matched offline against the
-  advisories for the release in `/etc/os-release`. Download them with
+- OS packages (dpkg, apk, and rpm's sqlite, BerkeleyDB and NDB databases)
+  are matched offline against the advisories for the release in
+  `/etc/os-release`. Download them with
   `exfil dataset update osv://all`. Ubuntu's data is large and separate:
   `osv://ubuntu`. An image whose distribution isn't recognised gets an
   `os-packages-not-checked` finding, which fails the gate once you've opted

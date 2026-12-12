@@ -48,7 +48,7 @@ big into a GitHub issue.
 - [x] NuGet range versions (`[1.0,2.0)`)
 - [ ] NuGet floating versions (`1.0.*`), which need the feed to resolve
 - [x] Pub (Dart) and Hex (Erlang/Elixir)
-- [ ] BerkeleyDB and NDB rpm databases in images
+- [x] BerkeleyDB and NDB rpm databases in images
 - [ ] Unfixed CVEs on Red Hat, Rocky and Alma: OSV only carries released
       fixes, so this needs Red Hat's CSAF/VEX data
 - [ ] Debian `TEMP-…` tracker entries, which aren't in OSV

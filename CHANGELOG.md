@@ -91,6 +91,11 @@ and this project adheres to
   unpacks it. The global `--catalog <dir>` flag scans against it, so a scan
   can be rerun on the same data.
 
+- rpm's BerkeleyDB `Packages` (RHEL and CentOS 7 and 8, Amazon Linux 2)
+  and NDB `Packages.db` (SUSE) databases are read, so those images get OS
+  package findings and SBOM entries instead of an unchecked note. CentOS
+  Linux is checked against Red Hat's advisories for the same release, and
+  fixes on release 7 and older say `yum update`.
 - Crawls also visit the pages a site's `sitemap.xml` lists (and any
   `Sitemap:` in `robots.txt`, one sitemap index deep), and
   `[plugins.web] delay-ms` spaces requests out. Both apply to plain and

@@ -54,9 +54,9 @@ pub enum DbKind {
     Apk,
     /// `var/lib/rpm/rpmdb.sqlite`.
     RpmSqlite,
-    /// `var/lib/rpm/Packages` (BerkeleyDB; not supported).
+    /// `var/lib/rpm/Packages` (BerkeleyDB).
     RpmBdb,
-    /// `Packages.db` (NDB; not supported).
+    /// `Packages.db` (NDB).
     RpmNdb,
 }
 
@@ -89,8 +89,8 @@ pub fn parse(kind: DbKind, content: &[u8]) -> Result<Vec<OsPackage>> {
         DbKind::Dpkg | DbKind::DpkgStatusD => Ok(dpkg::parse(&String::from_utf8_lossy(content))),
         DbKind::Apk => Ok(apk::parse(&String::from_utf8_lossy(content))),
         DbKind::RpmSqlite => rpm::parse_sqlite(content),
-        DbKind::RpmBdb => anyhow::bail!("unsupported rpm database (BerkeleyDB Packages)"),
-        DbKind::RpmNdb => anyhow::bail!("unsupported rpm database (NDB Packages.db)"),
+        DbKind::RpmBdb => rpm::parse_bdb(content),
+        DbKind::RpmNdb => rpm::parse_ndb(content),
     }
 }
 
@@ -174,8 +174,10 @@ mod tests {
     }
 
     #[test]
-    fn berkeley_rpm_databases_are_reported_unsupported() {
+    fn rpm_databases_that_are_not_what_they_say_are_errors() {
         let err = parse(DbKind::RpmBdb, b"\0\0").unwrap_err();
-        assert!(format!("{err:#}").contains("unsupported rpm database"));
+        assert!(format!("{err:#}").contains("BerkeleyDB"), "{err:#}");
+        let err = parse(DbKind::RpmNdb, b"\0\0").unwrap_err();
+        assert!(format!("{err:#}").contains("NDB"), "{err:#}");
     }
 }
