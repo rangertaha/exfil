@@ -2064,8 +2064,14 @@ mod tests {
         let (big, d2) = filled_store("ind-big", 1000, 0).await;
         per_write(&small, 0, 20).await;
         per_write(&big, 0, 980).await;
-        let a = per_write(&small, 0, 20).await;
-        let b = per_write(&big, 980, 20).await;
+        // Best of several rounds, as for clearing: a commit's disk sync on a
+        // shared runner can stall for milliseconds.
+        let (mut a, mut b) = (std::time::Duration::MAX, std::time::Duration::MAX);
+        for _ in 0..5 {
+            a = a.min(per_write(&small, 0, 20).await);
+            b = b.min(per_write(&big, 980, 20).await);
+        }
+        eprintln!("small store {a:?}/write, big store {b:?}/write");
         assert!(b < a * 5, "small store {a:?}/write, big store {b:?}/write");
         // Rewriting keeps one edge per file, not one per write.
         let edges = small
