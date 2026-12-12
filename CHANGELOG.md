@@ -10,6 +10,8 @@ and this project adheres to
 
 ### Added
 
+- `exfil sbom` writes a CycloneDX or SPDX SBOM of the packages in a
+  directory's lockfiles and OS package databases.
 - Reports record what produced them: the exfil version, the ruleset
   fingerprint, and each dataset's version and download time (JSON
   `provenance`, SARIF `tool.extensions`, and a `data:` line in text).

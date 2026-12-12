@@ -13,6 +13,7 @@
 pub mod datasets;
 pub mod plan;
 pub mod run;
+pub mod sbom;
 pub mod setup;
 pub mod suppress;
 

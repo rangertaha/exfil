@@ -25,7 +25,8 @@ big into a GitHub issue.
 - [ ] Published benchmarks against trivy, grype and semgrep
 - [ ] Watch mode: update datasets, scan, diff, and exit non-zero on new
       critical or high findings
-- [ ] SBOM output, CycloneDX and SPDX
+- [x] SBOM output, CycloneDX and SPDX
+- [ ] SBOM for image targets, and licenses in the SBOM
 - [ ] License detection with an allow/deny policy
 
 ## Ecosystems

@@ -352,6 +352,18 @@ enum Command {
         /// The scanned directory; defaults to the current one.
         dir: Option<PathBuf>,
     },
+    /// Write a software bill of materials for a directory: every package in
+    /// its lockfiles and OS package databases, as CycloneDX or SPDX JSON.
+    Sbom {
+        /// The directory; defaults to the current one.
+        dir: Option<PathBuf>,
+        /// `cyclonedx` or `spdx`.
+        #[arg(short, long, default_value = "cyclonedx")]
+        format: String,
+        /// Write to this file instead of stdout.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
     /// Write man pages for exfil and every subcommand into a directory.
     Man {
         /// Directory to write the `.1` pages into; created if missing.
@@ -643,6 +655,11 @@ async fn main() -> Result<()> {
         }
         Command::Completions { shell } => cmd_completions(shell),
         Command::Man { dir } => cmd_man(&dir)?,
+        Command::Sbom { dir, format, out } => cmd_sbom(
+            &dir.unwrap_or_else(|| PathBuf::from(".")),
+            &format,
+            out.as_deref(),
+        )?,
         Command::Baseline { dir } => {
             cmd_baseline(&store_dir, cfg, &dir.unwrap_or_else(|| PathBuf::from("."))).await?
         }
@@ -1959,6 +1976,38 @@ fn run_query(query: Option<String>, name: Option<String>) -> Result<Option<Strin
 fn cmd_completions(shell: Shell) {
     let mut cmd = Cli::command();
     clap_complete::generate(shell, &mut cmd, "exfil", &mut std::io::stdout());
+}
+
+/// Write an SBOM of `dir` in `format` to `out` or stdout.
+fn cmd_sbom(dir: &std::path::Path, format: &str, out: Option<&std::path::Path>) -> Result<()> {
+    // Check the format before walking, and before `out` is truncated.
+    if !exfil_engine::sbom::FORMATS.contains(&format) {
+        anyhow::bail!(
+            "unknown SBOM format {format:?} (try {})",
+            exfil_engine::sbom::FORMATS.join(", ")
+        );
+    }
+    if !dir.is_dir() {
+        anyhow::bail!("{} is not a directory", dir.display());
+    }
+    let components = exfil_engine::sbom::collect(dir)?;
+    let name = std::fs::canonicalize(dir)
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| dir.display().to_string());
+    let text = exfil_engine::sbom::render(format, &name, &components)?;
+    match out {
+        Some(path) => {
+            std::fs::write(path, text).with_context(|| format!("write {}", path.display()))?;
+            hint(&format!(
+                "wrote {} package(s) to {}",
+                components.len(),
+                path.display()
+            ));
+        }
+        None => print!("{text}"),
+    }
+    Ok(())
 }
 
 /// Write `<dir>/.exfil-baseline.json` from the findings stored under `dir`.

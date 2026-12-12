@@ -305,6 +305,7 @@ exfil plugin config scan   # interactive: prompts for top-ports, pre-filled with
 | `exfil store clean [-y]` | Delete the findings store (asks first on a terminal; `-y` skips) |
 | `exfil completions <shell>` | Print a shell completion script (bash, zsh, fish, powershell, elvish) |
 | `exfil man <dir>` | Write man pages for exfil and every subcommand |
+| `exfil sbom [dir]` | Write a CycloneDX (`-f cyclonedx`, default) or SPDX (`-f spdx`) SBOM of the packages in a directory |
 | `exfil baseline [dir]` | Hide the findings stored for a directory from future reports (see [Suppressing Findings](suppressing.md)) |
 
 ## AI agents (MCP) {#mcp}
@@ -390,6 +391,21 @@ a private collection go in the URL:
 taxii2+https://taxii.example.com/api/collections/<id>/objects/
 taxii2+https://user:pass@taxii.example.com/api/collections/<id>/objects/
 ```
+
+## SBOM
+
+`exfil sbom` lists every package in a directory's lockfiles and OS package
+databases, the same ones the vulnerability scanner checks, as a software bill
+of materials. Each package gets a package URL (purl) and notes the manifest it
+came from. Nothing is downloaded.
+
+```sh
+exfil sbom . > sbom.cdx.json              # CycloneDX 1.6
+exfil sbom . -f spdx -o sbom.spdx.json    # SPDX 2.3
+exfil sbom /mnt/rootfs                     # an unpacked image or VM disk
+```
+
+Licenses are left as `NOASSERTION` for now.
 
 ## Shell completions
 
