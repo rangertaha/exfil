@@ -91,6 +91,8 @@ and this project adheres to
   unpacks it. The global `--catalog <dir>` flag scans against it, so a scan
   can be rerun on the same data.
 
+- `--timings` and `--timings-json` show the time spent fetching a remote
+  target's source apart from scanning it, and peak memory on Linux.
 - `exfil sbom` takes an image too: `image://REF`, `oci://PATH`,
   `docker-archive://PATH` or `docker-daemon://NAME`, with `--platform`.
 - License checks: set `[plugins.license] deny` and/or `allow` and scans

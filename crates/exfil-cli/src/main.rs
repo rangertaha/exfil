@@ -1167,10 +1167,10 @@ async fn cmd_scan(
         eprintln!("{note}");
     }
     if timings {
-        print_timings(wall, &outcome.summary, &built.pipeline);
+        print_timings(wall, outcome.fetch_time, &outcome.summary, &built.pipeline);
     }
     if let Some(path) = timings_json {
-        let doc = timings_doc(wall, &outcome.summary, &built.pipeline);
+        let doc = timings_doc(wall, outcome.fetch_time, &outcome.summary, &built.pipeline);
         std::fs::write(path, serde_json::to_string_pretty(&doc)? + "\n")
             .with_context(|| format!("write {}", path.display()))?;
     }
@@ -1327,16 +1327,29 @@ fn summary_line(outcome: &target::Outcome) -> String {
 }
 
 /// `--timings`: where a scan's time went.
-fn print_timings(wall: std::time::Duration, s: &exfil_engine::Summary, p: &exfil_task::Pipeline) {
+fn print_timings(
+    wall: std::time::Duration,
+    fetch: std::time::Duration,
+    s: &exfil_engine::Summary,
+    p: &exfil_task::Pipeline,
+) {
     let secs = |d: std::time::Duration| d.as_secs_f64();
-    let scan = wall.saturating_sub(s.store_time);
+    let scan = wall.saturating_sub(s.store_time).saturating_sub(fetch);
+    let fetched = if fetch.is_zero() {
+        String::new()
+    } else {
+        format!("{:.2}s fetching the source, ", secs(fetch))
+    };
     eprintln!(
-        "timings: {:.2}s wall ({:.2}s scanning, {:.2}s writing to the store), {:.0} files/s",
+        "timings: {:.2}s wall ({fetched}{:.2}s scanning, {:.2}s writing to the store), {:.0} files/s",
         secs(wall),
         secs(scan),
         secs(s.store_time),
         per_second(s.files, wall)
     );
+    if let Some(peak) = peak_memory() {
+        eprintln!("  peak memory {:.0} MiB", peak as f64 / (1u64 << 20) as f64);
+    }
     for t in p.timings().iter().filter(|t| t.calls > 0) {
         eprintln!(
             "  {:<24} {:>9.2}s  {:>8} files  {:>9.3}ms/file",
@@ -1351,6 +1364,7 @@ fn print_timings(wall: std::time::Duration, s: &exfil_engine::Summary, p: &exfil
 /// `--timings-json`: the same as [`print_timings`], as a document.
 fn timings_doc(
     wall: std::time::Duration,
+    fetch: std::time::Duration,
     s: &exfil_engine::Summary,
     p: &exfil_task::Pipeline,
 ) -> serde_json::Value {
@@ -1370,13 +1384,30 @@ fn timings_doc(
     serde_json::json!({
         "exfil": env!("CARGO_PKG_VERSION"),
         "wall_seconds": wall.as_secs_f64(),
-        "scan_seconds": wall.saturating_sub(s.store_time).as_secs_f64(),
+        "fetch_seconds": fetch.as_secs_f64(),
+        "scan_seconds": wall.saturating_sub(s.store_time).saturating_sub(fetch).as_secs_f64(),
         "store_seconds": s.store_time.as_secs_f64(),
+        "peak_memory_bytes": peak_memory(),
         "files": s.files,
         "unchanged": s.unchanged,
         "files_per_second": per_second(s.files, wall),
         "tasks": tasks,
     })
+}
+
+/// The most memory this process has held, in bytes: `VmHWM` from
+/// `/proc/self/status`. `None` where there's no `/proc`.
+fn peak_memory() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kib: u64 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kib * 1024)
 }
 
 fn per_second(n: u64, d: std::time::Duration) -> f64 {

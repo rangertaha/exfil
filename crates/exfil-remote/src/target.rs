@@ -306,6 +306,17 @@ pub struct Outcome {
     pub scope: Option<String>,
     /// Lines for the person running the scan: what was scanned and how.
     pub notes: Vec<String>,
+    /// Time spent getting the source before scanning it: a pull, clone,
+    /// download or crawl. Zero for a local directory.
+    pub fetch_time: std::time::Duration,
+}
+
+/// Await `f`, adding the time it took to `slot`.
+async fn timed<F: std::future::Future>(slot: &mut std::time::Duration, f: F) -> F::Output {
+    let t = std::time::Instant::now();
+    let out = f.await;
+    *slot += t.elapsed();
+    out
 }
 
 /// Settings a run reads beyond the pipeline: the config file (for plugin
@@ -434,17 +445,27 @@ pub async fn run(
     let mode = mode.unwrap_or_else(|| target.default_mode());
     let mut scope = None;
     let mut notes = Vec::new();
+    let started = std::time::Instant::now();
+    let mut scanning = std::time::Duration::ZERO;
     let summary = match &target {
         Target::Path(path) => {
             exfil_engine::scan_with_plan(path, pipeline, store, store_dir, events, plan).await?
         }
         Target::Processes => {
             let fs = crate::ProcessFs::new();
-            exfil_engine::scan_remote(&fs, "proc://", pipeline, store, events).await?
+            timed(
+                &mut scanning,
+                exfil_engine::scan_remote(&fs, "proc://", pipeline, store, events),
+            )
+            .await?
         }
         Target::Tcp(targets) => {
             let fs = crate::TcpFs::new(targets.clone());
-            exfil_engine::scan_remote(&fs, "tcp://", pipeline, store, events).await?
+            timed(
+                &mut scanning,
+                exfil_engine::scan_remote(&fs, "tcp://", pipeline, store, events),
+            )
+            .await?
         }
         Target::Web {
             url,
@@ -456,13 +477,21 @@ pub async fn run(
                 let fs = crate::webdriver::WebDriverFs::crawl(driver, url, *max_pages, *max_depth)
                     .await
                     .with_context(|| format!("render {url} via WebDriver"))?;
-                exfil_engine::scan_remote(&fs, "/", pipeline, store, events).await?
+                timed(
+                    &mut scanning,
+                    exfil_engine::scan_remote(&fs, "/", pipeline, store, events),
+                )
+                .await?
             }
             Render::Static => {
                 let fs = crate::WebFs::crawl(url, *max_pages, *max_depth)
                     .await
                     .with_context(|| format!("crawl {url}"))?;
-                exfil_engine::scan_remote(&fs, "/", pipeline, store, events).await?
+                timed(
+                    &mut scanning,
+                    exfil_engine::scan_remote(&fs, "/", pipeline, store, events),
+                )
+                .await?
             }
             Render::Browser => {
                 use crate::browser;
@@ -474,14 +503,22 @@ pub async fn run(
                 let (fs, crawl_notes) =
                     browser::crawl_with_fallback(chosen, url, *max_pages, *max_depth).await?;
                 notes.extend(crawl_notes);
-                exfil_engine::scan_remote(fs.as_ref(), "/", pipeline, store, events).await?
+                timed(
+                    &mut scanning,
+                    exfil_engine::scan_remote(fs.as_ref(), "/", pipeline, store, events),
+                )
+                .await?
             }
         },
         Target::Image { .. } => {
             let fs = open_image(&target, env)
                 .await?
                 .context("not an image target")?;
-            let summary = exfil_engine::scan_remote(&fs, "", pipeline, store, events).await?;
+            let summary = timed(
+                &mut scanning,
+                exfil_engine::scan_remote(&fs, "", pipeline, store, events),
+            )
+            .await?;
             notes.push(fs.summary_line());
             if let Some(helper) = fs.helper_used() {
                 notes.push(format!("credentials from docker-credential-{helper}"));
@@ -497,7 +534,11 @@ pub async fn run(
             .await
             .context("read the repository")?
             .with_context(|| format!("read {}", repo.display()))?;
-            let summary = exfil_engine::scan_remote(&fs, "", pipeline, store, events).await?;
+            let summary = timed(
+                &mut scanning,
+                exfil_engine::scan_remote(&fs, "", pipeline, store, events),
+            )
+            .await?;
             notes.push(fs.summary_line());
             scope = Some(fs.root().to_string());
             summary
@@ -509,7 +550,11 @@ pub async fn run(
                     p.display(p.version.as_deref().unwrap_or("latest"))
                 )
             })?;
-            let summary = exfil_engine::scan_remote(&fs, "", pipeline, store, events).await?;
+            let summary = timed(
+                &mut scanning,
+                exfil_engine::scan_remote(&fs, "", pipeline, store, events),
+            )
+            .await?;
             notes.push(fs.summary_line());
             scope = Some(fs.root().to_string());
             summary
@@ -518,11 +563,20 @@ pub async fn run(
             let fs = open_image(&target, env)
                 .await?
                 .context("not an image target")?;
-            let summary = exfil_engine::scan_remote(&fs, "", pipeline, store, events).await?;
+            let summary = timed(
+                &mut scanning,
+                exfil_engine::scan_remote(&fs, "", pipeline, store, events),
+            )
+            .await?;
             notes.push(fs.summary_line());
             scope = Some(fs.root().to_string());
             summary
         }
+    };
+    // A local walk reads as it scans; anything else fetched its source first.
+    let fetch_time = match target {
+        Target::Path(_) => std::time::Duration::ZERO,
+        _ => started.elapsed().saturating_sub(scanning),
     };
     Ok(Outcome {
         summary,
@@ -530,6 +584,7 @@ pub async fn run(
         mode,
         scope,
         notes,
+        fetch_time,
     })
 }
 

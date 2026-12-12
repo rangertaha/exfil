@@ -70,7 +70,9 @@ as "no fix released yet" and counts for `--fail-on`. `--ignore-unfixed` (or
 
 Timings: `--timings` prints, after the scan, how long scanning and writing
 to the store took, files per second, and the time in each scanning task
-(summed over threads). `--timings-json FILE` writes the same as JSON, so a
+(summed over threads). For an image, repository, package or website it also
+says how long getting the source took (the pull, clone, download or crawl),
+and on Linux the peak memory. `--timings-json FILE` writes the same as JSON, so a
 CI job can keep it and notice when a scan gets slower.
 
 ### Container images
