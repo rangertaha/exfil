@@ -65,6 +65,13 @@ and this project adheres to
   instead of a shared `$TMPDIR/surrealdb`.
 - The MCP tests no longer read or write the user's real catalog.
 
+### Removed
+
+- The Tauri desktop app (`app/`) and its `make app` target. It was a separate
+  Cargo workspace outside CI and the `cargo-deny` gate, and its lockfile had
+  fallen behind (surrealdb 2, among others). The CLI, TUI and MCP server are
+  unaffected.
+
 ### Security
 
 - Upgraded `zip` to 9.9 (from 2.4) and `yara-x` to 1.25 (from 1.19, which also

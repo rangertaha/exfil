@@ -6,7 +6,7 @@ STORE ?= .exfil
 
 .DEFAULT_GOAL := help
 .PHONY: help build release install test cov fmt fmt-check lint check \
-        run server tui scan docs docs-serve app clean
+        run server tui scan docs docs-serve clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -56,9 +56,6 @@ docs: ## Build the mdBook docs site
 
 docs-serve: ## Serve the docs with live reload
 	mdbook serve docs
-
-app: ## Run the Tauri desktop app (needs the Tauri toolchain)
-	cd app && EXFIL_BIN=../target/debug/exfil $(CARGO) tauri dev
 
 clean: ## Remove build artifacts
 	$(CARGO) clean
