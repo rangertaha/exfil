@@ -139,6 +139,6 @@
   label the summary active/passive; it's otherwise inferred from the target.
 - **Plugin architecture** — scanners, dataset sources, and reporters are traits;
   regex, supply-chain, archive/SQLite expansion, tree-sitter AST, taint, IOC,
-  ClamAV, and YARA scanning all ship today (see the [roadmap](../PLAN.md) for
-  what's next).
+  ClamAV, and YARA scanning all ship today (see the
+  [issue tracker](https://github.com/rangertaha/exfil/issues) for what's next).
 - **Single portable binary** — pure Rust, builds on Linux, macOS, and Windows.

@@ -61,7 +61,7 @@ allow = [
 # source-available, non-OSI license, not a FOSS license. SurrealDB 4 ships as
 # many sub-crates, all under that one license. It is allowed here ONLY for
 # those crates, as a tracked exception, while the GPL-3.0 compatibility question
-# is resolved (see "Professionalization" in docs/src/PLAN.md).
+# is resolved.
 #
 # Detection scores just below the confidence threshold, so each crate's license
 # is asserted via `clarify`, pinned to the LICENSE file's hash. A surrealdb

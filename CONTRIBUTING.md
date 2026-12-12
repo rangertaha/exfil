@@ -6,9 +6,10 @@ gate, and the conventions the codebase already follows.
 ## Project shape
 
 exfil is a Cargo workspace of small library crates plus a thin CLI binary
-(`crates/exfil-cli`, the `exfil` binary). The architecture and the current
-backlog live in [`docs/src/PLAN.md`](docs/src/PLAN.md); read it before starting
-anything non-trivial. Everything is pure Rust except the tree-sitter C
+(`crates/exfil-cli`, the `exfil` binary). The architecture is described in
+[`docs/src/architecture/`](docs/src/architecture/) and planned work is tracked in
+[GitHub issues](https://github.com/rangertaha/exfil/issues); read both before
+starting anything non-trivial. Everything is pure Rust except the tree-sitter C
 grammars (built via `cc`), so there is no system C/C++ dependency to install.
 
 ## Getting started

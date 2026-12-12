@@ -26,7 +26,3 @@
 - [Integrations](architecture/integrations.md)
 - [Ranked Scanning](architecture/ranking.md)
 - [Rust Primer](architecture/rust-primer.md)
-
-# Project
-
-- [Build Plan & Roadmap](PLAN.md)

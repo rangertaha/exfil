@@ -96,7 +96,6 @@ exfil/
 │
 ├── datasets/             ← example rule/IOC data (gitleaks.json, *.yar, iocs…)
 ├── docs/                 ← you are here
-│   ├── PLAN.md               ← the roadmap / milestones
 │   └── architecture/         ← this guide
 └── target/               ← build output (git-ignored, regenerated)
 ```
