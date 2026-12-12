@@ -307,7 +307,7 @@ const TOOLS: &[Tool] = &[
                       json, markdown, junit, sarif.",
         params: &[
             Param::string("query", "optional finding filter"),
-            Param::string("format", "report format (default: text)").choices(&["text", "json", "markdown", "junit", "sarif"]).default(DefaultValue::Str("text")),
+            Param::string("format", "report format (default: text)").choices(&exfil_report::TEXT_FORMATS).default(DefaultValue::Str("text")),
         ],
     },
     Tool {

@@ -290,22 +290,123 @@ pub trait Reporter {
     fn report(&self, w: &mut dyn Write, analysis: &Analysis) -> Result<()>;
 }
 
-/// The reporter for a format name, or `None` if unknown. Accepts a couple of
-/// common aliases (`md`, `txt`).
-pub fn reporter_for(format: &str) -> Option<Box<dyn Reporter>> {
-    match format {
-        "text" | "txt" => Some(Box::new(TextReporter::default())),
-        "json" => Some(Box::new(JsonReporter)),
-        "markdown" | "md" => Some(Box::new(MarkdownReporter)),
-        "junit" | "junit-xml" => Some(Box::new(JunitReporter)),
-        "sarif" => Some(Box::new(SarifReporter)),
-        "pdf" => Some(Box::new(PdfReporter)),
-        _ => None,
+/// One report format: its names, what it produces, and how to build it.
+pub struct Format {
+    /// The canonical name.
+    pub name: &'static str,
+    /// Other names it answers to.
+    pub aliases: &'static [&'static str],
+    /// The media type of what it writes.
+    pub media: &'static str,
+    /// Whether the output is binary rather than text.
+    pub binary: bool,
+    /// Whether the output is a JSON document.
+    pub json: bool,
+    make: fn() -> Box<dyn Reporter>,
+}
+
+impl Format {
+    /// A fresh reporter for this format.
+    pub fn reporter(&self) -> Box<dyn Reporter> {
+        (self.make)()
     }
 }
 
-/// The format names [`reporter_for`] accepts (canonical spellings).
-pub const FORMATS: &[&str] = &["text", "json", "markdown", "junit", "sarif", "pdf"];
+/// Every report format. [`FORMATS`], [`TEXT_FORMATS`] and [`reporter_for`]
+/// all come from this table.
+pub const REPORT_FORMATS: &[Format] = &[
+    Format {
+        name: "text",
+        aliases: &["txt"],
+        media: "text/plain",
+        binary: false,
+        json: false,
+        make: || Box::new(TextReporter::default()),
+    },
+    Format {
+        name: "json",
+        aliases: &[],
+        media: "application/json",
+        binary: false,
+        json: true,
+        make: || Box::new(JsonReporter),
+    },
+    Format {
+        name: "markdown",
+        aliases: &["md"],
+        media: "text/markdown",
+        binary: false,
+        json: false,
+        make: || Box::new(MarkdownReporter),
+    },
+    Format {
+        name: "junit",
+        aliases: &["junit-xml"],
+        media: "application/xml",
+        binary: false,
+        json: false,
+        make: || Box::new(JunitReporter),
+    },
+    Format {
+        name: "sarif",
+        aliases: &[],
+        media: "application/sarif+json",
+        binary: false,
+        json: true,
+        make: || Box::new(SarifReporter),
+    },
+    Format {
+        name: "pdf",
+        aliases: &[],
+        media: "application/pdf",
+        binary: true,
+        json: false,
+        make: || Box::new(PdfReporter),
+    },
+];
+
+/// The format called `name`, by its canonical name or an alias.
+pub fn format(name: &str) -> Option<&'static Format> {
+    REPORT_FORMATS
+        .iter()
+        .find(|f| f.name == name || f.aliases.contains(&name))
+}
+
+/// Pick a reporter by format name or alias.
+pub fn reporter_for(name: &str) -> Option<Box<dyn Reporter>> {
+    format(name).map(Format::reporter)
+}
+
+const fn count_formats(text_only: bool) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i < REPORT_FORMATS.len() {
+        if !(text_only && REPORT_FORMATS[i].binary) {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+const fn format_names<const N: usize>(text_only: bool) -> [&'static str; N] {
+    let mut out = [""; N];
+    let (mut i, mut n) = (0, 0);
+    while i < REPORT_FORMATS.len() {
+        if !(text_only && REPORT_FORMATS[i].binary) {
+            out[n] = REPORT_FORMATS[i].name;
+            n += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The canonical name of every format.
+pub const FORMATS: [&str; count_formats(false)] = format_names(false);
+
+/// The formats whose output is text, for callers that can't carry bytes.
+pub const TEXT_FORMATS: [&str; count_formats(true)] = format_names(true);
 
 /// PDF report, for handing a scan's result to someone who will read it.
 pub struct PdfReporter;
@@ -907,6 +1008,19 @@ mod tests {
     }
 
     #[test]
+    fn the_format_table_feeds_every_list() {
+        assert_eq!(
+            FORMATS,
+            ["text", "json", "markdown", "junit", "sarif", "pdf"]
+        );
+        assert_eq!(TEXT_FORMATS, ["text", "json", "markdown", "junit", "sarif"]);
+        for f in REPORT_FORMATS {
+            assert_eq!(f.reporter().name(), f.name);
+        }
+        assert_eq!(format("md").map(|f| f.media), Some("text/markdown"));
+    }
+
+    #[test]
     fn reporter_for_names_and_aliases() {
         assert_eq!(reporter_for("text").unwrap().name(), "text");
         assert_eq!(reporter_for("txt").unwrap().name(), "text");
@@ -1408,7 +1522,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{format} failed to render: {e}"));
             assert!(!buf.is_empty(), "{format} produced nothing");
 
-            match *format {
+            match format {
                 "json" | "sarif" => {
                     serde_json::from_slice::<serde_json::Value>(&buf)
                         .unwrap_or_else(|e| panic!("{format} emitted invalid JSON: {e}"));

@@ -174,9 +174,10 @@ pub async fn analyze(
         .ok_or_else(|| ToolError::invalid("format", format!("unknown report format {format:?}")))?;
     let mut buf = Vec::new();
     reporter.report(&mut buf, &analysis)?;
-    let report = match format {
-        "json" | "sarif" => serde_json::from_slice(&buf).context("parse the report")?,
-        _ => Value::String(String::from_utf8_lossy(&buf).into_owned()),
+    let report = if exfil_report::format(format).is_some_and(|f| f.json) {
+        serde_json::from_slice(&buf).context("parse the report")?
+    } else {
+        Value::String(String::from_utf8_lossy(&buf).into_owned())
     };
     Ok(AnalyzeResult {
         format: format.to_string(),
