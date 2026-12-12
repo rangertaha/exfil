@@ -21,6 +21,7 @@ serde_json = { workspace = true }
 serde = { workspace = true }
 exfil-core = { workspace = true }
 exfil-scan = { workspace = true }
+exfil-source = { workspace = true }
 tar = "0.4"
 flate2 = "1"
 ruzstd = "0.9"

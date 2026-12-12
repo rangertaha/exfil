@@ -1827,6 +1827,7 @@ dependencies = [
  "exfil-core",
  "exfil-engine",
  "exfil-scan",
+ "exfil-source",
  "exfil-store",
  "exfil-task",
  "fantoccini",

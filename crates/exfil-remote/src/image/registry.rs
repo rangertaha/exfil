@@ -471,20 +471,9 @@ fn challenge_params(challenge: &str) -> Vec<(String, String)> {
     out
 }
 
-/// A response body, read in full unless it runs past `max` bytes.
-async fn read_capped(mut resp: reqwest::Response, max: u64, what: &str) -> Result<Vec<u8>> {
-    let over = || anyhow::anyhow!("registry {what} is over {} bytes", max);
-    if resp.content_length().is_some_and(|n| n > max) {
-        return Err(over());
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.with_context(|| format!("read {what}"))? {
-        body.extend_from_slice(&chunk);
-        if body.len() as u64 > max {
-            return Err(over());
-        }
-    }
-    Ok(body)
+/// A registry response body, read in full unless it runs past `max` bytes.
+async fn read_capped(resp: reqwest::Response, max: u64, what: &str) -> Result<Vec<u8>> {
+    exfil_source::http::read_capped(resp, max, &format!("registry {what}")).await
 }
 
 /// The sum of the layers' declared sizes, saturating: the sizes are the

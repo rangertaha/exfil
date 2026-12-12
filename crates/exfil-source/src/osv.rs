@@ -287,23 +287,15 @@ pub async fn update(eco: Ecosystem, dir: &Path) -> Result<IndexMeta> {
 pub async fn update_from(base: &str, eco: Ecosystem, dir: &Path) -> Result<IndexMeta> {
     let base = base.trim_end_matches('/');
     let url = format!("{base}/{}/all.zip", eco.osv_name().replace(' ', "%20"));
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30 * 60))
-        .build()
-        .context("build HTTP client")?;
-    let mut response = client
-        .get(&url)
-        .send()
-        .await
-        .with_context(|| format!("GET {url}"))?
-        .error_for_status()
-        .with_context(|| format!("fetch {url}"))?;
+    let client = crate::http::client_with_deadline(std::time::Duration::from_secs(30 * 60))?;
+    let response = crate::http::get(&client, &url).await?;
     // Streamed to disk: Ubuntu's export is ~920 MB, too much to hold.
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let mut file = tempfile::tempfile_in(dir).context("create download file")?;
-    while let Some(chunk) = response.chunk().await.context("read OSV download")? {
-        file.write_all(&chunk).context("write OSV download")?;
-    }
+    crate::http::stream_capped(response, crate::http::MAX_OSV, "OSV download", |chunk| {
+        file.write_all(chunk).context("write OSV download")
+    })
+    .await?;
     file.rewind().context("rewind OSV download")?;
     let (index, advisories) = index_from_zip(std::io::BufReader::new(file), eco)?;
     let meta = IndexMeta {

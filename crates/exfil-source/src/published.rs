@@ -141,10 +141,7 @@ fn file_path(url: &str) -> Result<Option<PathBuf>> {
 }
 
 fn client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60 * 60))
-        .build()
-        .context("build HTTP client")
+    crate::http::client_with_deadline(std::time::Duration::from_secs(60 * 60))
 }
 
 /// `unix` seconds as an RFC 3339 UTC time (`2026-12-05T03:00:00Z`).
@@ -174,17 +171,8 @@ async fn fetch_small(url: &str) -> Result<Vec<u8>> {
     if let Some(path) = file_path(url)? {
         return std::fs::read(&path).with_context(|| format!("read {}", path.display()));
     }
-    let body = client()?
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("GET {url}"))?
-        .error_for_status()
-        .with_context(|| format!("fetch {url}"))?
-        .bytes()
-        .await
-        .with_context(|| format!("read {url}"))?;
-    Ok(body.to_vec())
+    let resp = crate::http::get(&client()?, url).await?;
+    crate::http::read_capped(resp, crate::http::MAX_SMALL, url).await
 }
 
 /// Fetch and verify the manifest at `base`. Fails unless its signature

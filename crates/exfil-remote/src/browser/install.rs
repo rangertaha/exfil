@@ -168,23 +168,20 @@ fn place(tmp: &Path, dir: &Path, exe: &Path) -> Result<()> {
 
 async fn download_and_extract(url: &str, zip_path: &Path, into: &Path, sha256: &str) -> Result<()> {
     use std::io::Write;
-    let mut resp = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .timeout(std::time::Duration::from_secs(30 * 60))
-        .build()?
-        .get(url)
-        .send()
+    // Chrome for Testing's headless shell zip is under 200 MB.
+    const MAX_ZIP: u64 = 1024 * 1024 * 1024;
+    let client = exfil_source::http::client_with_deadline(std::time::Duration::from_secs(30 * 60))?;
+    let resp = exfil_source::http::get(&client, url)
         .await
-        .with_context(|| format!("download {url}"))?
-        .error_for_status()
         .with_context(|| format!("download {url}"))?;
     let mut hasher = Sha256::new();
     {
         let mut f = std::fs::File::create(zip_path)?;
-        while let Some(chunk) = resp.chunk().await.context("download headless Chrome")? {
-            hasher.update(&chunk);
-            f.write_all(&chunk)?;
-        }
+        exfil_source::http::stream_capped(resp, MAX_ZIP, "headless Chrome download", |chunk| {
+            hasher.update(chunk);
+            f.write_all(chunk).context("write headless Chrome download")
+        })
+        .await?;
     }
     let got = hex::encode(hasher.finalize());
     if got != sha256 {

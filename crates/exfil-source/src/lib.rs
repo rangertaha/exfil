@@ -8,6 +8,7 @@
 
 pub mod exploit;
 pub mod feed;
+pub mod http;
 pub mod mitre;
 pub mod osv;
 pub mod published;
@@ -90,19 +91,8 @@ impl Source for FileSource {
     }
 }
 
-/// The HTTP client every download here uses. A server that sends nothing for
-/// a minute fails the request instead of hanging `exfil update`; a slow but
-/// live download isn't cut off.
 pub(crate) fn http_client() -> reqwest::Client {
-    client_with(std::time::Duration::from_secs(60))
-}
-
-fn client_with(read: std::time::Duration) -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .read_timeout(read)
-        .build()
-        .unwrap_or_default()
+    http::client(std::time::Duration::from_secs(60))
 }
 
 /// Downloads a dataset over HTTP(S).
@@ -121,7 +111,7 @@ impl HttpSource {
     /// but live downloads aren't cut off.
     fn with_read_timeout(read: std::time::Duration) -> Self {
         Self {
-            client: client_with(read),
+            client: http::client(read),
         }
     }
 }
@@ -137,15 +127,8 @@ impl Source for HttpSource {
     }
 
     async fn fetch(&self, reference: &str) -> Result<Dataset> {
-        let resp = self
-            .client
-            .get(reference)
-            .send()
-            .await
-            .with_context(|| format!("GET {reference}"))?
-            .error_for_status()
-            .with_context(|| format!("fetch {reference}"))?;
-        let bytes = resp.bytes().await.context("read response body")?;
+        let resp = http::get(&self.client, reference).await?;
+        let bytes = http::read_capped(resp, http::MAX_DATASET, "dataset").await?;
         parse_dataset(&bytes, reference)
     }
 }

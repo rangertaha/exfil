@@ -86,16 +86,10 @@ pub async fn fetch_feed(name: &str, url: &str) -> Result<Dataset> {
     if let Some(endpoint) = url.strip_prefix(TAXII_PREFIX) {
         return fetch_taxii(name, endpoint).await;
     }
-    let bytes = crate::http_client()
-        .get(url)
-        .send()
+    let resp = crate::http::get(&crate::http_client(), url)
         .await
-        .with_context(|| format!("download feed {url}"))?
-        .error_for_status()
-        .context("feed download failed")?
-        .bytes()
-        .await
-        .context("read feed body")?;
+        .with_context(|| format!("download feed {url}"))?;
+    let bytes = crate::http::read_capped(resp, crate::http::MAX_DATASET, "feed").await?;
     let dataset = ingest(name, filename_of(url), &bytes)?;
     Ok(dataset)
 }
@@ -120,15 +114,14 @@ async fn fetch_taxii(name: &str, endpoint: &str) -> Result<Dataset> {
         if !parsed.username().is_empty() {
             req = req.basic_auth(parsed.username(), parsed.password());
         }
-        let bytes = req
+        let resp = req
             .send()
             .await
             .with_context(|| format!("TAXII request {page_url}"))?
             .error_for_status()
-            .context("TAXII request failed")?
-            .bytes()
-            .await
-            .context("read TAXII body")?;
+            .context("TAXII request failed")?;
+        let bytes =
+            crate::http::read_capped(resp, crate::http::MAX_TAXII_PAGE, "TAXII page").await?;
         let body: serde_json::Value =
             serde_json::from_slice(&bytes).context("parse TAXII envelope")?;
         rules.extend(stix_iocs(&body, name));

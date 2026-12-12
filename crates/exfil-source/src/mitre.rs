@@ -68,16 +68,10 @@ fn normalize_ws(s: &str) -> String {
 /// Download the CWE catalog zip from `url`, unzip the single XML entry, and
 /// parse it. Lookups afterwards are offline.
 pub async fn fetch_cwe(url: &str) -> Result<Vec<CweEntry>> {
-    let bytes = crate::http_client()
-        .get(url)
-        .send()
+    let resp = crate::http::get(&crate::http_client(), url)
         .await
-        .with_context(|| format!("download CWE catalog from {url}"))?
-        .error_for_status()
-        .context("CWE catalog download failed")?
-        .bytes()
-        .await
-        .context("read CWE catalog body")?;
+        .with_context(|| format!("download CWE catalog from {url}"))?;
+    let bytes = crate::http::read_capped(resp, crate::http::MAX_CWE, "CWE catalog").await?;
     let xml = unzip_single(&bytes).context("unzip CWE catalog")?;
     parse_cwe(&xml)
 }
