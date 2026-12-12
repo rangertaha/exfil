@@ -443,7 +443,10 @@ mod tests {
         let t = tree();
         let f = t.path().join("config.env");
         let old = hit(&f, "aws-key", 3, "AKIA…");
-        assert_eq!(write_baseline(t.path(), std::slice::from_ref(&old)).unwrap(), 1);
+        assert_eq!(
+            write_baseline(t.path(), std::slice::from_ref(&old)).unwrap(),
+            1
+        );
 
         // The same finding on another line is still the same finding.
         let moved = Match { line: 9, ..old };

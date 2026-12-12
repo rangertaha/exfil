@@ -10,6 +10,9 @@ and this project adheres to
 
 ### Added
 
+- Reports record what produced them: the exfil version, the ruleset
+  fingerprint, and each dataset's version and download time (JSON
+  `provenance`, SARIF `tool.extensions`, and a `data:` line in text).
 - Suppressions: inline `exfil:ignore` comments, a `.exfilignore` file, and
   `exfil baseline` to hide what a scan already found. Reports and
   `--fail-on` leave suppressed findings out, JSON lists them with the reason,

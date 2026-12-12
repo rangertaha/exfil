@@ -133,6 +133,7 @@ pub async fn gather_analysis(store: &Store, query: &str) -> Result<Analysis> {
         files,
         scans,
         suppressed,
+        provenance: crate::setup::provenance(store).await,
     })
 }
 

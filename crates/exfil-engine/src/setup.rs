@@ -165,6 +165,57 @@ pub fn osv_fingerprint(dir: &Path) -> Vec<String> {
     entries
 }
 
+/// The exfil version, the last scan's ruleset and every downloaded dataset,
+/// for a report to carry.
+pub async fn provenance(store: &exfil_store::Store) -> exfil_report::Provenance {
+    exfil_report::Provenance {
+        exfil: env!("CARGO_PKG_VERSION").to_string(),
+        ruleset: store.last_ruleset().await.ok().flatten(),
+        datasets: osv_dir().map(|d| datasets_in(&d)).unwrap_or_default(),
+    }
+}
+
+/// The OSV indexes in `osv_dir`, then KEV and EPSS beside it.
+pub fn datasets_in(osv_dir: &Path) -> Vec<exfil_report::DatasetVersion> {
+    use exfil_scan::vuln::threat::{read_epss_meta, read_kev_meta};
+    use exfil_scan::vuln::{read_meta, Ecosystem};
+    use exfil_source::published::rfc3339;
+    let mut datasets = Vec::new();
+    for eco in Ecosystem::ALL {
+        if let Some(m) = read_meta(osv_dir, eco) {
+            let downloaded = rfc3339(m.downloaded_unix);
+            datasets.push(exfil_report::DatasetVersion {
+                name: format!("osv:{}", eco.file_stem()),
+                // OSV has no release numbers; the day it was fetched is its
+                // version.
+                version: downloaded[..10].to_string(),
+                downloaded,
+                records: m.advisories,
+            });
+        }
+    }
+    let threat = threat_dir_beside(osv_dir);
+    for (name, meta) in [
+        ("kev", read_kev_meta(&threat)),
+        ("epss", read_epss_meta(&threat)),
+    ] {
+        if let Some(m) = meta {
+            let downloaded = rfc3339(m.downloaded_unix);
+            datasets.push(exfil_report::DatasetVersion {
+                name: name.to_string(),
+                version: if m.version.is_empty() {
+                    downloaded[..10].to_string()
+                } else {
+                    m.version
+                },
+                downloaded,
+                records: m.records,
+            });
+        }
+    }
+    datasets
+}
+
 /// `threat/` beside the OSV directory `osv_dir`.
 fn threat_dir_beside(osv_dir: &Path) -> PathBuf {
     exfil_scan::vuln::threat::threat_dir(osv_dir.parent().unwrap_or(osv_dir))
@@ -639,6 +690,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn datasets_list_each_download_with_its_date() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(datasets_in(dir.path()).is_empty());
+        // 2026-12-05T03:00:00Z
+        osv_meta(dir.path(), exfil_scan::vuln::Ecosystem::Npm, 1_796_439_600);
+        let d = datasets_in(dir.path());
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].name, "osv:npm");
+        assert_eq!(d[0].version, "2026-12-05");
+        assert_eq!(d[0].downloaded, "2026-12-05T03:00:00Z");
+        assert_eq!(d[0].records, 1);
+    }
 
     fn osv_meta(dir: &Path, eco: exfil_scan::vuln::Ecosystem, when: u64) {
         std::fs::create_dir_all(dir).unwrap();

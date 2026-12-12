@@ -8,7 +8,8 @@ big into a GitHub issue.
 - [x] Suppression and baseline: `.exfilignore`, inline `exfil:ignore` with a
       reason, a baseline file, and suppressed findings kept for the audit trail
 - [ ] Accuracy regression corpus, precision and recall measured in CI
-- [ ] Record the dataset versions and OSV snapshot in every report
+- [x] Record the dataset versions and OSV snapshot in every report
+- [ ] Pin a dataset snapshot so a scan can be rerun against the same data
 - [ ] Signed releases: cosign signatures, SLSA provenance and an SBOM per release
 - [ ] Signed, published datasets so `exfil dataset update` works without
       `--from-source`

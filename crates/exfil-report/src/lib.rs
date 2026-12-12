@@ -24,6 +24,35 @@ pub struct Analysis {
     /// Findings a suppression hid, kept so reports can show what was hidden
     /// and why.
     pub suppressed: Vec<Suppressed>,
+    /// What produced these findings, so a result can be reproduced.
+    pub provenance: Provenance,
+}
+
+/// The exfil version, ruleset and datasets behind a report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Provenance {
+    /// The exfil version that rendered the report.
+    pub exfil: String,
+    /// Fingerprint of the ruleset the last scan applied. It covers the rules
+    /// and the download time of every vulnerability dataset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ruleset: Option<String>,
+    /// Each downloaded dataset, by name.
+    pub datasets: Vec<DatasetVersion>,
+}
+
+/// One downloaded dataset as it was when the report was rendered.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DatasetVersion {
+    /// `osv:npm`, `kev`, `epss`, …
+    pub name: String,
+    /// The source's own version when it has one (KEV's catalog version,
+    /// EPSS's score date), otherwise the download time.
+    pub version: String,
+    /// When it was downloaded, RFC 3339 UTC.
+    pub downloaded: String,
+    /// Advisories or CVEs it holds.
+    pub records: usize,
 }
 
 /// A finding hidden by a suppression.
@@ -345,7 +374,23 @@ fn write_summary(w: &mut dyn Write, a: &Analysis, width: Option<usize>) -> Resul
             a.suppressed.len()
         )?;
     }
+    if let Some(line) = data_line(&a.provenance) {
+        writeln!(w, "{line}")?;
+    }
     write_hotspots(w, a, width)
+}
+
+/// `data: osv:npm 2026-12-01, kev 2026.12.01` or `None` with no datasets.
+fn data_line(p: &Provenance) -> Option<String> {
+    if p.datasets.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = p
+        .datasets
+        .iter()
+        .map(|d| format!("{} {}", d.name, d.version))
+        .collect();
+    Some(format!("data: {}", parts.join(", ")))
 }
 
 /// Counts, severities and hotspots, with no finding list. What `exfil analyze`
@@ -389,6 +434,7 @@ impl Reporter for JsonReporter {
                 "severity": severity,
                 "suppressed": a.suppressed.len(),
             },
+            "provenance": a.provenance,
             "findings": a.findings,
             "suppressed": a.suppressed,
             "hotspots": a.hotspots(HOTSPOT_LIMIT)
@@ -426,6 +472,9 @@ impl Reporter for MarkdownReporter {
         )?;
         if !a.suppressed.is_empty() {
             writeln!(w, "{} finding(s) suppressed.\n", a.suppressed.len())?;
+        }
+        if let Some(line) = data_line(&a.provenance) {
+            writeln!(w, "{line}\n")?;
         }
         let counts = a.severity_counts();
         if !counts.is_empty() {
@@ -707,12 +756,21 @@ impl Reporter for SarifReporter {
             "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
             "version": "2.1.0",
             "runs": [ {
-                "tool": { "driver": {
-                    "name": "exfil",
-                    "informationUri": "https://github.com/rangertaha/exfil",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "rules": rules,
-                } },
+                "tool": {
+                    "driver": {
+                        "name": "exfil",
+                        "informationUri": "https://github.com/rangertaha/exfil",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "rules": rules,
+                    },
+                    // Datasets are tool extensions in SARIF terms.
+                    "extensions": a.provenance.datasets.iter().map(|d| serde_json::json!({
+                        "name": d.name,
+                        "version": d.version,
+                        "properties": { "downloaded": d.downloaded, "records": d.records },
+                    })).collect::<Vec<_>>(),
+                },
+                "properties": { "ruleset": a.provenance.ruleset },
                 "results": results,
             } ],
         });
@@ -754,7 +812,37 @@ mod tests {
                     justification: "test fixture".into(),
                 },
             }],
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn reports_carry_the_datasets_behind_them() {
+        let a = Analysis {
+            findings: vec![finding("aws-key", Severity::Critical)],
+            provenance: Provenance {
+                exfil: "0.0.1".into(),
+                ruleset: Some("abc".into()),
+                datasets: vec![DatasetVersion {
+                    name: "osv:npm".into(),
+                    version: "2026-12-05".into(),
+                    downloaded: "2026-12-05T03:00:00Z".into(),
+                    records: 10,
+                }],
+            },
+            ..Default::default()
+        };
+        let v: serde_json::Value = serde_json::from_str(&render(&JsonReporter, &a)).unwrap();
+        assert_eq!(v["provenance"]["ruleset"], "abc");
+        assert_eq!(v["provenance"]["datasets"][0]["name"], "osv:npm");
+        let v: serde_json::Value = serde_json::from_str(&render(&SarifReporter, &a)).unwrap();
+        let ext = &v["runs"][0]["tool"]["extensions"][0];
+        assert_eq!(
+            (ext["name"].as_str(), ext["version"].as_str()),
+            (Some("osv:npm"), Some("2026-12-05"))
+        );
+        assert_eq!(v["runs"][0]["properties"]["ruleset"], "abc");
+        assert!(render(&TextReporter::default(), &a).contains("data: osv:npm 2026-12-05"));
     }
 
     #[test]

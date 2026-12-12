@@ -168,6 +168,7 @@ pub async fn analyze(
         files,
         scans,
         suppressed,
+        provenance: exfil_engine::setup::provenance(&store).await,
     };
     let reporter = reporter_for(format)
         .ok_or_else(|| ToolError::invalid("format", format!("unknown report format {format:?}")))?;

@@ -72,6 +72,18 @@ SARIF upload run anyway:
         run: exfil report --format sarif --out exfil.sarif
 ```
 
+## What a report was built from
+
+Every report records what produced it, so you can tell why two runs differ.
+The JSON report has a `provenance` object with the exfil version, the last
+scan's ruleset fingerprint, and each downloaded dataset (OSV per ecosystem,
+KEV, EPSS) with its version, download time and record count. SARIF lists the
+datasets as `tool.extensions` and the fingerprint under `properties.ruleset`.
+The text report ends with a `data:` line.
+
+The fingerprint changes whenever the rules or any dataset change, so two
+reports with the same fingerprint were checked against the same data.
+
 ## Other CI systems (JUnit)
 
 Jenkins, GitLab CI and GitHub Actions test reporters read JUnit XML. In a JUnit
