@@ -10,6 +10,9 @@ and this project adheres to
 
 ### Added
 
+- `exfil man <dir>` writes man pages. Release archives now include them and
+  the shell completions.
+- `CODE_OF_CONDUCT.md`, `CODEOWNERS`, and issue and pull request templates.
 - Project hygiene: `SECURITY.md` (private vulnerability disclosure),
   `CONTRIBUTING.md`, Dependabot config, and a `cargo-deny` gate in CI
   (`deny.toml`) for licenses, bans, sources and RustSec advisories.

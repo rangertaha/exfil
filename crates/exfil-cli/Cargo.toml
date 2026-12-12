@@ -28,6 +28,7 @@ tokio = { workspace = true }
 # stays within 80 columns.
 clap = { version = "4", features = ["derive", "wrap_help"] }
 clap_complete = "4"
+clap_mangen = "0.2"
 ratatui = "0.30"
 ciborium = "0.2"
 inquire = "0.9"

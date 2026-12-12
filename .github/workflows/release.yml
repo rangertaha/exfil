@@ -32,29 +32,51 @@ jobs:
             exit 1
           fi
 
-  build:
+  # Man pages and shell completions, generated once on Linux and packed into
+  # every archive. The Intel Mac build is cross-compiled and can't run itself.
+  extras:
     needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Generate
+        run: |
+          cargo build -p exfil-cli
+          mkdir -p extras/completions
+          ./target/debug/exfil man extras/man
+          for sh in bash zsh fish powershell elvish; do
+            ./target/debug/exfil completions "$sh" > "extras/completions/exfil.$sh"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: extras
+          path: extras
+
+  build:
+    needs: [check, extras]
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            package: tar czf ../../../exfil-x86_64-unknown-linux-gnu.tar.gz exfil
+            package: tar czf ../../../exfil-x86_64-unknown-linux-gnu.tar.gz exfil man completions
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            package: tar czf ../../../exfil-aarch64-unknown-linux-gnu.tar.gz exfil
+            package: tar czf ../../../exfil-aarch64-unknown-linux-gnu.tar.gz exfil man completions
           - os: macos-latest
             target: aarch64-apple-darwin
-            package: tar czf ../../../exfil-aarch64-apple-darwin.tar.gz exfil
+            package: tar czf ../../../exfil-aarch64-apple-darwin.tar.gz exfil man completions
           # Intel Macs: GitHub no longer offers Intel macOS runners, so this
           # cross-compiles on the Apple Silicon one (the Xcode SDK has both).
           - os: macos-latest
             target: x86_64-apple-darwin
-            package: tar czf ../../../exfil-x86_64-apple-darwin.tar.gz exfil
+            package: tar czf ../../../exfil-x86_64-apple-darwin.tar.gz exfil man completions
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            package: 7z a ../../../exfil-x86_64-pc-windows-msvc.zip exfil.exe
+            package: 7z a ../../../exfil-x86_64-pc-windows-msvc.zip exfil.exe man completions
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -65,6 +87,11 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }} -p exfil-cli
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: extras
+          path: target/${{ matrix.target }}/release
 
       - name: Package
         shell: bash

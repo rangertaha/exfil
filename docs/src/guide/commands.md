@@ -304,6 +304,7 @@ exfil plugin config scan   # interactive: prompts for top-ports, pre-filled with
 | `exfil store gc` | Garbage-collect unreachable records |
 | `exfil store clean [-y]` | Delete the findings store (asks first on a terminal; `-y` skips) |
 | `exfil completions <shell>` | Print a shell completion script (bash, zsh, fish, powershell, elvish) |
+| `exfil man <dir>` | Write man pages for exfil and every subcommand |
 
 ## AI agents (MCP) {#mcp}
 
@@ -403,6 +404,14 @@ exfil completions zsh > ~/.zfunc/_exfil
 
 # fish
 exfil completions fish > ~/.config/fish/completions/exfil.fish
+```
+
+Release archives already carry these under `completions/`, plus man pages
+under `man/`. To write the man pages yourself:
+
+```sh
+exfil man ~/.local/share/man/man1
+man exfil-scan
 ```
 
 > The banner-grabbing and web/port scanners go out over the network and are

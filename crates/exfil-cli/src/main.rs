@@ -345,6 +345,11 @@ enum Command {
         /// `exfil completions bash > /etc/bash_completion.d/exfil`.
         shell: Shell,
     },
+    /// Write man pages for exfil and every subcommand into a directory.
+    Man {
+        /// Directory to write the `.1` pages into; created if missing.
+        dir: PathBuf,
+    },
     /// Manage per-plugin settings (overrides live in the catalog, taking
     /// precedence over `[plugins.<name>]` in the config file).
     Plugin {
@@ -630,6 +635,7 @@ async fn main() -> Result<()> {
             .await?
         }
         Command::Completions { shell } => cmd_completions(shell),
+        Command::Man { dir } => cmd_man(&dir)?,
         Command::Plugin { action } => match action.unwrap_or(PluginCmd::List) {
             PluginCmd::List => cmd_plugin_list(),
             PluginCmd::Get { plugin } => cmd_plugin_get(cfg, &plugin).await?,
@@ -1939,6 +1945,15 @@ fn run_query(query: Option<String>, name: Option<String>) -> Result<Option<Strin
 fn cmd_completions(shell: Shell) {
     let mut cmd = Cli::command();
     clap_complete::generate(shell, &mut cmd, "exfil", &mut std::io::stdout());
+}
+
+/// Write `exfil.1` and one `exfil-<subcommand>.1` per subcommand into `dir`.
+fn cmd_man(dir: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    clap_mangen::generate_to(Cli::command(), dir)
+        .with_context(|| format!("write man pages to {}", dir.display()))?;
+    println!("wrote man pages to {}", dir.display());
+    Ok(())
 }
 
 /// Remove the local findings store; datasets in the user config dir are kept.

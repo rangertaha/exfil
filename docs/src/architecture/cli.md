@@ -54,6 +54,7 @@ flowchart TD
 | `store clean` | Delete the findings store (keeps downloaded datasets) | `cmd_clean` |
 | `mcp` | Serve exfil's whole tool surface over MCP/stdio for AI agents | [`main.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-cli/src/main.rs) |
 | `completions <shell>` | Print a shell completion script | `cmd_completions` |
+| `man <dir>` | Write man pages | `cmd_man` |
 
 `main` is `#[tokio::main]` because the store and network code are async. The
 CLI doesn't put the scanners together itself (built-in rules, catalog datasets,
