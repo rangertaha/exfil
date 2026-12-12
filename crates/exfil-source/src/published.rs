@@ -78,7 +78,7 @@ pub struct FileEntry {
 /// A fresh ed25519 key pair, as (secret, public) hex.
 pub fn generate_keypair() -> Result<(String, String)> {
     let mut seed = [0u8; 32];
-    getrandom::getrandom(&mut seed).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+    getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
     let key = SigningKey::from_bytes(&seed);
     Ok((
         hex::encode(key.to_bytes()),

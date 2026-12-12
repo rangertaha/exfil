@@ -220,7 +220,7 @@ fn node(tb: &str, key: &str) -> String {
 fn random_key() -> Result<String> {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let mut bytes = [0u8; 20];
-    getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("random id: {e}"))?;
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("random id: {e}"))?;
     Ok(bytes
         .iter()
         .map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char)

@@ -269,7 +269,7 @@ impl SupplyChainScanner {
 
     /// crates.io: keys of the `[dependencies]`-family tables in `Cargo.toml`.
     fn scan_cargo_toml(&self, path: &Path, content: &str, out: &mut Vec<Match>) {
-        let Ok(value) = content.parse::<toml::Value>() else {
+        let Ok(value) = content.parse::<toml::Table>() else {
             return;
         };
         let mut deps = Vec::new();
