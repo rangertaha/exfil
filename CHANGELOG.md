@@ -91,6 +91,11 @@ and this project adheres to
   unpacks it. The global `--catalog <dir>` flag scans against it, so a scan
   can be rerun on the same data.
 
+- `exfil scan npm://NAME[@VERSION]`, `pypi://NAME[==VERSION]` and
+  `crates://NAME[@VERSION]` download a published package, check it against
+  the digest the registry publishes, and scan its files. Scoped npm names
+  work (`npm://@babel/core`). PyPI takes the source distribution when there
+  is one.
 - `exfil scan oci://PATH` and `docker-archive://PATH` scan an image saved
   to disk (an OCI layout or a `docker save` archive, as a directory or a
   tar), and `docker-daemon://NAME` scans one from the local Docker. They're

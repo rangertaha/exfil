@@ -45,6 +45,9 @@ pub enum Target {
         /// `os/arch[/variant]` to pull from a multi-platform image.
         platform: Option<String>,
     },
+    /// A published package downloaded from its registry (`npm://`,
+    /// `pypi://`, `crates://`).
+    Package(crate::package::PackageRef),
     /// A container image on this machine: saved to disk, or in the local
     /// Docker.
     SavedImage {
@@ -101,7 +104,9 @@ impl Target {
     pub fn default_mode(&self) -> Mode {
         match self {
             Target::Path(_) | Target::Processes | Target::SavedImage { .. } => Mode::Passive,
-            Target::Tcp(_) | Target::Web { .. } | Target::Image { .. } => Mode::Active,
+            Target::Tcp(_) | Target::Web { .. } | Target::Image { .. } | Target::Package(_) => {
+                Mode::Active
+            }
         }
     }
 
@@ -164,7 +169,7 @@ impl Target {
             Target::Processes => "processes",
             Target::Tcp(_) => "banner(s)",
             Target::Web { .. } => "page(s)",
-            Target::Image { .. } | Target::SavedImage { .. } => "file(s)",
+            Target::Image { .. } | Target::SavedImage { .. } | Target::Package(_) => "file(s)",
         }
     }
 }
@@ -232,6 +237,9 @@ pub fn parse(spec: Option<&str>, opts: &Options) -> Result<Target> {
             reference: reference.to_string(),
             platform: opts.platform.clone(),
         });
+    }
+    if let Some(p) = crate::package::PackageRef::parse(spec) {
+        return Ok(Target::Package(p?));
     }
     for scheme in ["oci://", "docker-archive://"] {
         if let Some(path) = spec.strip_prefix(scheme) {
@@ -417,6 +425,18 @@ pub async fn run(
             scope = Some(fs.root().to_string());
             summary
         }
+        Target::Package(p) => {
+            let fs = crate::package::PackageFs::fetch(p).await.with_context(|| {
+                format!(
+                    "fetch {}",
+                    p.display(p.version.as_deref().unwrap_or("latest"))
+                )
+            })?;
+            let summary = exfil_engine::scan_remote(&fs, "", pipeline, store, events).await?;
+            notes.push(fs.summary_line());
+            scope = Some(fs.root().to_string());
+            summary
+        }
         Target::SavedImage { source, platform } => {
             use crate::image;
             let platform = match platform {
@@ -594,6 +614,16 @@ mod tests {
             panic!("expected a tcp sweep");
         };
         assert_eq!(targets, vec!["10.0.0.1:22", "10.0.0.1:80"]);
+    }
+
+    #[test]
+    fn packages_parse_and_need_no_active_flag() {
+        let t = parse(Some("npm://left-pad@1.3.0"), &Options::default()).unwrap();
+        assert!(matches!(&t, Target::Package(p) if p.name == "left-pad"));
+        assert_eq!(t.default_mode(), Mode::Active);
+        assert!(t.check_allowed("x", None).is_ok());
+        assert!(t.check_allowed("x", Some(Mode::Passive)).is_err());
+        assert!(parse(Some("pypi://bad name"), &Options::default()).is_err());
     }
 
     #[test]

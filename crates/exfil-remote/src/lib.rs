@@ -11,6 +11,7 @@
 pub mod browser;
 pub mod image;
 pub mod netscan;
+pub mod package;
 pub mod proc;
 pub mod target;
 pub mod tcp;

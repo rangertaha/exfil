@@ -20,6 +20,8 @@ Every surface goes through the same scanners and into the same findings graph.
 - Container images: `exfil scan image://REF` pulls straight from a registry and
   scans every layer's files and the image's OS packages. `docker-daemon://NAME`,
   `oci://PATH` and `docker-archive://PATH` scan an image you already have.
+- Published packages: `exfil scan npm://NAME`, `pypi://NAME` or
+  `crates://NAME` downloads the package, checks its digest and scans it.
 - Container and package artifacts: zip/jar/war/tar/tar.gz/gz archives (image
   layers and build outputs included) are unpacked into virtual files and
   scanned like any other file. Depth and size are capped against zip bombs.

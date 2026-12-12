@@ -1265,6 +1265,10 @@ fn announce(target: &Target, swept: bool) {
             target::Render::Static => eprintln!("crawling {url}\u{2026}"),
         },
         Target::Image { reference, .. } => eprintln!("pulling {reference}\u{2026}"),
+        Target::Package(p) => eprintln!(
+            "downloading {}\u{2026}",
+            p.display(p.version.as_deref().unwrap_or("latest"))
+        ),
         Target::SavedImage {
             source: target::ImageSource::Docker(name),
             ..
@@ -1303,7 +1307,7 @@ fn summary_line(outcome: &target::Outcome) -> String {
             "crawled {} page(s): {} matches, {} unreadable ({mode})",
             s.files, s.matches, s.errors
         ),
-        Target::Image { .. } | Target::SavedImage { .. } => format!(
+        Target::Image { .. } | Target::SavedImage { .. } | Target::Package(_) => format!(
             "scanned {} image file(s): {} matches, {} unreadable ({mode})",
             s.files, s.matches, s.errors
         ),

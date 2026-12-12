@@ -23,6 +23,7 @@ shape of `TARGET` decides what gets scanned:
 | `image://REF` (`image://nginx:1.27`, `image://ghcr.io/org/app@sha256:…`) | Pull the image from its registry and scan every layer's files plus its OS packages. `--platform os/arch[/variant]` picks one platform of a multi-platform image (default: this machine's). Doesn't need `--active` since the scheme is the opt-in, but `--passive` refuses it |
 | `oci://PATH`, `docker-archive://PATH` | Scan an image saved to disk: an OCI image layout or a `docker save` archive, as a directory or a tar (gzip is fine). Local, so passive |
 | `docker-daemon://NAME` | Scan an image in the local Docker. Runs `docker image save` and reads the result. Local, so passive |
+| `npm://NAME[@VERSION]`, `pypi://NAME[==VERSION]`, `crates://NAME[@VERSION]` | Download a published package (the latest release by default), check it against the registry's digest, and scan what's in it. For vetting a dependency before you add it. Like `image://`, the scheme is the opt-in, so no `--active` |
 | an `http://` or `https://` URL | Crawl the site in headless Chrome and scan the rendered pages plus the scripts, API responses and source maps they load ([Rendered crawling](#rendered-crawling)). The `web` plugin's `max-pages`/`max-depth` bound the crawl (`exfil plugin get web`). `--static` crawls with plain HTTP, `--driver <webdriver-url>` renders through your own WebDriver server. Active *(authorized testing only)* |
 
 `-a`/`--active` is a permission, not a label. Any target marked active above is

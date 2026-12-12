@@ -69,7 +69,8 @@ big into a GitHub issue.
 - [ ] containerd and Podman image stores without going through `docker`
 - [ ] Windows base image inventory
 - [ ] Remote Windows hosts over WinRM or SMB
-- [ ] Package targets: `npm://`, `pypi://`, `crates://` and friends
+- [x] Package targets: `npm://`, `pypi://`, `crates://`
+- [ ] More package targets: Maven Central, RubyGems, Go modules, NuGet
 - [ ] Git repository targets, including secrets in history
 - [ ] Cloud storage targets: `s3://`, `gs://`, `az://`
 - [ ] Datastore targets: Elasticsearch, OpenSearch, FTP
