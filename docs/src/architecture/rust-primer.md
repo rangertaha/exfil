@@ -18,18 +18,18 @@ A crate is a library or a binary, the unit of compilation. exfil is a workspace
 of 12 crates ([overview](./overview.md#1-why-a-cargo-workspace-of-many-crates)).
 Inside a crate, code is split into modules. `lib.rs` is the crate root, and a
 `pub mod ast;` line pulls in `ast.rs` as a submodule
-([`scan/lib.rs`](../../crates/exfil-scan/src/lib.rs)).
+([`scan/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-scan/src/lib.rs)).
 
 - `pub` makes an item visible outside its module or crate. Without it, it's private.
 - `pub(crate)` means visible inside this crate only. `LangSpec` in
-  [`ast.rs`](../../crates/exfil-scan/src/ast.rs) is an internal type.
+  [`ast.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-scan/src/ast.rs) is an internal type.
 - `use` brings a path into scope: `use exfil_core::Match;`.
 
 ---
 
 ## Structs and enums
 
-A struct groups named fields. `Match` ([`core/lib.rs`](../../crates/exfil-core/src/lib.rs))
+A struct groups named fields. `Match` ([`core/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-core/src/lib.rs))
 is one hit: `rule`, `path`, `line`, `col`, `snippet`, plus optional classification.
 
 ### Enums with no data (C-like) {#enums-c-like}
@@ -48,7 +48,7 @@ forgot to update.
 
 An enum variant can carry a value, so the enum is one of several shapes, each
 with its own data. exfil uses these a lot. `Artifact`
-([`task/lib.rs`](../../crates/exfil-task/src/lib.rs)):
+([`task/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-task/src/lib.rs)):
 
 ```rust
 pub enum Artifact {
@@ -81,7 +81,7 @@ Rust has no null. A value that might be missing is an `Option<T>`, either
 may or may not be classified. The compiler makes you handle `None`.
 
 - `?` on an `Option` returns `None` early if the value is missing. In MCP,
-  `id.as_ref()?;` ([`mcp/lib.rs`](../../crates/exfil-mcp/src/lib.rs)) drops a
+  `id.as_ref()?;` ([`mcp/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-mcp/src/lib.rs)) drops a
   notification (no id, return `None`).
 - `.or_else(|| ...)` tries an alternative only on `None`. The AST
   `assignment_parts` chains field lookups this way.
@@ -104,11 +104,11 @@ let src = std::fs::read_to_string(&path)
 ```
 
 reads a file and, if that fails, returns an error saying which file
-([`config/lib.rs`](../../crates/exfil-config/src/lib.rs)). `with_context` adds a
+([`config/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-config/src/lib.rs)). `with_context` adds a
 message and `bail!("...")` returns an error right away. There are no exceptions.
 
 `.ok()?` turns a `Result` into an `Option` and returns early on failure.
-`database_override` ([`engine/setup.rs`](../../crates/exfil-engine/src/setup.rs))
+`database_override` ([`engine/setup.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-engine/src/setup.rs))
 uses it so an unreadable config means "no `[database]` override, use the embedded
 store" instead of an error.
 
@@ -118,7 +118,7 @@ store" instead of an error.
 
 A trait is an interface: methods a type promises to implement. Rust has no class
 inheritance, so traits are how it does polymorphism. `FileTask`
-([`task/lib.rs`](../../crates/exfil-task/src/lib.rs)) is the plugin interface.
+([`task/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-task/src/lib.rs)) is the plugin interface.
 Anything that implements `name`/`needs`/`provides`/`run` is a plugin.
 
 exfil is built mostly on a few traits: `FileTask`, `Scanner`, `Reporter`,
@@ -168,7 +168,7 @@ specialized code. `ScanTask<S: Scanner>` works for any `S` that implements
 
 The store uses generics too: `decode::<T>` turns a row's JSON into whatever type
 you ask for, as in `let f: FileStat = decode(row, 0)?;`
-([`store/lib.rs`](../../crates/exfil-store/src/lib.rs)). The config's `plugin::<T>`
+([`store/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-store/src/lib.rs)). The config's `plugin::<T>`
 decodes a TOML table into any type you ask for.
 
 ---
@@ -195,7 +195,7 @@ into the binary.
 A closure is an anonymous function that can capture variables. `move` gives the
 closure ownership of what it captures. Threads need this, since a thread can
 outlive the code that started it. The engine's per-thread worker is
-`Box::new(move |entry| ...)` ([`engine/lib.rs`](../../crates/exfil-engine/src/lib.rs)).
+`Box::new(move |entry| ...)` ([`engine/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-engine/src/lib.rs)).
 Each thread owns its cloned `tx`/`host`/`index`, so no thread borrows another's
 locals, and the compiler enforces it.
 
@@ -211,7 +211,7 @@ exfil mixes two concurrency models
   read-only value. The stat index is `Arc<HashMap<...>>`. Cloning an `Arc` bumps a
   counter, it doesn't copy the map.
 - `Arc<Mutex<T>>` when the shared value has to change. The report sink is
-  `Arc<Mutex<dyn Write + Send>>` ([`run.rs`](../../crates/exfil-engine/src/run.rs)).
+  `Arc<Mutex<dyn Write + Send>>` ([`run.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-engine/src/run.rs)).
 - Channels (`mpsc`) pass values between threads. Worker threads send
   `WalkOutcome`s and the main task receives them. Dropping the last sender closes
   the channel, which ends the loop.
@@ -236,7 +236,7 @@ boxed future, which is, so `Box<dyn RunStage>` works. It's on `RunStage`,
 Some work blocks (a synchronous DNS resolver, a WHOIS client) and mustn't stall
 the async runtime's worker threads. `tokio::task::spawn_blocking` runs a closure on
 a separate blocking-thread pool and returns a future you `.await` for the result.
-`cmd_check_dns` ([`main.rs`](../../crates/exfil-cli/src/main.rs)) does this for
+`cmd_check_dns` ([`main.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-cli/src/main.rs)) does this for
 each observed domain:
 
 ```rust
@@ -266,10 +266,10 @@ pub enum Severity { ... }
 - `Clone` / `Copy`: can be duplicated (`Copy` for cheap, bitwise-copyable types)
 - `PartialEq` / `Eq`: comparable with `==`
 - `Hash`: usable as a `HashMap`/`HashSet` key, which is why `ArtifactKind`
-  ([`task/lib.rs`](../../crates/exfil-task/src/lib.rs)) derives it
+  ([`task/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-task/src/lib.rs)) derives it
 - `Serialize` / `Deserialize`: converts to and from JSON/TOML with
   [serde](https://serde.rs). Attributes like `#[serde(default)]` and
-  `#[serde(rename = "ref")]` ([`config/lib.rs`](../../crates/exfil-config/src/lib.rs),
+  `#[serde(rename = "ref")]` ([`config/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-config/src/lib.rs),
   since `ref` is a keyword) adjust the mapping
 
 ---
@@ -277,7 +277,7 @@ pub enum Severity { ... }
 ## The newtype pattern {#newtype-pattern}
 
 A newtype wraps a type in a one-field struct to add behavior without changing the
-original. `ScanTask<S: Scanner>(pub S)` ([`scan/lib.rs`](../../crates/exfil-scan/src/lib.rs))
+original. `ScanTask<S: Scanner>(pub S)` ([`scan/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-scan/src/lib.rs))
 wraps any `Scanner` to give it a `FileTask` impl.
 
 ---
@@ -286,7 +286,7 @@ wraps any `Scanner` to give it a `FileTask` impl.
 
 `#[cfg(...)]` compiles code only for certain targets. `ownership()` has three
 definitions (`#[cfg(unix)]`, `#[cfg(windows)]` and a fallback, in
-[`platform.rs`](../../crates/exfil-core/src/platform.rs)), and one is compiled per
+[`platform.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-core/src/platform.rs)), and one is compiled per
 platform. `#[cfg(test)]` marks test-only code so tests don't ship in the release
 binary. `#[tokio::test]` and `#[cfg(unix)]` gate individual tests.
 

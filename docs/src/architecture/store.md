@@ -7,7 +7,7 @@ into an embedded SQLite database laid out as a graph. This page covers how recor
 are identified by their content, how edges work, and how garbage collection keeps
 the store from growing forever.
 
-Source: [`crates/exfil-store/src/lib.rs`](../../crates/exfil-store/src/lib.rs).
+Source: [`crates/exfil-store/src/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-store/src/lib.rs).
 
 ---
 

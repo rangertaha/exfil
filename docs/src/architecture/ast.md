@@ -10,7 +10,7 @@ structure instead of text, so it flags the call and ignores the comment.
 This page covers what an AST is, how exfil parses 12 languages with one small
 table, and how it detects dangerous calls.
 
-Source: [`crates/exfil-scan/src/ast.rs`](../../crates/exfil-scan/src/ast.rs).
+Source: [`crates/exfil-scan/src/ast.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-scan/src/ast.rs).
 
 ---
 
@@ -79,7 +79,7 @@ tree-sitter 0.24, and the C# grammar (0.23) failed `set_language` at runtime: it
 compiled but wouldn't load, so C# files quietly gave empty ASTs. Bumping the
 core to 0.25 fixed C# and also unlocked Bash, Lua and PowerShell. The
 `every_grammar_loads` test (in the `tests` module of
-[`ast.rs`](../../crates/exfil-scan/src/ast.rs)) parses one source per language
+[`ast.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-scan/src/ast.rs)) parses one source per language
 and checks the language tag survives, so an ABI mismatch now fails the build
 instead of finding nothing.
 
@@ -172,7 +172,7 @@ assignment targets are `variable_name`/`variable` nodes, not identifiers. So the
 get dangerous-call detection by callee name (`eval`, `Invoke-Expression`,
 `os.execute`) but no taint propagation. Their `assign_kinds` are empty on purpose
 (see the bash/lua/powershell entries in
-[`ast.rs`](../../crates/exfil-scan/src/ast.rs)). That's a deliberate false
+[`ast.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-scan/src/ast.rs)). That's a deliberate false
 negative: better silent than noisy. VB/VBScript aren't supported since there's
 no maintained grammar.
 
@@ -200,7 +200,7 @@ flowchart LR
 ```
 
 - `AstExtractor` parses bytes into an `Ast` once.
-- `DangerousCallScanner` ([`ast.rs`](../../crates/exfil-scan/src/ast.rs)) flags
+- `DangerousCallScanner` ([`ast.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-scan/src/ast.rs)) flags
   calls to dangerous sinks.
 - `TaintScanner` (the [next page](./taint.md)) follows untrusted input into those
   sinks, reusing the same parsed AST.
@@ -214,7 +214,7 @@ scanners are added).
 
 `parse()` sets the grammar, parses, and walks the tree depth-first, collecting
 three kinds of fact into an `Ast` (the type lives in `exfil-task`,
-[`task/src/lib.rs`](../../crates/exfil-task/src/lib.rs)):
+[`task/src/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-task/src/lib.rs)):
 
 - symbols: every call site and function definition (`Symbol { kind, name, line }`).
 - calls: call sites with argument facts, for taint (`Call`).
@@ -265,7 +265,7 @@ let rhs = node.child_by_field_name("right")
 ```
 
 That fallback is why C# taint works. The `csharp_taint_from_console_readline`
-test (tests module in [`ast.rs`](../../crates/exfil-scan/src/ast.rs)) covers
+test (tests module in [`ast.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-scan/src/ast.rs)) covers
 `var c = Console.ReadLine(); Process.Start(c);`.
 
 ---
@@ -361,14 +361,14 @@ edge, which you can then follow with the store's
 ## 8. Adding a 13th language
 
 1. Add the grammar crate to
-   [`exfil-scan/Cargo.toml`](../../crates/exfil-scan/Cargo.toml).
+   [`exfil-scan/Cargo.toml`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-scan/Cargo.toml).
 2. Add one `LangSpec` entry to `specs()`: extensions, grammar loader, and the
    node-kind/field names its calls, functions and assignments use. To find
    those, print `tree.root_node().to_sexp()` on a sample. That's how Bash, Lua
    and PowerShell were mapped.
 3. If it has language-specific sinks, add them to `sink_for`.
 4. Add it to the `[plugins.ast].languages` list in
-   [`config.toml`](../../crates/exfil-config/config.toml).
+   [`config.toml`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-config/config.toml).
 5. Write a test. `every_grammar_loads` covers the ABI check for free.
 
 No changes to the walk, the engine, or the store.

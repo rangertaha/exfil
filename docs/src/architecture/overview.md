@@ -26,7 +26,7 @@ Splitting it into 12 crates gets you three things:
 3. Clear seams for plugins. Each analysis capability (regex, AST, YARA...) sits
    behind a trait in one crate, so adding one is a local change.
 
-The workspace root [`Cargo.toml`](../../Cargo.toml) sets shared lints that every
+The workspace root [`Cargo.toml`](https://github.com/rangertaha/exfil/blob/main/Cargo.toml) sets shared lints that every
 crate opts into:
 
 ```toml
@@ -197,7 +197,7 @@ at the top and depends on everything.
 ## 4. The foundation vocabulary (`exfil-core`)
 
 Every layer uses these types, so learn them first. They're in
-[`exfil-core/src/lib.rs`](../../crates/exfil-core/src/lib.rs):
+[`exfil-core/src/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-core/src/lib.rs):
 
 | Type | File | What it is |
 |------|-----------|------------|
@@ -218,7 +218,7 @@ Two choices in these types show up everywhere:
   different time representations.
 
 `exfil-core` also holds the only OS-specific code, in
-[`platform.rs`](../../crates/exfil-core/src/platform.rs). `ownership()` has three
+[`platform.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-core/src/platform.rs). `ownership()` has three
 definitions (Unix, Windows and a fallback) and the compiler picks one per target
 with `#[cfg(unix)]` / `#[cfg(windows)]`. See
 [conditional compilation](./rust-primer.md#conditional-compilation).

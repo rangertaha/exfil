@@ -7,7 +7,7 @@ checks whether attacker-controlled data actually flows into that sink.
 `os.system("ls")` is fine, `os.system(user_input)` is a command-injection bug,
 and taint tracking tells them apart.
 
-Source: [`crates/exfil-scan/src/taint.rs`](../../crates/exfil-scan/src/taint.rs).
+Source: [`crates/exfil-scan/src/taint.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-scan/src/taint.rs).
 
 ---
 

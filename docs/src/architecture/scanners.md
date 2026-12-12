@@ -6,7 +6,7 @@ Besides the [AST](./ast.md) and [taint](./taint.md) scanners, `exfil-scan` has
 six more detection plugins. This page covers what each one finds, how, and the
 limits that keep hostile input from turning a scan into a denial of service.
 
-Source: [`crates/exfil-scan/src/`](../../crates/exfil-scan/src/):
+Source: [`crates/exfil-scan/src/`](https://github.com/rangertaha/exfil/tree/main/crates/exfil-scan/src):
 `lib.rs` (regex + wiring), `expand.rs`, `ioc.rs`, `supply.rs`, `clamav.rs`,
 `yara.rs`.
 
@@ -84,7 +84,7 @@ flowchart LR
   handle the same rule.
 
 The built-in secret rules (AWS keys, GitHub tokens, etc.) are in
-[`builtin.rs`](../../crates/exfil-scan/src/builtin.rs). `default_pipeline` scans
+[`builtin.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-scan/src/builtin.rs). `default_pipeline` scans
 with those.
 
 ---

@@ -5,7 +5,7 @@
 The engine, the scanners and the AST analysis are all plugins on this one
 mechanism, so it's the place to start.
 
-Source: [`crates/exfil-task/src/lib.rs`](../../crates/exfil-task/src/lib.rs)
+Source: [`crates/exfil-task/src/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-task/src/lib.rs)
 (no external dependencies beyond `exfil-core` and serde).
 
 ---
@@ -99,7 +99,7 @@ pub trait FileTask: Send + Sync {
   the pipeline on many threads at once, so this is required.
 
 The real plugins and their edges (from
-[`exfil-scan`](../../crates/exfil-scan/src/lib.rs)):
+[`exfil-scan`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-scan/src/lib.rs)):
 
 | Plugin | `needs()` | `provides()` | `applies()` to |
 |--------|-----------|--------------|----------------|

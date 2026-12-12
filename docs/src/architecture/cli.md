@@ -6,7 +6,7 @@
 arguments and wires the other crates together. This page maps the commands and
 then covers the progress gauge shown during a scan.
 
-Source: [`crates/exfil-cli/src/`](../../crates/exfil-cli/src/), `main.rs`
+Source: [`crates/exfil-cli/src/`](https://github.com/rangertaha/exfil/tree/main/crates/exfil-cli/src), `main.rs`
 (commands) and `progress.rs` (the gauge).
 
 ---
@@ -52,13 +52,13 @@ flowchart TD
 | `store export -o -f` | Snapshot the store (CBOR or JSON) | `cmd_export` |
 | `store gc` | Garbage-collect unreachable records | `cmd_gc` |
 | `store clean` | Delete the findings store (keeps downloaded datasets) | `cmd_clean` |
-| `mcp` | Serve exfil's whole tool surface over MCP/stdio for AI agents | [`main.rs`](../../crates/exfil-cli/src/main.rs) |
+| `mcp` | Serve exfil's whole tool surface over MCP/stdio for AI agents | [`main.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-cli/src/main.rs) |
 | `completions <shell>` | Print a shell completion script | `cmd_completions` |
 
 `main` is `#[tokio::main]` because the store and network code are async. The
 CLI doesn't put the scanners together itself (built-in rules, catalog datasets,
 ClamAV/YARA files). `build_pipeline` in
-[`engine/setup.rs`](../../crates/exfil-engine/src/setup.rs) does that, so the CLI
+[`engine/setup.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-engine/src/setup.rs) does that, so the CLI
 and the [MCP server](./integrations.md) build the same pipeline.
 
 ---

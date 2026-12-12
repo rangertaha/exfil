@@ -48,7 +48,7 @@ on what came before can tell them apart. That's the case for a Markov chain over
 a simple frequency table. It's also worth measuring, since a bag-of-components
 baseline is thirty lines and gets a lot of the way there.
 
-The tokenizer ([`model/tokens.rs`](../../crates/exfil-model/src/tokens.rs))
+The tokenizer ([`model/tokens.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-model/src/tokens.rs))
 lowercases each path component and replaces the filename with its extension:
 
 ```text
@@ -116,7 +116,7 @@ gets scanned.
 
 ## 4. Budgets {#budgets}
 
-`Budget` ([`engine/plan.rs`](../../crates/exfil-engine/src/plan.rs)) parses from
+`Budget` ([`engine/plan.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-engine/src/plan.rs)) parses from
 a suffixed string, so one flag covers every unit:
 
 | Input | Meaning | Reproducible? |
@@ -327,7 +327,7 @@ Before calibration, `secrets/x.env` scored a flat `1.0000`. Now it scores
 ## 10. Measuring it: `exfil model eval` {#eval}
 
 The claim is "at N% of the work you recover far more than N% of the findings".
-[`model/eval.rs`](../../crates/exfil-model/src/eval.rs) checks it, and is built
+[`model/eval.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-model/src/eval.rs) checks it, and is built
 to avoid three ways of fooling yourself:
 
 - Out of sample. Paths are split train/test by a deterministic hash of the path.

@@ -20,16 +20,16 @@ everything the CLI can do: scanning, reading the findings graph, managing the
 catalog, post-scan passes and store maintenance. An agent can scan a tree, query
 what it found, follow the graph and render a report.
 
-Source: [`crates/exfil-mcp/`](../../crates/exfil-mcp/).
+Source: [`crates/exfil-mcp/`](https://github.com/rangertaha/exfil/tree/main/crates/exfil-mcp).
 
 | Module | Role |
 |--------|------|
-| [`lib.rs`](../../crates/exfil-mcp/src/lib.rs) | The JSON-RPC protocol in both eras, and the server instructions |
-| [`tools.rs`](../../crates/exfil-mcp/src/tools.rs) | The tool catalog: input schemas, annotations, argument validation, dispatch |
-| [`output.rs`](../../crates/exfil-mcp/src/output.rs) | Every tool's typed result and the `outputSchema` generated from it; withholding |
-| [`error.rs`](../../crates/exfil-mcp/src/error.rs) | The typed tool error |
-| [`resources.rs`](../../crates/exfil-mcp/src/resources.rs) | Resources and prompts |
-| [`ops.rs`](../../crates/exfil-mcp/src/ops.rs) | What each tool actually runs |
+| [`lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-mcp/src/lib.rs) | The JSON-RPC protocol in both eras, and the server instructions |
+| [`tools.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-mcp/src/tools.rs) | The tool catalog: input schemas, annotations, argument validation, dispatch |
+| [`output.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-mcp/src/output.rs) | Every tool's typed result and the `outputSchema` generated from it; withholding |
+| [`error.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-mcp/src/error.rs) | The typed tool error |
+| [`resources.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-mcp/src/resources.rs) | Resources and prompts |
+| [`ops.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-mcp/src/ops.rs) | What each tool actually runs |
 
 ```mermaid
 sequenceDiagram
@@ -280,9 +280,9 @@ flowchart TD
 ```
 
 Store opening and pipeline building live in
-[`exfil_engine::setup`](../../crates/exfil-engine/src/setup.rs); scan-target
+[`exfil_engine::setup`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-engine/src/setup.rs); scan-target
 resolution lives in
-[`exfil_remote::target`](../../crates/exfil-remote/src/target.rs). Neither front
+[`exfil_remote::target`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-remote/src/target.rs). Neither front
 end owns them, so a scan run by an agent uses the same ruleset as one run from the
 shell.
 
@@ -303,15 +303,15 @@ flowchart TD
     ENGINE["engine::scan_remote<br/>(same scanners as a local scan)"] --> STORE["findings tagged with the source"]
 ```
 
-- `ProcessFs` ([`remote/proc.rs`](../../crates/exfil-remote/src/proc.rs)) lists the
+- `ProcessFs` ([`remote/proc.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-remote/src/proc.rs)) lists the
   local host's running processes and hands each one's name, exe path and command
   line to the scanners as bytes.
-- `TcpFs` ([`remote/tcp.rs`](../../crates/exfil-remote/src/tcp.rs)) connects to each
+- `TcpFs` ([`remote/tcp.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-remote/src/tcp.rs)) connects to each
   `host:port` target and reads back its banner; `netscan::expand_targets`
-  ([`remote/netscan.rs`](../../crates/exfil-remote/src/netscan.rs)) turns a host or
+  ([`remote/netscan.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-remote/src/netscan.rs)) turns a host or
   IPv4 CIDR plus a `--ports` spec (list, ranges, or `common`) into that target list.
-- `WebFs` / `webdriver::WebDriverFs` ([`remote/web.rs`](../../crates/exfil-remote/src/web.rs),
-  [`remote/webdriver.rs`](../../crates/exfil-remote/src/webdriver.rs)) crawl a seed
+- `WebFs` / `webdriver::WebDriverFs` ([`remote/web.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-remote/src/web.rs),
+  [`remote/webdriver.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-remote/src/webdriver.rs)) crawl a seed
   URL up to the `web` plugin's `max-pages`/`max-depth`. The WebDriver variant renders
   each page first, for JavaScript-heavy sites a plain HTTP fetch can't see.
 
@@ -328,7 +328,7 @@ filesystem.
 
 Reporters turn an `Analysis` (findings and store counts) into output. Each format
 is a `Reporter`, and `reporter_for(name)` picks one
-([`report/lib.rs`](../../crates/exfil-report/src/lib.rs)).
+([`report/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-report/src/lib.rs)).
 
 ```mermaid
 flowchart LR
@@ -347,7 +347,7 @@ flowchart LR
 | `junit` | CI gating | Each finding is a failing `<testcase>`; a clean scan is a passing suite |
 
 The JUnit reporter (`JunitReporter` in
-[`report/lib.rs`](../../crates/exfil-report/src/lib.rs)) is for CI. Jenkins,
+[`report/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-report/src/lib.rs)) is for CI. Jenkins,
 GitLab CI and GitHub Actions read JUnit XML, so `exfil report -f junit -o results.xml`
 fails the build on findings and shows each one as a failed test. XML
 metacharacters in rule names, messages and snippets are escaped, so a crafted

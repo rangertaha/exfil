@@ -10,9 +10,9 @@ walks the filesystem on many threads, reads and hashes each file once, runs the
 This page has a lot of diagrams. Read them first, then the text.
 
 Source:
-[`crates/exfil-engine/src/lib.rs`](../../crates/exfil-engine/src/lib.rs) (the
+[`crates/exfil-engine/src/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-engine/src/lib.rs) (the
 scan machinery) and
-[`crates/exfil-engine/src/run.rs`](../../crates/exfil-engine/src/run.rs) (the
+[`crates/exfil-engine/src/run.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-engine/src/run.rs) (the
 fetch → scan → report stages).
 
 ---
@@ -87,9 +87,9 @@ The three stages:
 
 | Stage | File | Does |
 |-------|-----------|------|
-| `FetchStage` | [`run.rs`](../../crates/exfil-engine/src/run.rs) | Refresh datasets/rules. A declared no-op for now. It's there so nothing else has to change when sources land. |
-| `ScanStage` | [`run.rs`](../../crates/exfil-engine/src/run.rs) | Calls `scan(root, pipeline, store, skip_dir, events)`. |
-| `ReportStage` | [`run.rs`](../../crates/exfil-engine/src/run.rs) | Reads findings with `gather_analysis`, picks a `reporter_for(format)`, renders into a shared sink. |
+| `FetchStage` | [`run.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-engine/src/run.rs) | Refresh datasets/rules. A declared no-op for now. It's there so nothing else has to change when sources land. |
+| `ScanStage` | [`run.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-engine/src/run.rs) | Calls `scan(root, pipeline, store, skip_dir, events)`. |
+| `ReportStage` | [`run.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-engine/src/run.rs) | Reads findings with `gather_analysis`, picks a `reporter_for(format)`, renders into a shared sink. |
 
 They share a `RunCtx`, which holds an `Arc<Store>` (a cheap-to-clone,
 thread-safe graph handle) and an optional progress event sender. The scan stage
@@ -279,7 +279,7 @@ It all comes down to `binary_safe`:
 
 - Binary content only reaches binary-safe tasks. A NUL byte in the first 8 KB
   (`BINARY_SNIFF_LEN`) marks a file as binary. It still gets a file record, and
-  [`FileTask::binary_safe`](../../crates/exfil-task/src/lib.rs) tasks still run
+  [`FileTask::binary_safe`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-task/src/lib.rs) tasks still run
   on the raw bytes through `run_file_binary_only`. Text-pattern tasks (regex,
   PII, IOC, AST, taint...) default to `binary_safe() == false` and are skipped,
   since they'd just match binary noise.
@@ -311,7 +311,7 @@ hashes match. If they didn't, rescans and `contained_in` links would break
 without any error.
 
 `scan_remote` applies the same rule with one difference:
-[`RemoteFs`](../../crates/exfil-engine/src/lib.rs) returns a whole `Vec<u8>`
+[`RemoteFs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-engine/src/lib.rs) returns a whole `Vec<u8>`
 with no stat to check the size first, so there the cap limits the scanning work
 but not the allocation. That loop runs one file at a time, so peak memory is one
 file, not one per thread.
@@ -325,7 +325,7 @@ own `FileResult`, scans it and recurses into nested containers (a zip inside a
 tar inside a zip). This works for any `Bytes → Files` task, not just
 `ArchiveExpander`. `SqliteExpander` (one virtual file per table of a `.db`) goes
 through the same path, `contained_in` edge and all. There's a test for it in
-[`lib.rs`](../../crates/exfil-engine/src/lib.rs), search for
+[`lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-engine/src/lib.rs), search for
 `scans_inside_sqlite_databases_and_links_container`.
 
 ```mermaid
