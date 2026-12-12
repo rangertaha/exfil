@@ -738,14 +738,37 @@ fn md_cell(s: &str) -> String {
 /// `path` as a URI reference for SARIF: every byte outside RFC 3986's
 /// unreserved set and the path separators is percent-encoded, so a space or
 /// `#` in a file name does not turn into a fragment or an invalid URI.
+///
+/// A URL (`https://…`) stays absolute, and a Windows drive path becomes a
+/// `file:///C:/…` URI; percent-encoding either one would make it relative.
 fn uri_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for b in path.bytes() {
+    if let Some((scheme, rest)) = path.split_once("://") {
+        if scheme.len() > 1
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+        {
+            return format!("{scheme}://{}", encode(rest, "/:@?=&%!$'()*+,;[]"));
+        }
+    }
+    let b = path.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/') {
+        return format!("file:///{}:{}", &path[..1], encode(&path[2..], ""));
+    }
+    encode(path, "")
+}
+
+/// `s` percent-encoded, keeping RFC 3986's unreserved bytes, `/`, and any
+/// byte in `keep`. A backslash becomes `/`.
+fn encode(s: &str, keep: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
                 out.push(b as char)
             }
             b'\\' => out.push('/'),
+            _ if b.is_ascii() && keep.as_bytes().contains(&b) => out.push(b as char),
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -1305,6 +1328,20 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&render(&SarifReporter, &a)).unwrap();
         let loc = &v["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
         assert_eq!(loc["artifactLocation"]["uri"], "my%20dir/a%231%25.env");
+    }
+
+    #[test]
+    fn sarif_uris_keep_urls_and_drive_paths_absolute() {
+        assert_eq!(
+            uri_path("https://example.com/app.js?v=1"),
+            "https://example.com/app.js?v=1"
+        );
+        assert_eq!(
+            uri_path("https://example.com/a b.js"),
+            "https://example.com/a%20b.js"
+        );
+        assert_eq!(uri_path(r"C:\src\a.env"), "file:///C:/src/a.env");
+        assert_eq!(uri_path("/srv/a.env"), "/srv/a.env");
     }
 
     #[test]

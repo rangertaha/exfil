@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use exfil_core::Match;
 use exfil_report::{Suppressed, Suppression};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -54,18 +54,21 @@ pub fn apply(findings: Vec<Match>) -> (Vec<Match>, Vec<Suppressed>) {
 /// reports hide them. Findings outside `dir` are left out. Returns how many
 /// were written.
 pub fn write_baseline(dir: &Path, findings: &[Match]) -> Result<usize> {
-    // The store keeps paths the way the scan was given them, so try the
-    // directory as given, absolute and canonical.
-    let mut forms = vec![dir.to_path_buf()];
-    forms.extend(std::path::absolute(dir).ok());
-    forms.extend(std::fs::canonicalize(dir).ok());
+    // The store keeps paths the way the scan was given them (`src/a`,
+    // `./src/a`, `/abs/src/a`), so compare absolute forms of both.
+    let dirs = [folded(dir), std::fs::canonicalize(dir).ok()];
     let mut entries: Vec<serde_json::Value> = Vec::new();
     let mut seen = HashSet::new();
     for m in findings {
         let real = m.path.split('!').next().unwrap_or(&m.path);
-        let Some(rel) = forms
+        if is_remote(real) {
+            continue;
+        }
+        let paths = [folded(Path::new(real)), std::fs::canonicalize(real).ok()];
+        let Some(rel) = dirs
             .iter()
-            .find_map(|d| relative(Path::new(real), d))
+            .flatten()
+            .find_map(|d| paths.iter().flatten().find_map(|p| relative(p, d)))
             .map(|r| format!("{r}{}", &m.path[real.len()..]))
         else {
             continue;
@@ -83,6 +86,14 @@ pub fn write_baseline(dir: &Path, findings: &[Match]) -> Result<usize> {
         (a["path"].as_str(), a["rule"].as_str()).cmp(&(b["path"].as_str(), b["rule"].as_str()))
     });
     let n = entries.len();
+    if n == 0 && !findings.is_empty() {
+        // Don't replace a triaged baseline with an empty one.
+        bail!(
+            "none of the {} finding(s) are inside {}",
+            findings.len(),
+            dir.display()
+        );
+    }
     let doc = serde_json::json!({ "version": 1, "findings": entries });
     let path = dir.join(BASELINE_FILE);
     std::fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n")
@@ -108,14 +119,24 @@ impl Suppressor {
         }
         // A virtual path (`dist.zip!app/.env`) is looked up by the file it
         // was expanded from.
-        let real = Path::new(m.path.split('!').next().unwrap_or(&m.path));
+        let real = m.path.split('!').next().unwrap_or(&m.path);
+        // A URL or image path isn't on this disk; the ignore files and
+        // baselines around the current directory say nothing about it.
+        if is_remote(real) {
+            return None;
+        }
+        let real = folded(Path::new(real))?;
+        let virtual_tail = &m.path[m.path.split('!').next().unwrap_or(&m.path).len()..];
         for dir in real.ancestors().skip(1) {
-            if let Some(s) = self.ignore_in(dir, m) {
-                return Some(s);
+            match self.ignore_in(dir, &real, m) {
+                Verdict::Ignored(s) => return Some(s),
+                // A `!pattern` in a nearer file wins over the ones above it.
+                Verdict::Kept => break,
+                Verdict::Unmatched => {}
             }
         }
         for dir in real.ancestors().skip(1) {
-            if let Some(s) = self.baseline_in(dir, m) {
+            if let Some(s) = self.baseline_in(dir, &real, virtual_tail, m) {
                 return Some(s);
             }
         }
@@ -155,40 +176,67 @@ impl Suppressor {
         None
     }
 
-    fn ignore_in(&mut self, dir: &Path, m: &Match) -> Option<Suppression> {
-        let file = self
+    fn ignore_in(&mut self, dir: &Path, real: &Path, m: &Match) -> Verdict {
+        let Some(file) = self
             .ignores
             .entry(dir.to_path_buf())
             .or_insert_with(|| IgnoreFile::load(dir))
-            .as_ref()?;
-        let rel = relative(Path::new(&m.path), dir)?;
-        let rel = rel.split('!').next().unwrap_or(&rel);
-        let hit = |g: &Gitignore| {
-            let found = g.matched_path_or_any_parents(rel, false);
-            found
-                .is_ignore()
-                .then(|| found.inner().map(|g| g.original().to_string()))
+            .as_ref()
+        else {
+            return Verdict::Unmatched;
         };
-        let pattern = file
-            .by_rule
-            .get(&m.rule)
-            .and_then(hit)
-            .or_else(|| hit(&file.all))?
-            .unwrap_or_default();
-        Some(Suppression {
-            kind: "ignore-file".into(),
-            source: format!("{}: {pattern}", dir.join(IGNORE_FILE).display()),
-            justification: file.reasons.get(&pattern).cloned().unwrap_or_default(),
-        })
+        let Some(rel) = relative(real, dir) else {
+            return Verdict::Unmatched;
+        };
+        // The rule's own patterns first, so `rule !path` can keep a file a
+        // plain pattern hides.
+        let tables = [
+            file.by_rule.get(&m.rule).map(|g| (m.rule.as_str(), g)),
+            Some(("", &file.all)),
+        ];
+        for (rule, g) in tables.into_iter().flatten() {
+            let found = g.matched_path_or_any_parents(&rel, false);
+            if found.is_whitelist() {
+                return Verdict::Kept;
+            }
+            if found.is_ignore() {
+                let pattern = found
+                    .inner()
+                    .map(|g| g.original().to_string())
+                    .unwrap_or_default();
+                let reason = file
+                    .reasons
+                    .get(&(rule.to_string(), pattern.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                let shown = if rule.is_empty() {
+                    pattern
+                } else {
+                    format!("{rule} {pattern}")
+                };
+                return Verdict::Ignored(Suppression {
+                    kind: "ignore-file".into(),
+                    source: format!("{}: {shown}", dir.join(IGNORE_FILE).display()),
+                    justification: reason,
+                });
+            }
+        }
+        Verdict::Unmatched
     }
 
-    fn baseline_in(&mut self, dir: &Path, m: &Match) -> Option<Suppression> {
+    fn baseline_in(
+        &mut self,
+        dir: &Path,
+        real: &Path,
+        tail: &str,
+        m: &Match,
+    ) -> Option<Suppression> {
         let baseline = self
             .baselines
             .entry(dir.to_path_buf())
             .or_insert_with(|| Baseline::load(dir))
             .as_ref()?;
-        let rel = relative(Path::new(&m.path), dir)?;
+        let rel = format!("{}{tail}", relative(real, dir)?);
         baseline
             .fingerprints
             .contains(&fingerprint(&m.rule, &rel, m.snippet.as_str()))
@@ -200,14 +248,23 @@ impl Suppressor {
     }
 }
 
+/// What one `.exfilignore` says about a finding.
+enum Verdict {
+    Ignored(Suppression),
+    /// A `!pattern` keeps it, whatever files further up say.
+    Kept,
+    Unmatched,
+}
+
 /// A parsed `.exfilignore`.
 struct IgnoreFile {
     /// Patterns that hide every rule.
     all: Gitignore,
     /// Patterns that hide one rule.
     by_rule: HashMap<String, Gitignore>,
-    /// Reason per pattern line, from the comments right above it.
-    reasons: HashMap<String, String>,
+    /// Reason per rule (empty for every rule) and pattern, from the comments
+    /// right above it.
+    reasons: HashMap<(String, String), String>,
 }
 
 impl IgnoreFile {
@@ -227,20 +284,23 @@ impl IgnoreFile {
                 comment.push(c.trim());
                 continue;
             }
-            // `rule pattern`: a rule name never contains a slash or a glob.
-            let (builder, pattern) = match line.split_once(char::is_whitespace) {
-                Some((rule, pattern)) if !rule.contains(['/', '*', '?', '[', '!']) => (
+            // `rule pattern`: a rule id is lowercase letters, digits and
+            // dashes, so `old notes.txt` stays one pattern with a space.
+            let (rule, builder, pattern) = match line.split_once(char::is_whitespace) {
+                Some((rule, pattern)) if is_rule_id(rule) => (
+                    rule,
                     by_rule
                         .entry(rule.to_string())
                         .or_insert_with(|| GitignoreBuilder::new(dir)),
                     pattern.trim(),
                 ),
-                _ => (&mut all, line),
+                _ => ("", &mut all, line),
             };
             // A bad pattern is skipped, like git does.
             if builder.add_line(None, pattern).is_ok() && !comment.is_empty() {
-                reasons.insert(pattern.to_string(), comment.join(" "));
+                reasons.insert((rule.to_string(), pattern.to_string()), comment.join(" "));
             }
+            comment.clear();
         }
         Some(Self {
             all: all.build().ok()?,
@@ -281,8 +341,9 @@ impl Baseline {
 /// The rules and reason in an `exfil:ignore` comment on `line`, or `None`
 /// when it has none. No rules means every rule.
 fn parse_inline(line: &str) -> Option<(Vec<String>, String)> {
-    let rest = &line[line.find(INLINE_MARKER)? + INLINE_MARKER.len()..];
-    let (rules, rest) = match rest.strip_prefix('[') {
+    let at = marker_at(line)?;
+    let rest = &line[at + INLINE_MARKER.len()..];
+    let (rules, rest) = match rest.trim_start().strip_prefix('[') {
         Some(r) => {
             let end = r.find(']')?;
             let rules = r[..end]
@@ -304,9 +365,19 @@ fn parse_inline(line: &str) -> Option<(Vec<String>, String)> {
     Some((rules, reason.to_string()))
 }
 
+/// Where the marker starts on `line`, as a whole word: `exfil:ignored`
+/// isn't one.
+fn marker_at(line: &str) -> Option<usize> {
+    line.match_indices(INLINE_MARKER)
+        .map(|(i, _)| i)
+        .find(|&i| {
+            !line[i + INLINE_MARKER.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        })
+}
+
 /// Whether nothing but comment leaders comes before the marker on `line`.
 fn comment_only(line: &str) -> bool {
-    line.find(INLINE_MARKER).is_some_and(|i| {
+    marker_at(line).is_some_and(|i| {
         line[..i]
             .trim_matches(|c: char| c.is_whitespace() || "#/*-<!;%'".contains(c))
             .is_empty()
@@ -325,6 +396,42 @@ fn read_lines(path: &Path) -> Option<Vec<String>> {
             .map(String::from)
             .collect(),
     )
+}
+
+/// Whether `path` names something that isn't a local file: a URL or an
+/// `image://` reference.
+fn is_remote(path: &str) -> bool {
+    path.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.len() > 1
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+    })
+}
+
+/// A rule id as exfil writes them (`aws-access-key-id`, `yara:Name`): letters,
+/// digits and `-_:.`, with at least one `-`, `_` or `:`.
+fn is_rule_id(s: &str) -> bool {
+    s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_:.".contains(c))
+        && s.contains(['-', '_', ':'])
+}
+
+/// `path` made absolute against the current directory, with `.` and `..`
+/// folded away but links left alone.
+fn folded(path: &Path) -> Option<PathBuf> {
+    let abs = std::path::absolute(path).ok()?;
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
 }
 
 /// `path` relative to `dir` with `/` separators, or `None` if it isn't
@@ -477,5 +584,107 @@ mod tests {
             Some((vec![], String::new()))
         );
         assert_eq!(parse_inline("nothing here"), None);
+        assert_eq!(
+            parse_inline("# exfil:ignore [aws-key] fixture"),
+            Some((vec!["aws-key".into()], "fixture".into()))
+        );
+        // Not the marker, so not a suppression of every rule.
+        assert_eq!(parse_inline("# exfil:ignored"), None);
+        assert_eq!(parse_inline("# exfil:ignore_list"), None);
+    }
+
+    #[test]
+    fn a_nearer_negation_wins() {
+        let t = tree();
+        std::fs::create_dir_all(t.path().join("sub")).unwrap();
+        std::fs::write(t.path().join(IGNORE_FILE), "*.env\n").unwrap();
+        std::fs::write(t.path().join("sub").join(IGNORE_FILE), "!real.env\n").unwrap();
+        let (kept, hidden) = apply(vec![
+            hit(&t.path().join("sub/real.env"), "aws-key", 1, "x"),
+            hit(&t.path().join("sub/other.env"), "aws-key", 1, "x"),
+        ]);
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].path.ends_with("real.env"));
+        assert_eq!(hidden.len(), 1);
+    }
+
+    #[test]
+    fn a_rule_negation_keeps_what_a_plain_pattern_hides() {
+        let t = tree();
+        std::fs::write(t.path().join(IGNORE_FILE), "*.env\naws-key !prod.env\n").unwrap();
+        let (kept, _) = apply(vec![
+            hit(&t.path().join("prod.env"), "aws-key", 1, "x"),
+            hit(&t.path().join("prod.env"), "gh-token", 1, "x"),
+        ]);
+        let kept: Vec<_> = kept.iter().map(|m| m.rule.as_str()).collect();
+        assert_eq!(kept, ["aws-key"]);
+    }
+
+    #[test]
+    fn patterns_keep_spaces_and_their_own_reasons() {
+        let t = tree();
+        std::fs::write(
+            t.path().join(IGNORE_FILE),
+            "# old drafts\nold notes.txt\nlater.txt\n\n# docs only\nhttp-url *.md\n# vendored\n*.md\n",
+        )
+        .unwrap();
+        let (kept, hidden) = apply(vec![
+            hit(&t.path().join("old notes.txt"), "aws-key", 1, "x"),
+            hit(&t.path().join("later.txt"), "aws-key", 1, "x"),
+            hit(&t.path().join("a.md"), "http-url", 1, "x"),
+            hit(&t.path().join("a.md"), "aws-key", 1, "x"),
+        ]);
+        assert!(kept.is_empty(), "{kept:?}");
+        let reasons: Vec<_> = hidden
+            .iter()
+            .map(|h| h.suppression.justification.as_str())
+            .collect();
+        // `later.txt` has no comment of its own.
+        assert_eq!(reasons, ["old drafts", "", "docs only", "vendored"]);
+    }
+
+    #[test]
+    fn a_baseline_matches_however_the_path_was_spelled() {
+        let t = tree();
+        std::fs::create_dir_all(t.path().join("src")).unwrap();
+        let f = t.path().join("src/../src/./a.env");
+        let found = hit(&f, "aws-key", 1, "AKIA…");
+        assert_eq!(
+            write_baseline(t.path(), std::slice::from_ref(&found)).unwrap(),
+            1
+        );
+        let plain = hit(&t.path().join("src/a.env"), "aws-key", 1, "AKIA…");
+        let (kept, _) = apply(vec![plain]);
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn a_baseline_with_nothing_inside_is_not_written() {
+        let t = tree();
+        let other = tree();
+        std::fs::write(t.path().join(BASELINE_FILE), "kept\n").unwrap();
+        let outside = hit(&other.path().join("a.env"), "aws-key", 1, "x");
+        assert!(write_baseline(t.path(), &[outside]).is_err());
+        assert_eq!(
+            std::fs::read_to_string(t.path().join(BASELINE_FILE)).unwrap(),
+            "kept\n"
+        );
+    }
+
+    #[test]
+    fn remote_findings_skip_local_suppressions() {
+        assert!(is_remote("https://example.com/app.js"));
+        assert!(is_remote("image://alpine:3.19!etc/passwd"));
+        assert!(!is_remote("src/app.js"));
+        assert!(!is_remote("C:\\src\\app.js"));
+        let mut s = Suppressor::default();
+        assert!(s
+            .check(&hit(
+                Path::new("https://example.com/app.js"),
+                "aws-key",
+                1,
+                "x"
+            ))
+            .is_none());
     }
 }

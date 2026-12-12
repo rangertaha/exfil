@@ -32,8 +32,12 @@ images can't carry one, so use `.exfilignore` for those.
 
 A `.exfilignore` file hides findings in the files it matches. exfil uses the
 closest one in or above the file's directory. Patterns follow `.gitignore`
-rules. To hide only one rule, put the rule name before the pattern. Comment
-lines right above a pattern are its reason.
+rules. To hide only one rule, put the rule name before the pattern. Rule
+names always have a dash, underscore or colon, so a pattern with a space in
+it (`old notes.txt`) still reads as one pattern. Comment lines right above a
+pattern are its reason. A `!pattern` keeps a file, and the closest file
+decides, so a `!` in a subdirectory's `.exfilignore` wins over a pattern
+further up.
 
 ```
 # test fixtures hold fake keys
