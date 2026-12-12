@@ -66,11 +66,14 @@
 - **Binary-signature scanning**: YARA and ClamAV still match raw binary
   content. The text scanners (regex, PII, IOC) skip binary files, since
   matching noise as text only gives garbage findings.
-- **Photo metadata (EXIF)**: JPEG, TIFF, HEIC, PNG, WebP and DNG photos are
-  read for metadata people share without meaning to: GPS coordinates
-  (`exif-gps-location`, shown only to about 11 km), the camera owner or
-  photographer (`exif-camera-owner`), and camera or lens serial numbers
-  (`exif-device-serial`). Names and serials are masked.
+- **Photo and document metadata (EXIF, XMP)**: JPEG, TIFF, HEIC, PNG, WebP,
+  DNG, GIF, PSD, SVG and PDF files are read for metadata people share without
+  meaning to: GPS coordinates (`exif-gps-location`, shown only to about
+  11 km), the camera owner, photographer or author (`exif-camera-owner`), and
+  camera or lens serial numbers (`exif-device-serial`). From XMP, also the
+  software it was made with (`xmp-editing-software`) and the document ID
+  that links an edited copy to its original (`xmp-document-id`). Names,
+  serials and IDs are masked.
 - **Misconfigurations (Rego)**: Dockerfiles (`Dockerfile`, `Containerfile`,
   `*.dockerfile`) and Kubernetes manifests (each YAML document with an
   `apiVersion` and `kind`) are checked by Rego policies, run in-process with

@@ -10,6 +10,9 @@ and this project adheres to
 
 ### Added
 
+- Photo and document metadata now reads XMP too, in images and PDFs: author
+  names, GPS, serials, and two new info-level rules for the editing software
+  (`xmp-editing-software`) and document IDs (`xmp-document-id`).
 - Dart and Flutter (`pubspec.lock`) and Erlang/Elixir (`mix.lock`) are
   matched against OSV's Pub and Hex advisories. `osv://all` now downloads
   both. Packages from a private pub host or Hex organization are skipped.
