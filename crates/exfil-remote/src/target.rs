@@ -67,9 +67,60 @@ pub enum ImageSource {
     /// An OCI image layout or `docker save` archive (`oci://`,
     /// `docker-archive://`), as a directory or a tar.
     File(PathBuf),
-    /// An image in the local Docker, read with `docker image save`
-    /// (`docker-daemon://`).
-    Docker(String),
+    /// An image in a local image store, exported with its own tool:
+    /// `docker-daemon://`, `podman://` or `containerd://`.
+    Store(Engine, String),
+}
+
+/// A local container engine whose images can be exported to a tar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    /// `docker image save`.
+    Docker,
+    /// `podman image save --format oci-archive`.
+    Podman,
+    /// `ctr images export`, in the `k8s.io` namespace unless the name says
+    /// another (`containerd://default/app:1`).
+    Containerd,
+}
+
+impl Engine {
+    /// What it's called in messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            Engine::Docker => "Docker",
+            Engine::Podman => "Podman",
+            Engine::Containerd => "containerd",
+        }
+    }
+
+    /// The command that writes image `name` to `out`.
+    fn export(self, name: &str, out: &Path) -> std::process::Command {
+        let mut c;
+        match self {
+            Engine::Docker => {
+                c = std::process::Command::new("docker");
+                c.args(["image", "save", "-o"]).arg(out).arg(name);
+            }
+            Engine::Podman => {
+                c = std::process::Command::new("podman");
+                c.args(["image", "save", "--format", "oci-archive", "-o"])
+                    .arg(out)
+                    .arg(name);
+            }
+            Engine::Containerd => {
+                // `ns/ref` picks a namespace; Kubernetes keeps its images in
+                // `k8s.io`.
+                let (ns, image) = match name.split_once('/') {
+                    Some((ns, rest)) if !ns.contains(['.', ':']) && !rest.is_empty() => (ns, rest),
+                    _ => ("k8s.io", name),
+                };
+                c = std::process::Command::new("ctr");
+                c.args(["-n", ns, "images", "export"]).arg(out).arg(image);
+            }
+        }
+        c
+    }
 }
 
 /// How a web crawl fetches pages.
@@ -265,11 +316,21 @@ pub fn parse(spec: Option<&str>, opts: &Options) -> Result<Target> {
             });
         }
     }
-    if let Some(name) = spec.strip_prefix("docker-daemon://") {
-        return Ok(Target::SavedImage {
-            source: ImageSource::Docker(name.to_string()),
-            platform: opts.platform.clone(),
-        });
+    for (scheme, engine) in [
+        ("docker-daemon://", Engine::Docker),
+        ("podman://", Engine::Podman),
+        ("containerd://", Engine::Containerd),
+    ] {
+        if let Some(name) = spec.strip_prefix(scheme) {
+            anyhow::ensure!(
+                !name.is_empty() && !name.starts_with('-'),
+                "{spec}: no image name"
+            );
+            return Ok(Target::SavedImage {
+                source: ImageSource::Store(engine, name.to_string()),
+                platform: opts.platform.clone(),
+            });
+        }
     }
     if spec.starts_with("http://") || spec.starts_with("https://") {
         return Ok(Target::Web {
@@ -374,21 +435,22 @@ pub async fn open_image(
         }
         Target::SavedImage { source, platform } => {
             let platform = platform_of(platform)?;
-            // `docker image save` writes a tar we read like any other, then
+            // The engine's export writes a tar we read like any other, then
             // drop with the temp dir.
             let saved;
             let path = match source {
                 ImageSource::File(p) => p.clone(),
-                ImageSource::Docker(name) => {
+                ImageSource::Store(engine, name) => {
                     saved = tempfile::tempdir().context("create a temporary directory")?;
                     let out = saved.path().join(format!("{}.tar", safe_name(name)));
-                    let status = std::process::Command::new("docker")
-                        .args(["image", "save", "-o"])
-                        .arg(&out)
-                        .arg(name)
-                        .status()
-                        .context("run `docker image save` (is Docker installed?)")?;
-                    anyhow::ensure!(status.success(), "`docker image save {name}` failed");
+                    let status = engine.export(name, &out).status().with_context(|| {
+                        format!("export {name} from {} (is it installed?)", engine.name())
+                    })?;
+                    anyhow::ensure!(
+                        status.success(),
+                        "exporting {name} from {} failed",
+                        engine.name()
+                    );
                     out
                 }
             };
@@ -399,7 +461,7 @@ pub async fn open_image(
             .await
             .context("read the image")?
             .with_context(|| format!("read {}", path.display()))?;
-            if let ImageSource::Docker(name) = source {
+            if let ImageSource::Store(_, name) = source {
                 pulled.local = Some(name.clone());
             }
             pulled
@@ -753,11 +815,40 @@ mod tests {
         assert_eq!(
             d,
             Target::SavedImage {
-                source: ImageSource::Docker("alpine:3.20".into()),
+                source: ImageSource::Store(Engine::Docker, "alpine:3.20".into()),
                 platform: None,
             }
         );
         assert!(d.check_allowed("x", Some(Mode::Passive)).is_ok());
+        assert_eq!(
+            parse(Some("podman://localhost/app:1"), &o).unwrap(),
+            Target::SavedImage {
+                source: ImageSource::Store(Engine::Podman, "localhost/app:1".into()),
+                platform: None,
+            }
+        );
+        assert!(parse(Some("containerd://"), &o).is_err());
+        let ctr = |name: &str| {
+            let c = Engine::Containerd.export(name, Path::new("o.tar"));
+            c.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ctr("nginx:1"),
+            ["-n", "k8s.io", "images", "export", "o.tar", "nginx:1"]
+        );
+        assert_eq!(
+            ctr("default/docker.io/library/app:1"),
+            [
+                "-n",
+                "default",
+                "images",
+                "export",
+                "o.tar",
+                "docker.io/library/app:1"
+            ]
+        );
         assert_eq!(safe_name("ghcr.io/o/a:1"), "ghcr.io_o_a_1");
     }
 

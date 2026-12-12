@@ -112,7 +112,8 @@ and this project adheres to
   is one.
 - `exfil scan oci://PATH` and `docker-archive://PATH` scan an image saved
   to disk (an OCI layout or a `docker save` archive, as a directory or a
-  tar), and `docker-daemon://NAME` scans one from the local Docker. They're
+  tar), and `docker-daemon://NAME`, `podman://NAME` and `containerd://NAME`
+  scan one from a local image store. They're
   passive and read layers into the same cache as `image://`.
 
 ### Changed

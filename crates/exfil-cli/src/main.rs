@@ -395,7 +395,7 @@ enum Command {
     Sbom {
         /// A directory (default: the current one), or an image:
         /// `image://REF`, `oci://PATH`, `docker-archive://PATH` or
-        /// `docker-daemon://NAME`.
+        /// `docker-daemon://NAME`, `podman://NAME` or `containerd://NAME`.
         target: Option<String>,
         /// The platform (`os/arch[/variant]`) to take from a multi-platform
         /// image.
@@ -1278,9 +1278,9 @@ fn announce(target: &Target, swept: bool) {
             p.display(p.version.as_deref().unwrap_or("latest"))
         ),
         Target::SavedImage {
-            source: target::ImageSource::Docker(name),
+            source: target::ImageSource::Store(engine, name),
             ..
-        } => eprintln!("saving {name} from Docker\u{2026}"),
+        } => eprintln!("exporting {name} from {}\u{2026}", engine.name()),
         _ => {}
     }
 }

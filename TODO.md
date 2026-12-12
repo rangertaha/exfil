@@ -69,7 +69,7 @@ big into a GitHub issue.
 ## Targets
 
 - [x] Local Docker images, `docker save` and OCI layout tarballs
-- [ ] containerd and Podman image stores without going through `docker`
+- [x] containerd and Podman image stores
 - [ ] Windows base image inventory
 - [ ] Remote Windows hosts over WinRM or SMB
 - [x] Package targets: `npm://`, `pypi://`, `crates://`
