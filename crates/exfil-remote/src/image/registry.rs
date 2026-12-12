@@ -371,38 +371,45 @@ impl Client {
         if done.exists() {
             return Ok(done);
         }
-        let part = cache_dir.join(format!("{hexpart}.part"));
+        // Each pull writes its own temp files, removed on drop, so pulls of
+        // the same image never write into each other's. The finished tar is
+        // renamed into place; two pulls racing there both rename the same
+        // verified bytes.
+        let temp = |what: &str| {
+            tempfile::Builder::new()
+                .prefix(&format!("{hexpart}."))
+                .suffix(".part")
+                .tempfile_in(cache_dir)
+                .with_context(|| format!("create {what} in {}", cache_dir.display()))
+        };
+        let mut part = temp("layer download")?;
         let url = format!("{}/blobs/{digest}", self.base);
         let mut resp = self.get(&url, None).await?;
         let mut hasher = Sha256::new();
-        {
-            let mut f = std::fs::File::create(&part)
-                .with_context(|| format!("create {}", part.display()))?;
-            let mut got: u64 = 0;
-            while let Some(chunk) = resp.chunk().await.context("download layer")? {
-                got += chunk.len() as u64;
-                if got > declared {
-                    drop(f);
-                    let _ = std::fs::remove_file(&part);
-                    bail!("layer {digest} is larger than the manifest says ({declared} bytes)");
-                }
-                hasher.update(&chunk);
-                f.write_all(&chunk).context("write layer")?;
+        let mut got: u64 = 0;
+        while let Some(chunk) = resp.chunk().await.context("download layer")? {
+            got += chunk.len() as u64;
+            if got > declared {
+                bail!("layer {digest} is larger than the manifest says ({declared} bytes)");
             }
+            hasher.update(&chunk);
+            part.write_all(&chunk).context("write layer")?;
         }
+        part.flush().context("write layer")?;
         let got = format!("sha256:{}", hex::encode(hasher.finalize()));
         if got != digest {
-            let _ = std::fs::remove_file(&part);
             bail!("digest mismatch for layer: expected {digest}, got {got}");
         }
-        let tmp = cache_dir.join(format!("{hexpart}.tar.part"));
-        let result = decompress(&part, &tmp, budget);
-        let _ = std::fs::remove_file(&part);
-        if let Err(e) = result {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+        let tar = temp("layer tar")?;
+        decompress(part.path(), tar.path(), budget)?;
+        drop(part);
+        if let Err(e) = tar.persist(&done) {
+            // Windows won't replace a file another pull has open; that pull
+            // stored the same verified layer.
+            if !done.exists() {
+                return Err(e.error).context("store layer");
+            }
         }
-        std::fs::rename(&tmp, &done).context("store layer")?;
         Ok(done)
     }
 }
@@ -574,6 +581,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reg.blob_requests.load(Ordering::SeqCst), before);
+    }
+
+    /// Pulls of one image into one cache, at the same time, each get whole
+    /// layers: no pull writes into another's temp file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_pulls_share_a_cache_safely() {
+        let big: Vec<u8> = (0..4u32 << 20).map(|i| (i * 7 % 251) as u8).collect();
+        let reg = Registry::start(opts(vec![Image {
+            os: "linux",
+            arch: "amd64",
+            layers: vec![Layer::gz(&[("data.bin", &big)])],
+            history: vec![],
+        }]));
+        let cache = tempfile::tempdir().unwrap();
+        let r = reference(&reg);
+        let pulls = (0..16).map(|_| {
+            let r = r.clone();
+            let dir = cache.path().to_path_buf();
+            tokio::spawn(async move { pull(&r, &amd64(), &dir, 1 << 30).await })
+        });
+        for p in futures::future::join_all(pulls).await {
+            let p = p.unwrap().unwrap();
+            let mut a = tar::Archive::new(std::fs::File::open(&p.layers[0]).unwrap());
+            let mut e = a.entries().unwrap().next().unwrap().unwrap();
+            let mut got = Vec::new();
+            std::io::Read::read_to_end(&mut e, &mut got).unwrap();
+            assert!(got == big, "layer came back damaged");
+        }
+        let left: Vec<_> = std::fs::read_dir(cache.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.ends_with(".tar"))
+            .collect();
+        assert!(left.is_empty(), "temp files left behind: {left:?}");
     }
 
     #[tokio::test]
