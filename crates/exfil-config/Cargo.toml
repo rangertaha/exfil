@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 serde = { workspace = true }
 anyhow = { workspace = true }
-toml = "0.8"
+toml = "1.2"
 dirs = "5"
 # Root detection. Not `is-root`: it pulls in `users`, which is unmaintained
 # and has RUSTSEC advisories.

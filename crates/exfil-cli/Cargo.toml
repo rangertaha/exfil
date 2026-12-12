@@ -21,7 +21,7 @@ exfil-engine = { workspace = true }
 exfil-mcp = { workspace = true }
 exfil-model = { workspace = true }
 serde_json = { workspace = true }
-toml = "0.8"
+toml = "1.2"
 anyhow = { workspace = true }
 tokio = { workspace = true }
 # `wrap_help` wraps help text to the terminal; with `max_term_width` below it

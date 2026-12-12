@@ -10,7 +10,7 @@ exfil-task = { workspace = true }
 anyhow = { workspace = true }
 regex = "1"
 serde_json = { workspace = true }
-toml = "0.8"
+toml = "1.2"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tar = "0.4"
 flate2 = "1"
