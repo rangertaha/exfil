@@ -887,7 +887,7 @@ pub async fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, Tool
             data(ops::check_whois(ctx, days).await)
         }
         "gc" => data(ops::gc(ctx).await),
-        "clean" => data(ops::clean(ctx)),
+        "clean" => data(ops::clean(ctx).await),
         other => Err(ToolError::new(
             ErrorKind::Failed,
             format!("tool {other:?} has no implementation"),

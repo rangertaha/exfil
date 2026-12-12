@@ -644,7 +644,7 @@ async fn main() -> Result<()> {
         Command::Store { action } => match action {
             StoreCmd::Export { out, format } => cmd_export(&store_dir, cfg, out, &format).await?,
             StoreCmd::Gc => cmd_gc(&store_dir, cfg).await?,
-            StoreCmd::Clean { yes } => cmd_clean(&store_dir, yes)?,
+            StoreCmd::Clean { yes } => cmd_clean(&store_dir, yes).await?,
         },
         Command::Train {
             model,
@@ -2057,7 +2057,7 @@ fn cmd_completions(shell: Shell) {
 /// Remove the local findings store. Downloaded datasets live in the user config
 /// dir and are untouched. On an interactive terminal this asks first (unless
 /// `--yes`); when piped/redirected it proceeds, so scripts are unaffected.
-fn cmd_clean(store_dir: &std::path::Path, yes: bool) -> Result<()> {
+async fn cmd_clean(store_dir: &std::path::Path, yes: bool) -> Result<()> {
     if !store_dir.exists() {
         println!("no store at {}", store_dir.display());
         return Ok(());
@@ -2066,7 +2066,7 @@ fn cmd_clean(store_dir: &std::path::Path, yes: bool) -> Result<()> {
         println!("aborted");
         return Ok(());
     }
-    exfil_store::Store::release(store_dir);
+    exfil_store::Store::release(store_dir).await;
     std::fs::remove_dir_all(store_dir)
         .with_context(|| format!("remove store {}", store_dir.display()))?;
     println!("removed store {}", store_dir.display());

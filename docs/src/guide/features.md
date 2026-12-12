@@ -4,7 +4,8 @@
   threads; every file is read once, blake3-hashed, and offered to each scanner.
 - **Graph storage with provenance** — findings are records linked by real
   graph edges (`finding → in_file → file`, `scan → includes → file`), addressed
-  by a blake3 hash of path and content, queryable with SurrealQL.
+  by a blake3 hash of path and content, in a SQLite database you can open
+  with any SQLite tool.
 - **Known-vulnerability matching (SCA)** — lockfiles for npm
   (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`), Python (`poetry.lock`,
   `uv.lock`, `Pipfile.lock`, pinned `requirements*.txt`), Rust (`Cargo.lock`),

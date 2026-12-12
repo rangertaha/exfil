@@ -50,22 +50,13 @@ pub struct Config {
     pub path: PathBuf,
 }
 
-/// `[database]` connection settings. The `endpoint` selects the SurrealDB
-/// engine: embedded on-disk (`surrealkv://<path>`), in-memory (`mem://`), or a
-/// remote server / cluster (`ws://`, `wss://`, `http://`, `https://`). An empty
-/// endpoint keeps the built-in embedded default (findings under `--store`,
-/// catalog in the data dir). `username`/`password` sign in to a remote server.
+/// `[database]`: `endpoint` is `sqlite://<dir>` or `mem://`. Empty means the
+/// default (findings under `--store`, catalog in the data dir).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Database {
-    /// Connection endpoint; empty for the embedded default.
+    /// Where the databases live.
     #[serde(default)]
     pub endpoint: String,
-    /// Root username for a remote server (empty = no sign-in).
-    #[serde(default)]
-    pub username: String,
-    /// Root password for a remote server.
-    #[serde(default)]
-    pub password: String,
 }
 
 /// `[datasets]`: where `exfil init` and `dataset update` fetch exfil's
@@ -166,7 +157,7 @@ pub fn default_path() -> Result<PathBuf> {
 }
 
 /// The datasets/rules catalog directory: the downloaded rules, sitting
-/// alongside their SurrealDB catalog files. `$EXFIL_CATALOG_DIR` overrides
+/// alongside the catalog database (`catalog.db`). `$EXFIL_CATALOG_DIR` overrides
 /// the default location in the user data dir (e.g. `~/.local/share/exfil/
 /// catalog` on Linux; same as the config dir on macOS/Windows, which don't
 /// distinguish the two), or `/var/lib/exfil/catalog`

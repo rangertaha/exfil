@@ -188,7 +188,7 @@ flowchart LR
     end
     subgraph AW["Async world — tokio"]
         C["scan() task<br/>drains rx, awaits DB writes"]:::as
-        DB[(Store<br/>SurrealDB)]:::as
+        DB[(Store<br/>SQLite)]:::as
     end
 
     T1 & T2 & T3 & TN -->|"tx.send"| Q
@@ -202,7 +202,7 @@ flowchart LR
 - **The walk is thread-based.** The [`ignore`](https://docs.rs/ignore) crate
   spins up OS threads that each visit directory entries and read/hash/scan files.
   CPU-bound file work belongs on threads.
-- **The database is async.** SurrealDB writes are `.await`ed by the single
+- **The database is async.** Store writes (SeaORM over SQLite) are `.await`ed by the single
   `scan()` task after workers produce results. I/O-bound DB work belongs on the
   async runtime.
 - **They meet at an `mpsc` channel** ([`lib.rs:15`](../../crates/exfil-engine/src/lib.rs#L15)):

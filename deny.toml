@@ -6,9 +6,8 @@
 all-features = true
 # Check the dependency graph exfil actually ships: the release targets in
 # .github/workflows/release.yml. Without this cargo-deny also counts crates only
-# built for other platforms, e.g. surrealdb's WebAssembly-only JWT backend
-# (jsonwebtoken's `rust_crypto` -> rsa 0.9, crypto-bigint 0.5,
-# curve25519-dalek 4), which no exfil binary compiles.
+# built for other platforms (e.g. WebAssembly-only backends), which no exfil
+# binary compiles.
 targets = [
   "x86_64-unknown-linux-gnu",
   "aarch64-unknown-linux-gnu",
@@ -55,76 +54,6 @@ allow = [
   "Unlicense",
   # exfil's own crates.
   "GPL-3.0-or-later",
-]
-
-# SurrealDB is licensed under BUSL-1.1 (the Business Source License) — a
-# source-available, non-OSI license, not a FOSS license. SurrealDB 4 ships as
-# many sub-crates, all under that one license. It is allowed here ONLY for
-# those crates, as a tracked exception, while the GPL-3.0 compatibility question
-# is resolved.
-#
-# Detection scores just below the confidence threshold, so each crate's license
-# is asserted via `clarify`, pinned to the LICENSE file's hash. A surrealdb
-# upgrade that changes the license text therefore FAILS this gate on purpose:
-# re-read the new terms, then update the hash below.
-exceptions = [
-  { crate = "surrealdb", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-catalog", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-cbor", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-cnf", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-collections", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-common", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-core", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-datastore", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-engine-api", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-engine-local", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-expr", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-iam", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-idx", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-keyspace-macro", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-kvs", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-kvs-any", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-kvs-mem", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-kvs-surrealkv", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-observe", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-parse-common", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-parser-next", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-rpc", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-runtime", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-stored-derive", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-strand", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-types", allow = ["BUSL-1.1"] },
-  { crate = "surrealdb-types-derive", allow = ["BUSL-1.1"] },
-]
-
-clarify = [
-  { crate = "surrealdb", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-catalog", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-cbor", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-cnf", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-collections", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-common", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-core", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-datastore", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-engine-api", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-engine-local", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-expr", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-iam", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-idx", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-keyspace-macro", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-kvs", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-kvs-any", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-kvs-mem", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-kvs-surrealkv", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-observe", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-parse-common", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-parser-next", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-rpc", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-runtime", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-stored-derive", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-strand", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-types", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
-  { crate = "surrealdb-types-derive", expression = "BUSL-1.1", license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }] },
 ]
 
 [bans]

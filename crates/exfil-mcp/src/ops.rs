@@ -1164,7 +1164,7 @@ pub async fn gc(ctx: &Ctx) -> std::result::Result<GcResult, ToolError> {
 
 /// Delete the findings store directory. Destructive, and irreversible — the
 /// catalog (datasets, rules, CWE) lives elsewhere and is untouched.
-pub fn clean(ctx: &Ctx) -> std::result::Result<RemoveResult, ToolError> {
+pub async fn clean(ctx: &Ctx) -> std::result::Result<RemoveResult, ToolError> {
     let dir = ctx.store_dir.display();
     if !ctx.store_dir.exists() {
         return Ok(RemoveResult {
@@ -1173,7 +1173,7 @@ pub fn clean(ctx: &Ctx) -> std::result::Result<RemoveResult, ToolError> {
             message: format!("no store at {dir}"),
         });
     }
-    Store::release(&ctx.store_dir);
+    Store::release(&ctx.store_dir).await;
     std::fs::remove_dir_all(&ctx.store_dir).with_context(|| format!("remove store {dir}"))?;
     Ok(RemoveResult {
         changed: true,

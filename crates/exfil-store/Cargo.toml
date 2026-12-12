@@ -11,12 +11,14 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 blake3 = "1"
 tokio = { workspace = true }
-surrealdb = { version = "4", default-features = false, features = [
-    "kv-surrealkv", # embedded on-disk (the default)
-    "kv-mem",       # embedded in-memory (tests, ephemeral runs)
-    "protocol-ws",  # connect to a remote SurrealDB server / cluster over ws(s)
-    "protocol-http", # …or over http(s)
+# Shares libsqlite3-sys with rusqlite in exfil-scan; only one version can be
+# linked, so keep the two in step.
+sea-orm = { version = "2.0.4", default-features = false, features = [
+    "sqlx-sqlite",
+    "runtime-tokio",
+    "macros",
 ] }
+getrandom = "0.2"
 
 [lints]
 workspace = true

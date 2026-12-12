@@ -46,24 +46,17 @@ and this project adheres to
 
 ### Changed
 
-- **Breaking:** upgraded the embedded store to SurrealDB 4.1 (from 2.6).
-  SurrealDB 4 cannot read stores written by earlier exfil builds. Opening one
-  now explains this (rather than SurrealDB's misleading "manifest corruption"
-  message). The store is intact. Move it aside and let exfil re-create it:
-  rescan to rebuild a findings store, and run `exfil dataset update` to re-pull
-  the catalog. Datasets, feeds, plugin settings, and path models you added to
-  the old catalog must be added again.
-- **Breaking:** an embedded store can now be open in only one process at a
-  time, because SurrealDB 4 locks it exclusively. A second process that needs
-  the same store (for example a CLI command while an `exfil mcp` server holds
-  the catalog) now fails with a message naming the cause.
-- Queries use `type::record` (formerly `type::thing`). Results cross the store
-  boundary as JSON, so the domain types in `exfil-core` stay free of database
-  dependencies. Every embedded store opens on one process-wide runtime, so all
-  of a process's runtimes share a single connection to it.
-- SurrealDB's query spill files now live inside each on-disk store (`spill/`)
-  instead of a shared `$TMPDIR/surrealdb`.
 - The MCP tests no longer read or write the user's real catalog.
+- **Breaking:** the store now uses SQLite (through SeaORM) instead of
+  SurrealDB, whose Business Source License is not an open-source license.
+  Findings go in `findings.db` under the store directory and the catalog in
+  `catalog.db`. Stores from older versions are not read: rescan, and run
+  `exfil dataset update` to rebuild the catalog. Datasets, feeds, plugin
+  settings and path models you added yourself need adding again. Several
+  processes can share one store. `[database] endpoint` takes
+  `sqlite://<dir>` or `mem://`.
+- `rusqlite` is back on 0.43 so it shares one bundled SQLite (3.54.1) with
+  SeaORM.
 - Dependency updates: `base64` 0.23, `gethostname` 1.1, `inquire` 0.9,
   `jsonschema` 0.65, `md-5` 0.11, `roxmltree` 0.21, `tree-sitter` 0.26 (with
   the C# 0.24 and Go 0.25 grammars), compatible updates to `clap`, `ignore`,
@@ -75,6 +68,9 @@ and this project adheres to
   Cargo workspace outside CI and the `cargo-deny` gate, and its lockfile had
   fallen behind (surrealdb 2, among others). The CLI, TUI and MCP server are
   unaffected.
+- Remote SurrealDB endpoints (`ws://`, `http://`) and `surrealkv://`, with
+  the `[database]` `username` and `password` keys. To reuse results between
+  CI jobs, cache the store directory.
 
 ### Security
 

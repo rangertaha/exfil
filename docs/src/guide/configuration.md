@@ -30,8 +30,8 @@ takes precedence over the value here.
 The findings store (default `.exfil/`, override with `--store`) is local to the
 scanned project and removed by `exfil store clean`. Downloaded rules/datasets
 (the catalog) live in the user **data** directory instead — e.g.
-`~/.local/share/exfil/catalog` on Linux — alongside their SurrealDB catalog
-files, so they survive cleaning. Override with `$EXFIL_CATALOG_DIR`.
+`~/.local/share/exfil/catalog` on Linux — alongside the catalog database
+(`catalog.db`), so they survive cleaning. Override with `$EXFIL_CATALOG_DIR`.
 
 ### System paths when running as root/Administrator
 
@@ -141,28 +141,33 @@ and `exfil dataset prune-browser` deletes it. See
 
 ## Database (`[database]`)
 
-By default exfil uses an embedded, on-disk SurrealDB (no server to run). To
-point every command at a remote SurrealDB server — or a **multi-instance
-cluster** — set an endpoint (and, for a server, root credentials):
+exfil keeps its data in SQLite: the findings in `findings.db` under the store
+directory (`--store`, default `.exfil/`), and the catalog in `catalog.db` in the
+user data directory. There is no server to run. To put both somewhere else, set
+an endpoint:
 
 ```toml
 [database]
-endpoint = "ws://db-cluster.internal:8000"   # or wss://, http(s)://, mem://
-username = "root"
-password = "change-me"
+endpoint = "sqlite:///var/lib/exfil/db"   # or mem://
 ```
 
-The endpoint's scheme selects the engine:
-
-| Endpoint | Engine |
+| Endpoint | Where the data lives |
 |---|---|
-| *(unset)* | Embedded on-disk (findings under `--store`, catalog in the data dir) |
-| `surrealkv:///abs/path` | Embedded on-disk at a specific path |
-| `mem://` | Embedded in-memory (ephemeral) |
-| `ws://host:8000`, `wss://…` | Remote SurrealDB server / cluster (WebSocket) |
-| `http://host:8000`, `https://…` | Remote SurrealDB server / cluster (HTTP) |
+| *(unset)* | Findings under `--store`, catalog in the data dir |
+| `sqlite:///abs/dir` | `findings.db` and `catalog.db` in that directory |
+| `mem://` | In memory, gone when the command exits |
 
-For a cluster, run SurrealDB servers backed by a shared distributed store (e.g.
-TiKV) and point `endpoint` at the cluster. When an endpoint is set, both the
-findings and catalog databases live on that server (the `--store` path is
-unused).
+When an endpoint is set, both the findings and the catalog databases live there
+(the `--store` path is unused).
+
+Several exfil processes can use the same store at once (for example a scan and
+an `exfil mcp` server): SQLite lets one write at a time, and the others wait.
+
+To keep results between short-lived CI jobs, cache the store directory (or the
+endpoint's directory) between runs.
+
+> Remote SurrealDB endpoints (`ws://`, `http://`) and `surrealkv://` are no
+> longer supported: exfil moved to SQLite, because SurrealDB's Business Source
+> License is not an open-source license. A store written by an older exfil is
+> not read; rescan to rebuild the findings, and run `exfil dataset update` to
+> re-pull the catalog.

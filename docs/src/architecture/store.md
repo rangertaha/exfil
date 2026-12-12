@@ -3,27 +3,28 @@
 ← [The other scanners](./scanners.md) · Next: [The CLI →](./cli.md)
 
 Everything a scan produces — files, findings, ASTs, datasets, scan records — lands
-in one place: an **embedded graph database**. This page explains what that means,
-how records are identified by *content*, how the graph edges work, and how garbage
-collection keeps the store from growing without bound.
+in one place: an **embedded SQLite database, shaped as a graph**. This page
+explains what that means, how records are identified by *content*, how the graph
+edges work, and how garbage collection keeps the store from growing without
+bound.
 
-Source: [`crates/exfil-store/src/lib.rs`](../../crates/exfil-store/src/lib.rs)
-(1144 lines).
+Source: [`crates/exfil-store/src/lib.rs`](../../crates/exfil-store/src/lib.rs).
 
 ---
 
-## 1. Why a graph database, and why embedded?
+## 1. A graph, stored in SQLite
 
 exfil's data is naturally a **graph**: a finding is *in* a file; a file *has* an
 AST; a file is *contained in* an archive; a scan *includes* files; a rule is *from*
 a dataset. Those "is/has/in/from" relationships are edges, and the most useful
-questions ("what findings are in files from this archive?") are graph traversals.
+questions ("what findings are in files from this archive?") follow them.
 
-So exfil uses [SurrealDB](https://surrealdb.com/) with its **SurrealKV** engine —
-a pure-Rust embedded database. "Embedded" means there is no server to run: the
-database is a directory on disk (`.exfil/` by default), opened in-process. You
-get graph queries and durable storage with zero operational setup — fitting for an
-offline tool.
+exfil stores that graph in [SQLite](https://sqlite.org), through the
+[SeaORM](https://www.sea-ql.org/SeaORM/) library. SQLite is **embedded**: there
+is no server to run, the database is a file on disk (`.exfil/findings.db` by
+default), opened in-process. That fits an offline tool. (exfil used SurrealDB
+until its Business Source License, which is not an open-source license, led to
+the move.)
 
 ```mermaid
 flowchart LR
@@ -31,13 +32,23 @@ flowchart LR
         ENG[engine] -->|writes| ST[Store handle]
         CLI[cli/mcp] -->|reads| ST
     end
-    ST <--> KV[("SurrealKV<br/>.exfil/ on disk")]
+    ST <--> DB[(".exfil/findings.db<br/>SQLite")]
 ```
 
-The `Store` type ([`lib.rs:72`](../../crates/exfil-store/src/lib.rs#L72)) wraps the
-database handle and is `#[derive(Clone)]` — cloning is cheap because the inner
-handle is reference-counted, so it can be shared across threads and async tasks
-freely.
+The graph lives in two tables, each a SeaORM entity:
+
+| Table | Columns | Holds |
+|-------|---------|-------|
+| `record` | `tb`, `key`, `data` | every node: its kind (`file`, `finding`, …), its id within that kind, and its fields as JSON |
+| `edge` | `rel`, `src`, `dst` | every relationship, endpoints written `tb:key` (e.g. `file:af3c…`) |
+
+Fields that queries filter on (a file's path, a finding's rule, CWE, severity)
+have SQLite expression indexes over `json_extract(data, '$.field')`.
+
+The `Store` type wraps the database connection and is `#[derive(Clone)]`.
+Clones share the connection, so it can be handed to threads and async tasks. Each store keeps one connection: SQLite allows
+one writer at a time anyway, and another process using the same file (an
+`exfil mcp` server, say) waits for its turn.
 
 Two logical stores share the same code, differing only in database name:
 
@@ -50,11 +61,10 @@ Two logical stores share the same code, differing only in database name:
 
 ## 2. The data model: nodes and edges
 
-The schema ([`lib.rs:40`](../../crates/exfil-store/src/lib.rs#L40)) is applied
-idempotently on every open (`DEFINE ... IF NOT EXISTS`), so an old store migrates
-forward automatically.
+The schema is applied idempotently on every open (`CREATE … IF NOT EXISTS`), so
+an old store migrates forward automatically.
 
-**Record tables (nodes):**
+**Node kinds** (the `tb` column of `record`):
 
 | Table | Holds | Identified by |
 |-------|-------|---------------|
@@ -66,7 +76,7 @@ forward automatically.
 | `rule` | `Rule` — name, pattern, severity | **blake3 of name + pattern** |
 | `source` | (reserved for dataset provenance) | — |
 
-**Edge tables (relationships)** ([`lib.rs:51`](../../crates/exfil-store/src/lib.rs#L51)):
+**Relations** (the `rel` column of `edge`):
 
 ```mermaid
 flowchart LR
@@ -94,7 +104,7 @@ a `contained_in` edge. Graph traversal later *walks* these edges (see
 ## 3. Content addressing: identity from bytes
 
 The single most important idea in the store: **a file's record id *is* the blake3
-hash of its content** ([`lib.rs:120`](../../crates/exfil-store/src/lib.rs#L120)).
+hash of its content**.
 
 ```mermaid
 flowchart LR
@@ -117,56 +127,52 @@ Consequences that ripple through the whole design:
   same ids, so an [exported snapshot](#7-export) diffs cleanly.
 
 Rules are addressed the same way — `rule_id`
-([`lib.rs:739`](../../crates/exfil-store/src/lib.rs#L739)) is the blake3 of
+ is the blake3 of
 `name + "\0" + pattern` — so a rule shared by two datasets is stored once with two
 `from_dataset` edges.
 
 ---
 
-## 4. How edges work (SurrealQL `RELATE`)
+## 4. How edges work
 
-SurrealDB creates a directed edge with `RELATE $from->rel->$to`, which stores an
-edge record in table `rel` with `in` (source) and `out` (target) fields. Traversal
-uses arrow syntax: `->in_file->file` (outgoing), `<-has_ast` (incoming).
+An edge is a row `(rel, src, dst)`, e.g. `('in_file', 'finding:k2x…', 'file:af3c…')`.
+Following edges is an ordinary join on those columns.
 
-Two idioms recur, and both are documented workarounds for SurrealDB specifics:
+Three rules keep the graph consistent:
 
-- **Idempotent edges via delete-before-relate.** There's no unique-edge
-  constraint, so to avoid duplicate edges the code deletes any existing edge before
-  re-relating ([`lib.rs:164`](../../crates/exfil-store/src/lib.rs#L164)).
-- **Parameters bind *values*, not identifiers.** User input is always passed as a
-  bound `$param`, never string-interpolated — so a malicious rule name or search
-  term can't alter a query's structure. Where an *identifier* (a field/column name)
-  must vary, it is whitelisted or character-validated instead. `set_field`
-  ([`lib.rs:554`](../../crates/exfil-store/src/lib.rs#L554)) validates the field
-  name is `[A-Za-z0-9_]` before use; `search_findings`
-  ([`lib.rs:236`](../../crates/exfil-store/src/lib.rs#L236)) whitelists which
-  fields you can filter on. There is a test that a `set_field` injection attempt is
-  rejected.
+- **An edge is unique.** `(rel, src, dst)` is the primary key, and edges are
+  written with `INSERT OR IGNORE`, so relating twice leaves one edge.
+- **Deleting a node deletes its edges.** A trigger on `record` removes every edge
+  that starts or ends at a deleted node, so nothing dangles.
+- **Parameters bind *values*, not identifiers.** User input is always passed as
+  a bound `?` parameter, never pasted into the SQL, so a rule name or search
+  term can't change a query's structure. Where an *identifier* (a field
+  name) must vary, it is whitelisted or character-validated instead. `set_field`
+  validates the field name is `[A-Za-z0-9_]` before use; `search_findings`
+  whitelists which fields you can filter on. There is a test that a `set_field`
+  injection attempt is rejected.
 
 ---
 
 ## 5. Traversal: `neighbors`
 
 The core method for walking the graph is
-`neighbors` ([`lib.rs:1187`](../../crates/exfil-store/src/lib.rs#L1187)): given a
-node id, return every directly connected node, tagged with the relationship and
-direction.
+`neighbors`: given a node id, return every directly connected node, tagged
+with the relationship and direction.
 
 ```mermaid
 flowchart TD
-    N["node id, e.g. file:af3c...2b"] --> LOOP["for each of the 8 edge tables"]
-    LOOP --> OUT["outgoing: SELECT out WHERE in = $n"]
-    LOOP --> IN["incoming: SELECT in WHERE out = $n"]
+    N["node id, e.g. file:af3c...2b"] --> LOOP["for each relation"]
+    LOOP --> OUT["outgoing: SELECT dst WHERE src = node"]
+    LOOP --> IN["incoming: SELECT src WHERE dst = node"]
     OUT & IN --> BUILD["for each neighbor:<br/>load record + derive kind + label"]
     BUILD --> LIST["Vec of Neighbor { rel, outgoing, id, kind, label, data }"]
 ```
 
-It checks both directions of all eight edge tables, so from a `file` node you reach
+It checks both directions of every relation, so from a `file` node you reach
 its `ast` (outgoing `has_ast`), its `finding`s (incoming `in_file`), its container
 (outgoing `contained_in`), and the scans that included it (incoming `includes`) —
-all in one call. Each neighbor gets a human `label` via `node_label`
-([`lib.rs:718`](../../crates/exfil-store/src/lib.rs#L718)) for breadcrumbs.
+all in one call. Each neighbor gets a human `label` via `node_label` for breadcrumbs.
 
 The engine's AST test walks exactly this: from a file it reaches the AST and the
 finding, then from the finding hops back to the file
@@ -177,7 +183,7 @@ finding, then from the finding hops back to the file
 ## 6. Garbage collection {#gc}
 
 Scans of other roots and older runs leave records the latest scan does not reach; `gc`
-([`lib.rs:311`](../../crates/exfil-store/src/lib.rs#L311)) prunes everything not
+ prunes everything not
 reachable from the **latest scan**:
 
 ```mermaid
@@ -205,18 +211,10 @@ scans and pick the wrong "latest."
 
 ## 7. Export snapshots {#export}
 
-`export_snapshot` ([`lib.rs:353`](../../crates/exfil-store/src/lib.rs#L353))
-serializes the entire graph — all record and edge tables — into portable JSON
-(which the CLI can also emit as [CBOR](./integrations.md)). Because ids are
-content-addressed, snapshots from different machines diff meaningfully.
-
-Two SurrealDB-specific details are handled here:
-
-- A `RecordId` doesn't serialize to plain JSON, so ids are stringified with
-  `type::string(id) AS rid` ([`lib.rs:279`](../../crates/exfil-store/src/lib.rs#L279)).
-- The edge endpoint fields `in`/`out` are SQL reserved words, so they're
-  backtick-escaped in the export query
-  ([`lib.rs:291`](../../crates/exfil-store/src/lib.rs#L291)).
+`export_snapshot` writes every node and edge as JSON (the CLI can also emit
+[CBOR](./integrations.md)). Nodes carry their id as `rid` (`tb:key`), edges are
+`{ rid, from, to }`. Ids come from content hashes, so snapshots from different
+machines can be diffed.
 
 ---
 
@@ -233,17 +231,18 @@ Grouped by what they do (all `async`, all on `Store`):
 | **Datasets (catalog)** | `upsert_dataset`, `list_datasets`, `get_dataset`, `all_rules`, `remove_dataset` |
 | **Maintenance** | `gc`, `export_snapshot` |
 
-`search_findings` ([`lib.rs:317`](../../crates/exfil-store/src/lib.rs#L317)) is the
+`search_findings` is the
 one you'll use most: empty string returns all findings; `field=value` filters on a
 whitelisted field (`rule`/`cwe`/`severity`/`path`); anything else matches against
 rule names. It's the same filter syntax the [CLI `search`](./cli.md) and the
 [MCP `search` tool](./integrations.md) share.
 
-> **Rust idiom — generics steer the database.** SurrealDB's API is generic over the
-> return type; you pick it with a type annotation and serde deserializes the rows:
-> `let rows: Vec<FileStat> = res.take(0)?;` ([`lib.rs:139`](../../crates/exfil-store/src/lib.rs#L139)).
-> A mismatched annotation is a *runtime* error, so the annotated type must match
-> what was stored. See the [primer](./rust-primer.md#generics).
+> **Rust note: JSON at the boundary.** exfil's domain types (`Match`,
+> `FileMeta`, `Rule`) live in `exfil-core`, which must not depend on the
+> database, and derive only serde. The store keeps each node's fields as JSON
+> text and decodes rows with `serde_json`, so a shape mismatch is a *runtime*
+> error: the type you decode into must match what was stored. See the
+> [primer](./rust-primer.md#generics).
 
 ---
 

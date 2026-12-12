@@ -27,8 +27,6 @@ pub fn database_override(config: Option<&Path>) -> Option<exfil_store::DbConfig>
     }
     Some(exfil_store::DbConfig {
         endpoint: db.endpoint,
-        username: db.username,
-        password: db.password,
     })
 }
 

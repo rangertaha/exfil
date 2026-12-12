@@ -23,7 +23,7 @@ every page links into it when it uses an idiom for the first time.
 | 3 | [**The AST scanner**](./ast.md) | tree-sitter parsing, the `LangSpec` table, dangerous-call detection, 12 languages |
 | 4 | [Taint analysis](./taint.md) | Following untrusted input into dangerous sinks |
 | 5 | [The other scanners](./scanners.md) | regex secrets, archive expand, IOC, supply-chain, ClamAV, YARA |
-| 6 | [The graph store](./store.md) | SurrealDB, content-addressed records, graph edges, garbage collection |
+| 6 | [The graph store](./store.md) | SQLite (SeaORM), content-addressed records, graph edges, garbage collection |
 | 7 | [The CLI](./cli.md) | The command surface, and the interactive progress gauge |
 | 8 | [Integrations](./integrations.md) | The MCP server's 30 agent tools, process/TCP/web scan sources, reporting |
 | 9 | [Ranked scanning](./ranking.md) | The path model, work budgets, and the ruleset fingerprint |

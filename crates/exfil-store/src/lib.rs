@@ -1,79 +1,99 @@
-//! The exfil graph store: an embedded, pure-Rust SurrealDB (SurrealKV engine).
+//! exfil's store: an embedded SQLite database, via SeaORM.
 //!
-//! Two logical stores share this code, differing only in location and database
-//! name: the *findings* store (local, under `--store`, wiped by `clean`) and the
-//! *catalog* store (datasets + rules, in the user config dir, preserved across
-//! `clean`). Both open with [`Store::open`]; the schema is idempotent.
+//! There are two databases, both opened with [`Store::open`]: `findings` (scan
+//! results, under `--store`, removed by `store clean`) and `catalog`
+//! (datasets and rules, in the user data dir, kept across `clean`).
 //!
-//! # Rust notes
-//!
-//! - Methods here are `async fn`: they don't block a thread while the database
-//!   works; instead they return a *future* that a runtime (tokio) drives.
-//!   Calling one does nothing until you `.await` it. Async spreads virally:
-//!   anything that awaits must itself be `async`.
-//! - SurrealDB's API is generic over the return type: `let x: Option<FileMeta> =
-//!   db.upsert(...)`. You tell it what shape you expect with a type annotation,
-//!   and serde does the conversion — mismatches are runtime errors, so the
-//!   annotated type must match what was stored.
-//! - Queries use `$name` placeholders with `.bind()` rather than string
-//!   interpolation — same reason as SQL prepared statements: user-supplied
-//!   values can never change the query's structure (injection safety).
+//! The data is a graph kept in two tables. `record(tb, key, data)` holds the
+//! nodes: `tb` is the kind (`file`, `finding`, `scan`, ...), `key` the id
+//! within it, `data` the fields as JSON. `edge(rel, src, dst)` holds the
+//! edges, with both ends written `tb:key`. Deleting a record deletes its edges
+//! (trigger). The fields we filter on have indexes on `json_extract(data, ...)`.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use exfil_core::{CweEntry, Dataset, FileMeta, Match, Rule};
+use sea_orm::sea_query::OnConflict;
+use sea_orm::{
+    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, EntityTrait,
+    QueryResult, Schema, Set, Statement, TransactionTrait, Value,
+};
 use serde::{Deserialize, Serialize};
-use surrealdb::engine::any::{self, Any};
-use surrealdb::opt::auth::Root;
-use surrealdb::types::{RecordId, ToSql};
-use surrealdb::Surreal;
 
-/// The single SurrealDB namespace all exfil data lives under.
-pub const NAMESPACE: &str = "exfil";
+/// SeaORM entities for the two tables.
+pub mod entity {
+    /// Nodes.
+    pub mod record {
+        use sea_orm::entity::prelude::*;
 
-/// Decode query result `index` into serde types.
-///
-/// SurrealDB 4 decodes results through its own `SurrealValue` trait rather
-/// than serde. exfil's domain types are serde-only — they live in `exfil-core`,
-/// which must not depend on the database — so rows cross the boundary as
-/// `serde_json::Value` (which SurrealDB implements `SurrealValue` for) and are
-/// decoded with serde here.
-fn take_json<T: serde::de::DeserializeOwned>(
-    res: &mut surrealdb::IndexedResults,
-    index: usize,
-) -> Result<Vec<T>> {
-    let rows: Vec<serde_json::Value> = res.take(index)?;
-    rows.into_iter()
-        .map(|v| serde_json::from_value(v).context("decode database row"))
-        .collect()
+        /// A node row.
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "record")]
+        pub struct Model {
+            /// Kind: `file`, `finding`, `scan`, ...
+            #[sea_orm(primary_key, auto_increment = false)]
+            pub tb: String,
+            /// Id within the kind.
+            #[sea_orm(primary_key, auto_increment = false)]
+            pub key: String,
+            /// Fields, as JSON text.
+            #[sea_orm(column_type = "Text")]
+            pub data: String,
+        }
+
+        /// Unused; edges live in [`super::edge`].
+        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+        pub enum Relation {}
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    /// Edges.
+    pub mod edge {
+        use sea_orm::entity::prelude::*;
+
+        /// An edge row.
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "edge")]
+        pub struct Model {
+            /// Relation: `in_file`, `includes`, ...
+            #[sea_orm(primary_key, auto_increment = false)]
+            pub rel: String,
+            /// From node (`tb:key`).
+            #[sea_orm(primary_key, auto_increment = false)]
+            pub src: String,
+            /// To node (`tb:key`).
+            #[sea_orm(primary_key, auto_increment = false)]
+            pub dst: String,
+        }
+
+        /// Unused.
+        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+        pub enum Relation {}
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
 }
 
-/// Encode a serde value for `.bind()` / `.content()`; see [`take_json`].
-fn to_json<T: Serialize>(value: &T) -> Result<serde_json::Value> {
-    serde_json::to_value(value).context("encode value for the database")
-}
+use entity::{edge, record};
 
-/// Build an embedded SurrealKV endpoint for a filesystem path. An absolute path
-/// is used so `surrealkv://<path>` is unambiguous (a leading `/` yields the
-/// `surrealkv:///abs/path` file-URL form).
-/// Embedded stores this process has open, by endpoint and database: see
-/// [`Store::connect`].
+/// Database name for the local findings store.
+pub const DB_FINDINGS: &str = "findings";
+/// Database name for the datasets/rules catalog.
+pub const DB_CATALOG: &str = "catalog";
+
+/// Open on-disk stores, keyed by (dir, database). See [`Store::connect`].
 type OpenStores = HashMap<(String, String), Store>;
 static OPEN_STORES: std::sync::LazyLock<std::sync::Mutex<OpenStores>> =
     std::sync::LazyLock::new(Default::default);
 static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The runtime every embedded store is opened on.
-///
-/// SurrealDB 4 locks a store's directory exclusively, so a process can hold
-/// only one connection to each store, and a connection's engine runs on the
-/// runtime that opened it. Opening stores here, rather than on whichever
-/// runtime asked first, lets every runtime in the process share that one
-/// connection (queries reach it over channels), and it never shuts down under
-/// them. A process normally has one runtime, but each `#[tokio::test]` has its
-/// own, and they run in parallel.
+/// Pools are created on this runtime. A pool's background tasks live on the
+/// runtime that made it, and tests each have their own runtime that goes away
+/// when the test ends, so the shared pools need one that doesn't.
 static STORE_RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
     std::sync::LazyLock::new(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -81,64 +101,220 @@ static STORE_RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
             .thread_name("exfil-store")
             .enable_all()
             .build()
-            .expect("start the embedded store runtime")
+            .expect("start the store runtime")
     });
 
 fn open_stores() -> std::sync::MutexGuard<'static, OpenStores> {
     OPEN_STORES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn surrealkv_endpoint(path: &Path) -> String {
-    let abs = if path.is_absolute() {
+/// Absolute path, so the cache key doesn't depend on how the path was given.
+fn absolute(path: &Path) -> PathBuf {
+    if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()
             .map(|d| d.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
-    };
-    format!("surrealkv://{}", abs.display())
+    }
 }
-/// Database name for the local findings store.
-pub const DB_FINDINGS: &str = "findings";
-/// Database name for the datasets/rules catalog.
-pub const DB_CATALOG: &str = "catalog";
 
-/// Idempotent schema: record tables, edge (relation) tables, and lookup
-/// indexes. Applied on every open so an older store is migrated forward.
-const SCHEMA: &str = r#"
--- record tables (content-hash ids where dedup matters)
-DEFINE TABLE IF NOT EXISTS file SCHEMALESS;
-DEFINE TABLE IF NOT EXISTS ast SCHEMALESS;
-DEFINE TABLE IF NOT EXISTS indicators SCHEMALESS;
-DEFINE TABLE IF NOT EXISTS source SCHEMALESS;
-DEFINE TABLE IF NOT EXISTS dataset SCHEMALESS;
-DEFINE TABLE IF NOT EXISTS rule SCHEMALESS;
-DEFINE TABLE IF NOT EXISTS cwe SCHEMALESS;
-DEFINE TABLE IF NOT EXISTS feed SCHEMALESS;
-DEFINE TABLE IF NOT EXISTS finding SCHEMALESS;
-DEFINE TABLE IF NOT EXISTS event SCHEMALESS;
-DEFINE TABLE IF NOT EXISTS scan SCHEMALESS;
-DEFINE TABLE IF NOT EXISTS plugin_setting SCHEMALESS;
-DEFINE TABLE IF NOT EXISTS path_model SCHEMALESS;
+/// `sqlite://<dir>` for a store directory.
+fn sqlite_endpoint(path: &Path) -> String {
+    format!("sqlite://{}", absolute(path).display())
+}
 
--- graph edges connecting the records
-DEFINE TABLE IF NOT EXISTS has_ast TYPE RELATION FROM file TO ast;
-DEFINE TABLE IF NOT EXISTS has_indicators TYPE RELATION FROM file TO indicators;
-DEFINE TABLE IF NOT EXISTS has_event TYPE RELATION FROM finding TO event;
-DEFINE TABLE IF NOT EXISTS in_file TYPE RELATION FROM finding TO file;
-DEFINE TABLE IF NOT EXISTS at_ast TYPE RELATION FROM finding TO ast;
-DEFINE TABLE IF NOT EXISTS flagged_by TYPE RELATION FROM finding TO rule;
-DEFINE TABLE IF NOT EXISTS from_dataset TYPE RELATION FROM rule TO dataset;
-DEFINE TABLE IF NOT EXISTS from_source TYPE RELATION FROM dataset TO source;
-DEFINE TABLE IF NOT EXISTS includes TYPE RELATION FROM scan TO file;
-DEFINE TABLE IF NOT EXISTS contained_in TYPE RELATION FROM file TO file;
+/// Node kinds that export and browsing list.
+const RECORD_TABLES: &[&str] = &[
+    "file",
+    "ast",
+    "indicators",
+    "source",
+    "dataset",
+    "rule",
+    "finding",
+    "event",
+    "scan",
+];
 
--- lookup indexes for the common queries (search by cwe/severity, path)
-DEFINE INDEX IF NOT EXISTS finding_cwe ON finding FIELDS cwe;
-DEFINE INDEX IF NOT EXISTS finding_severity ON finding FIELDS severity;
-DEFINE INDEX IF NOT EXISTS file_path ON file FIELDS path;
-DEFINE INDEX IF NOT EXISTS file_abs ON file FIELDS abs;
+/// Indexes and the edge cleanup trigger. Safe to run on every open.
+const SCHEMA_EXTRA: &str = r#"
+CREATE INDEX IF NOT EXISTS edge_src ON edge(src);
+CREATE INDEX IF NOT EXISTS edge_dst ON edge(dst, rel);
+CREATE INDEX IF NOT EXISTS file_abs ON record(tb, json_extract(data, '$.abs'));
+CREATE INDEX IF NOT EXISTS finding_rule ON record(tb, json_extract(data, '$.rule'));
+CREATE INDEX IF NOT EXISTS finding_cwe ON record(tb, json_extract(data, '$.cwe'));
+CREATE INDEX IF NOT EXISTS finding_severity ON record(tb, json_extract(data, '$.severity'));
+CREATE INDEX IF NOT EXISTS finding_path ON record(tb, json_extract(data, '$.path'));
+CREATE INDEX IF NOT EXISTS scan_name ON record(tb, json_extract(data, '$.name'));
+CREATE TRIGGER IF NOT EXISTS record_edges AFTER DELETE ON record BEGIN
+  DELETE FROM edge WHERE src = old.tb || ':' || old.key;
+  DELETE FROM edge WHERE dst = old.tb || ':' || old.key;
+END;
 "#;
+
+fn stmt(sql: &str, values: Vec<Value>) -> Statement {
+    Statement::from_sql_and_values(DbBackend::Sqlite, sql, values)
+}
+
+/// Returns rows changed.
+async fn exec<C: ConnectionTrait>(c: &C, sql: &str, values: Vec<Value>) -> Result<u64> {
+    Ok(c.execute_raw(stmt(sql, values))
+        .await
+        .with_context(|| format!("run {}", first_line(sql)))?
+        .rows_affected())
+}
+
+async fn rows<C: ConnectionTrait>(
+    c: &C,
+    sql: &str,
+    values: Vec<Value>,
+) -> Result<Vec<QueryResult>> {
+    c.query_all_raw(stmt(sql, values))
+        .await
+        .with_context(|| format!("query {}", first_line(sql)))
+}
+
+fn first_line(sql: &str) -> &str {
+    sql.trim().lines().next().unwrap_or("")
+}
+
+/// NULL reads as "".
+fn text(row: &QueryResult, i: usize) -> Result<String> {
+    Ok(row
+        .try_get_by_index::<Option<String>>(i)
+        .context("read text column")?
+        .unwrap_or_default())
+}
+
+/// NULL reads as 0.
+fn int(row: &QueryResult, i: usize) -> Result<i64> {
+    Ok(row
+        .try_get_by_index::<Option<i64>>(i)
+        .context("read integer column")?
+        .unwrap_or(0))
+}
+
+fn json(row: &QueryResult, i: usize) -> Result<serde_json::Value> {
+    serde_json::from_str(&text(row, i)?).context("decode stored record")
+}
+
+fn decode<T: serde::de::DeserializeOwned>(row: &QueryResult, i: usize) -> Result<T> {
+    serde_json::from_str(&text(row, i)?).context("decode stored record")
+}
+
+fn to_json<T: Serialize>(value: &T) -> Result<String> {
+    serde_json::to_string(value).context("encode record")
+}
+
+/// Bind a list as one JSON array param; SQL reads it with `json_each`.
+fn json_list(items: &[String]) -> Result<Value> {
+    Ok(serde_json::to_string(items)
+        .context("encode list")?
+        .into())
+}
+
+fn node(tb: &str, key: &str) -> String {
+    format!("{tb}:{key}")
+}
+
+/// Key for records without a natural one (findings, scans, events).
+fn random_key() -> Result<String> {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut bytes = [0u8; 20];
+    getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("random id: {e}"))?;
+    Ok(bytes
+        .iter()
+        .map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char)
+        .collect())
+}
+
+/// Insert, or replace the data of an existing record.
+async fn put<C: ConnectionTrait>(c: &C, tb: &str, key: &str, data: String) -> Result<()> {
+    record::Entity::insert(record::ActiveModel {
+        tb: Set(tb.to_string()),
+        key: Set(key.to_string()),
+        data: Set(data),
+    })
+    .on_conflict(
+        OnConflict::columns([record::Column::Tb, record::Column::Key])
+            .update_column(record::Column::Data)
+            .to_owned(),
+    )
+    .exec_without_returning(c)
+    .await
+    .with_context(|| format!("store {}", node(tb, key)))?;
+    Ok(())
+}
+
+async fn get<C: ConnectionTrait>(c: &C, tb: &str, key: &str) -> Result<Option<serde_json::Value>> {
+    let found = record::Entity::find_by_id((tb.to_string(), key.to_string()))
+        .one(c)
+        .await
+        .with_context(|| format!("get {}", node(tb, key)))?;
+    found
+        .map(|r| serde_json::from_str(&r.data).context("decode stored record"))
+        .transpose()
+}
+
+/// Returns whether the record existed. Its edges go too (trigger).
+async fn del<C: ConnectionTrait>(c: &C, tb: &str, key: &str) -> Result<bool> {
+    let res = record::Entity::delete_by_id((tb.to_string(), key.to_string()))
+        .exec(c)
+        .await
+        .with_context(|| format!("delete {}", node(tb, key)))?;
+    Ok(res.rows_affected > 0)
+}
+
+/// No-op if the edge already exists.
+async fn relate<C: ConnectionTrait>(c: &C, rel: &str, src: &str, dst: &str) -> Result<()> {
+    exec(
+        c,
+        "INSERT OR IGNORE INTO edge (rel, src, dst) VALUES (?, ?, ?)",
+        vec![rel.into(), src.into(), dst.into()],
+    )
+    .await
+    .with_context(|| format!("relate {src} -{rel}-> {dst}"))?;
+    Ok(())
+}
+
+async fn clear_file_findings<C: ConnectionTrait>(c: &C, file_hash: &str) -> Result<()> {
+    exec(
+        c,
+        "DELETE FROM record WHERE tb = 'finding' AND key IN \
+         (SELECT substr(src, 9) FROM edge WHERE rel = 'in_file' AND dst = ?)",
+        vec![node("file", file_hash).into()],
+    )
+    .await
+    .context("clear findings")?;
+    Ok(())
+}
+
+async fn insert_finding<C: ConnectionTrait>(c: &C, data: String, file_hash: &str) -> Result<()> {
+    let key = random_key()?;
+    put(c, "finding", &key, data).await?;
+    relate(c, "in_file", &node("finding", &key), &node("file", file_hash)).await
+}
+
+/// Store a node under the file's hash (its AST or indicators) and point the
+/// file's single `rel` edge at it.
+async fn attach<C: ConnectionTrait>(
+    c: &C,
+    rel: &str,
+    tb: &str,
+    file_hash: &str,
+    data: String,
+) -> Result<()> {
+    put(c, tb, file_hash, data).await?;
+    let file = node("file", file_hash);
+    exec(
+        c,
+        "DELETE FROM edge WHERE rel = ? AND src = ?",
+        vec![rel.into(), file.clone().into()],
+    )
+    .await?;
+    relate(c, rel, &file, &node(tb, file_hash)).await
+}
 
 /// Everything one scanned file contributes to the store, for
 /// [`Store::write_file`].
@@ -153,13 +329,11 @@ pub struct FileWrite<'a> {
     pub indicators: Option<serde_json::Value>,
     /// The record id of the archive it was expanded from.
     pub contained_in: Option<&'a str>,
-    /// Whether the findings' snippets were redacted. Recorded on each finding
-    /// so a surface that must never show a secret (MCP) can withhold the
-    /// snippets of a `--show-secrets` scan.
+    /// Whether snippets were redacted. Saved on each finding so MCP can hide
+    /// snippets from a `--show-secrets` scan.
     pub redacted: bool,
-    /// The ruleset fingerprint the file was checked with, recorded on its
-    /// record so a later scan with other rules knows to read it again. Empty
-    /// when the caller has none.
+    /// Fingerprint of the ruleset used, so a scan with different rules rereads
+    /// the file. Empty if unknown.
     pub ruleset: &'a str,
 }
 
@@ -168,12 +342,10 @@ pub struct FileWrite<'a> {
 #[derive(Debug, Clone, Deserialize)]
 pub struct StoredFinding {
     /// The record id (`finding:…`), as `get_record` and `neighbors` accept.
-    // Selected as `fid`: `OMIT id` would drop a column aliased `id` too.
     #[serde(rename = "fid")]
     pub id: String,
-    /// Whether the snippet was redacted when stored. Absent on findings written
-    /// before this was recorded, and on findings written outside a scan, which
-    /// therefore read as unredacted.
+    /// Whether the snippet was redacted. Missing (older rows, findings added
+    /// outside a scan) means false.
     #[serde(default)]
     pub redacted: bool,
     /// The finding.
@@ -189,55 +361,35 @@ struct FindingRow<'a> {
     redacted: bool,
 }
 
-/// A parsed finding filter: the SQL to run, what to bind, and **which result
-/// slot holds the rows**.
-///
-/// The three used to be decided separately. The `run=` branch emits two
-/// statements (a `LET` then the `SELECT`), and the index of the row-bearing
-/// slot was re-derived afterwards by a *different* predicate than the one that
-/// chose the branch — `starts_with("run=")` against `k.trim() == "run"`. They
-/// agreed on `run=x` and disagreed on `run = x`, which took the two-statement
-/// path and then read the `LET` slot, returning nothing.
-///
-/// Deriving the same fact twice is what made that possible, so the branch now
-/// carries its own index and there is nothing to keep in step. `search_findings`
-/// and `findings_with_ids` both parse through here, so the accepted grammar
-/// cannot drift between them either.
+/// A finding filter turned into a `WHERE` clause on `r` plus its bind value.
+/// Shared by `search_findings`, `search_stored` and `findings_with_ids` so
+/// they accept the same syntax.
 struct FilterPlan {
-    sql: String,
+    cond: String,
     bind: Option<String>,
-    /// Result slot holding the rows — non-zero only for multi-statement SQL.
-    slot: usize,
 }
 
 impl FilterPlan {
-    /// Fields that may be compared directly. Whitelisted because an identifier
-    /// cannot be bound as a parameter — only the *value* side is user text.
+    /// Fields allowed in `field=value`. The name ends up in the SQL text, so
+    /// it has to be whitelisted.
     const FIELDS: &'static [&'static str] = &["rule", "cwe", "severity", "path"];
 
-    /// Parse `filter` against a `SELECT … FROM finding` prefix.
-    ///
-    /// Empty selects everything; `key=value` compares a whitelisted field, with
-    /// `run` resolved through the graph; anything else is free text matched
-    /// against the rule name. Keys and values are trimmed, so `rule = aws` and
-    /// `rule=aws` mean the same thing — and so does a filter a shell completion
-    /// left a trailing space on.
-    fn parse(filter: &str, select: &str) -> Result<Self> {
+    /// Empty matches everything, `key=value` compares a whitelisted field (or
+    /// `run`), anything else is a substring of the rule name. Keys and values
+    /// are trimmed, so `rule = aws` works too.
+    fn parse(filter: &str) -> Result<Self> {
         let filter = filter.trim();
         Ok(match filter.split_once('=') {
-            // `run` is not a column: findings hang off file content, which
-            // outlives any one run. "Findings from run X" therefore means
-            // findings on a file that run included — a join across
-            // `finding->in_file->file` and `scan->includes->file`, resolved
-            // here so callers never have to know the graph shape.
+            // Findings belong to file content, not to a run, so "run=X" means
+            // findings on files that run included.
             Some((k, v)) if k.trim() == "run" => Self {
-                sql: format!(
-                    "LET $files = array::flatten((SELECT VALUE ->includes->file \
-                     FROM scan WHERE name = $v)); \
-                     {select} WHERE ->in_file->file CONTAINSANY $files"
-                ),
+                cond: "EXISTS (SELECT 1 FROM edge f \
+                       JOIN edge i ON i.rel = 'includes' AND i.dst = f.dst \
+                       JOIN record s ON s.tb = 'scan' AND s.key = substr(i.src, 6) \
+                       WHERE f.rel = 'in_file' AND f.src = 'finding:' || r.key \
+                       AND json_extract(s.data, '$.name') = ?)"
+                    .to_string(),
                 bind: Some(v.trim().to_string()),
-                slot: 1,
             },
             Some((k, v)) => {
                 let k = k.trim();
@@ -245,163 +397,168 @@ impl FilterPlan {
                     bail!("unknown search field {k:?} (use rule/cwe/severity/path/run)");
                 }
                 Self {
-                    sql: format!("{select} WHERE {k} = $v"),
+                    cond: format!("json_extract(r.data, '$.{k}') = ?"),
                     bind: Some(v.trim().to_string()),
-                    slot: 0,
                 }
             }
             None if filter.is_empty() => Self {
-                sql: select.to_string(),
+                cond: "1".to_string(),
                 bind: None,
-                slot: 0,
             },
             None => Self {
-                sql: format!("{select} WHERE rule CONTAINS $v"),
+                cond: "instr(json_extract(r.data, '$.rule'), ?) > 0".to_string(),
                 bind: Some(filter.to_string()),
-                slot: 0,
             },
         })
     }
 
-    /// Execute and deserialize the row-bearing slot.
-    async fn run<T>(self, db: &Surreal<Any>) -> Result<Vec<T>>
-    where
-        T: serde::de::DeserializeOwned,
-    {
-        let mut q = db.query(self.sql);
-        if let Some(v) = self.bind {
-            q = q.bind(("v", v));
-        }
-        take_json(&mut q.await?, self.slot)
+    /// `(id, data)` of matching findings, in insertion order.
+    async fn run(self, db: &DatabaseConnection) -> Result<Vec<(String, serde_json::Value)>> {
+        let sql = format!(
+            "SELECT r.key, r.data FROM record r WHERE r.tb = 'finding' AND {} ORDER BY r.rowid",
+            self.cond
+        );
+        let values = self.bind.into_iter().map(Value::from).collect();
+        rows(db, &sql, values)
+            .await?
+            .iter()
+            .map(|row| Ok((node("finding", &text(row, 0)?), json(row, 1)?)))
+            .collect()
     }
 }
 
-/// A handle to one opened exfil database.
-///
-/// Cloning is cheap: the inner SurrealDB handle is reference-counted, so
-/// clones share one connection (useful for handing a copy to a background
-/// scan task).
-#[derive(Clone)]
-pub struct Store {
-    db: Surreal<Any>,
+/// Add the record id to `data` under `field`.
+fn with_id(mut data: serde_json::Value, field: &str, id: String) -> serde_json::Value {
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert(field.to_string(), serde_json::Value::String(id));
+    }
+    data
 }
 
-/// How to reach the database, from `[database]` config. The `endpoint` selects
-/// the engine: embedded on-disk (`surrealkv://<path>`), embedded in-memory
-/// (`mem://`), or a remote SurrealDB server / cluster (`ws://`, `wss://`,
-/// `http://`, `https://`). Remote endpoints sign in with `username`/`password`.
+/// Highest severity first, unrated last. Stable.
+fn worst_first<T>(rows: &mut [T], m: impl Fn(&T) -> &Match) {
+    rows.sort_by_key(|r| std::cmp::Reverse(m(r).severity.map(|s| s.weight() + 1).unwrap_or(0)));
+}
+
+/// Handle to an open database. Clones share the connection.
+#[derive(Clone)]
+pub struct Store {
+    db: DatabaseConnection,
+}
+
+/// `[database]` config: `endpoint` is `sqlite://<dir>` or `mem://`.
 #[derive(Debug, Clone)]
 pub struct DbConfig {
-    /// Connection endpoint (engine is chosen by its scheme).
+    /// Where the data lives.
     pub endpoint: String,
-    /// Root username for a remote server (empty = no sign-in, embedded).
-    pub username: String,
-    /// Root password for a remote server.
-    pub password: String,
 }
 
 impl Store {
-    /// Open (creating if needed) the SurrealKV store rooted at `path` and select
-    /// `database` within the exfil namespace, applying the schema. This is the
-    /// embedded default; [`Store::connect`] handles remote/cluster endpoints.
+    /// Open or create `<path>/<database>.db`.
     pub async fn open(path: &Path, database: &str) -> Result<Self> {
         let cfg = DbConfig {
-            endpoint: surrealkv_endpoint(path),
-            username: String::new(),
-            password: String::new(),
+            endpoint: sqlite_endpoint(path),
         };
         Self::connect(&cfg, database).await
     }
 
-    /// Connect to a database described by `cfg` and select `database` in the
-    /// exfil namespace. Works for any engine (embedded or a remote cluster);
-    /// a non-empty username signs in as root first (required by remote servers).
+    /// Every `mem://` connect gets a fresh empty database. `sqlite://` stores
+    /// are opened once per process and reused.
     pub async fn connect(cfg: &DbConfig, database: &str) -> Result<Self> {
-        if !cfg.endpoint.starts_with("surrealkv://") {
-            return Self::connect_new(cfg, database).await;
-        }
-        // One connection per embedded store for the life of the process:
-        // SurrealDB 4 refuses a second open of a locked store, and the engine
-        // closes a dropped connection in a background task nothing can wait
-        // for (each MCP tool call opens the store again). Opens are serialised
-        // so two first opens can't race, and run on the shared store runtime
-        // (see [`STORE_RUNTIME`]) so the connection outlives the caller's.
-        let key = (cfg.endpoint.clone(), database.to_string());
+        let endpoint = cfg.endpoint.trim();
+        let dir = if endpoint == "mem://" {
+            None
+        } else if let Some(dir) = endpoint.strip_prefix("sqlite://") {
+            Some(absolute(Path::new(dir)))
+        } else {
+            bail!(
+                "unsupported [database] endpoint {endpoint:?}: exfil stores its data in \
+                 SQLite, so use `sqlite://<directory>` or `mem://` (or leave it unset for \
+                 the default location). Remote SurrealDB servers are no longer supported"
+            );
+        };
+        let Some(dir) = dir else {
+            let database = database.to_string();
+            return STORE_RUNTIME
+                .spawn(async move { Self::connect_new(None, &database).await })
+                .await
+                .context("store runtime")?;
+        };
+        // The MCP server reopens the store on every call, so keep the pool.
+        // The lock stops two first opens racing.
+        let key = (dir.display().to_string(), database.to_string());
         let _opening = OPENING.lock().await;
         if let Some(store) = open_stores().get(&key) {
             return Ok(store.clone());
         }
-        let (cfg_owned, database_owned) = (cfg.clone(), database.to_string());
+        let database_owned = database.to_string();
         let store = STORE_RUNTIME
-            .spawn(async move { Self::connect_new(&cfg_owned, &database_owned).await })
+            .spawn(async move { Self::connect_new(Some(dir), &database_owned).await })
             .await
-            .context("embedded store runtime")??;
+            .context("store runtime")??;
         open_stores().insert(key, store.clone());
         Ok(store)
     }
 
-    /// Forget this process's connection to the embedded store at `path`, so
-    /// its directory can be deleted. Call before removing a store; the next
-    /// open starts a fresh connection.
-    pub fn release(path: &Path) {
-        let endpoint = surrealkv_endpoint(path);
-        open_stores().retain(|(e, _), _| *e != endpoint);
+    /// Close our connection to the store in `path` so it can be deleted.
+    pub async fn release(path: &Path) {
+        let dir = absolute(path).display().to_string();
+        let mut closing = Vec::new();
+        open_stores().retain(|(d, _), store| {
+            if *d == dir {
+                closing.push(store.clone());
+                false
+            } else {
+                true
+            }
+        });
+        // Wait for the close: Windows won't delete open files.
+        for store in closing {
+            let _ = store.db.close_by_ref().await;
+        }
     }
 
-    async fn connect_new(cfg: &DbConfig, database: &str) -> Result<Self> {
-        let db = match cfg.endpoint.strip_prefix("surrealkv://") {
-            // SurrealDB 4 spills large sorts to disk, by default under a shared
-            // `$TMPDIR/surrealdb` it leaves behind. Keep that inside the store,
-            // so it lives and is removed with the store it belongs to.
-            Some(path) => {
-                let config = surrealdb::opt::Config::new()
-                    .temporary_directory(Some(Path::new(path).join("spill")));
-                any::connect((cfg.endpoint.clone(), config)).await
+    async fn connect_new(dir: Option<PathBuf>, database: &str) -> Result<Self> {
+        let mut opt = ConnectOptions::new("sqlite::memory:");
+        // A single connection that never times out: SQLite only has one
+        // writer anyway, and a mem:// database dies with its connection.
+        opt.max_connections(1)
+            .min_connections(1)
+            .idle_timeout(None::<Duration>)
+            .max_lifetime(None::<Duration>)
+            .acquire_timeout(Duration::from_secs(300))
+            .sqlx_logging(false);
+        let file = match &dir {
+            Some(dir) => {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("create store directory {}", dir.display()))?;
+                Some(dir.join(format!("{database}.db")))
             }
-            None => any::connect(cfg.endpoint.clone()).await,
-        }
-        .map_err(|e| {
-            let msg = e.to_string();
-            let old_format = msg.contains("Unsupported manifest format version");
-            let locked = msg.contains("is already locked by another process");
-            let err =
-                anyhow::Error::new(e).context(format!("connect to database {}", cfg.endpoint));
-            if locked {
-                // SurrealDB 4 locks an embedded store exclusively, so only one
-                // process can use it at a time.
-                err.context(
-                    "another exfil process is using this store (an `exfil mcp` \
-                     server, or a scan still running); an embedded store can be \
-                     open in one process at a time, so stop that process or wait \
-                     for it to finish",
-                )
-            } else if old_format {
-                // SurrealDB reports this as corruption, but the store is intact:
-                // it was written by an exfil built on SurrealDB 2, whose
-                // on-disk format SurrealDB 4 cannot read.
-                err.context(
-                    "this store was written by an older exfil (SurrealDB 2) and \
-                     this version cannot read it; it is not corrupted. Move it \
-                     aside and let exfil re-create it: rescan to rebuild a \
-                     findings store, or run `exfil dataset update` to re-pull \
-                     the catalog",
-                )
-            } else {
-                err
+            None => None,
+        };
+        let file_for_opts = file.clone();
+        opt.map_sqlx_sqlite_opts(move |o| {
+            use sea_orm::sqlx::sqlite::{SqliteJournalMode, SqliteSynchronous};
+            // Wait for other processes holding the lock instead of failing.
+            let o = o
+                .busy_timeout(Duration::from_secs(60))
+                .synchronous(SqliteSynchronous::Normal);
+            match &file_for_opts {
+                Some(f) => o
+                    .filename(f)
+                    .in_memory(false)
+                    .create_if_missing(true)
+                    .journal_mode(SqliteJournalMode::Wal),
+                None => o,
             }
-        })?;
-        if !cfg.username.is_empty() {
-            db.signin(Root {
-                username: cfg.username.clone(),
-                password: cfg.password.clone(),
-            })
+        });
+        let where_ = file
+            .as_ref()
+            .map(|f| f.display().to_string())
+            .unwrap_or_else(|| "mem://".to_string());
+        let db = Database::connect(opt)
             .await
-            .context("sign in to database")?;
-        }
-        db.use_ns(NAMESPACE)
-            .use_db(database)
-            .await
-            .context("select namespace/database")?;
+            .with_context(|| format!("open database {where_}"))?;
         let store = Self { db };
         store.apply_schema().await?;
         Ok(store)
@@ -417,490 +574,436 @@ impl Store {
         Self::open(catalog_dir, DB_CATALOG).await
     }
 
-    /// Apply the idempotent schema. Called by [`Store::open`]; safe to re-run.
+    /// Create tables, indexes and trigger if missing.
     pub async fn apply_schema(&self) -> Result<()> {
+        let schema = Schema::new(DbBackend::Sqlite);
+        let mut record = schema.create_table_from_entity(record::Entity);
+        let mut edge = schema.create_table_from_entity(edge::Entity);
         self.db
-            .query(SCHEMA)
+            .execute(record.if_not_exists())
             .await
-            .context("apply schema")?
-            .check()
-            .context("schema statement failed")?;
+            .context("create record table")?;
+        self.db
+            .execute(edge.if_not_exists())
+            .await
+            .context("create edge table")?;
+        self.db
+            .execute_unprepared(SCHEMA_EXTRA)
+            .await
+            .context("apply schema")?;
         Ok(())
     }
 
-    /// Borrow the underlying SurrealDB handle for queries.
-    pub fn db(&self) -> &Surreal<Any> {
+    /// The SeaORM connection.
+    pub fn db(&self) -> &DatabaseConnection {
         &self.db
+    }
+
+    /// First column of the first row as an integer. For tests.
+    #[doc(hidden)]
+    pub async fn sql_count(&self, sql: &str, args: &[&str]) -> Result<i64> {
+        let values = args.iter().map(|a| Value::from(a.to_string())).collect();
+        match rows(&self.db, sql, values).await?.first() {
+            Some(row) => int(row, 0),
+            None => Ok(0),
+        }
+    }
+
+    /// First column of every row as text. For tests.
+    #[doc(hidden)]
+    pub async fn sql_strings(&self, sql: &str, args: &[&str]) -> Result<Vec<String>> {
+        let values = args.iter().map(|a| Value::from(a.to_string())).collect();
+        rows(&self.db, sql, values)
+            .await?
+            .iter()
+            .map(|row| text(row, 0))
+            .collect()
     }
 
     /// Upsert one file's metadata, keyed by its `hash` (its record id).
     pub async fn upsert_file(&self, meta: &FileMeta) -> Result<()> {
-        let _: Option<serde_json::Value> = self
-            .db
-            .upsert(("file", meta.hash.as_str()))
-            .content(to_json(&meta)?)
+        put(&self.db, "file", &meta.hash, to_json(meta)?)
             .await
-            .with_context(|| format!("upsert file {}", meta.path))?;
-        Ok(())
+            .with_context(|| format!("upsert file {}", meta.path))
     }
 
-    /// The record keys of the files stored for `abs` on `host`, other than
-    /// `keep`: what an earlier scan recorded for a path that now holds other
-    /// content (or, with an empty `keep`, everything recorded for it).
+    /// Keys of files stored for `abs` on `host` other than `keep`, i.e. older
+    /// content of that path (all of it if `keep` is empty).
     pub async fn files_at(&self, abs: &str, host: &str, keep: &str) -> Result<Vec<String>> {
-        let mut res = self
-            .db
-            .query(
-                "SELECT VALUE record::id(id) FROM file \
-                 WHERE abs = $abs AND host = $host AND record::id(id) != $keep",
-            )
-            .bind(("abs", abs.to_string()))
-            .bind(("host", host.to_string()))
-            .bind(("keep", keep.to_string()))
-            .await
-            .context("look up a path's file records")?;
-        Ok(res.take(0)?)
+        rows(
+            &self.db,
+            "SELECT key FROM record WHERE tb = 'file' \
+             AND json_extract(data, '$.abs') = ? AND json_extract(data, '$.host') = ? \
+             AND key != ?",
+            vec![abs.into(), host.into(), keep.into()],
+        )
+        .await
+        .context("look up a path's file records")?
+        .iter()
+        .map(|row| text(row, 0))
+        .collect()
     }
 
-    /// The absolute paths of the files recorded on `host` that were found on
-    /// disk, not expanded out of a container.
+    /// Absolute paths of files on `host` that came from disk, not from inside
+    /// an archive.
     pub async fn top_level_paths(&self, host: &str) -> Result<Vec<String>> {
-        let mut res = self
-            .db
-            .query(
-                "SELECT VALUE abs FROM file \
-                 WHERE host = $host AND abs != NONE AND count(->contained_in) = 0",
-            )
-            .bind(("host", host.to_string()))
-            .await
-            .context("list top-level files")?;
-        let mut paths: Vec<String> = res.take(0)?;
+        let mut paths: Vec<String> = rows(
+            &self.db,
+            "SELECT DISTINCT json_extract(r.data, '$.abs') FROM record r \
+             WHERE r.tb = 'file' AND json_extract(r.data, '$.host') = ? \
+             AND json_extract(r.data, '$.abs') IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM edge e \
+                             WHERE e.rel = 'contained_in' AND e.src = 'file:' || r.key)",
+            vec![host.into()],
+        )
+        .await
+        .context("list top-level files")?
+        .iter()
+        .map(|row| text(row, 0))
+        .collect::<Result<_>>()?;
         paths.sort_unstable();
         paths.dedup();
         Ok(paths)
     }
 
-    /// Delete the file records keyed `keys`, everything expanded out of them
-    /// (transitively), and their findings and edges.
+    /// Delete these files, anything extracted from them, and their findings.
     pub async fn drop_files(&self, keys: &[String]) -> Result<()> {
         if keys.is_empty() {
             return Ok(());
         }
-        let mut all: Vec<RecordId> = keys
-            .iter()
-            .map(|k| RecordId::new("file", k.as_str()))
-            .collect();
-        let mut seen: std::collections::HashSet<String> = all.iter().map(ToSql::to_sql).collect();
-        let mut frontier = all.clone();
-        while !frontier.is_empty() {
-            let mut res = self
-                .db
-                .query("SELECT VALUE in FROM contained_in WHERE out IN $ids")
-                .bind(("ids", frontier))
-                .await
-                .context("find expanded files")?;
-            let kids: Vec<RecordId> = res.take(0)?;
-            frontier = kids
-                .into_iter()
-                .filter(|k| seen.insert(k.to_sql()))
-                .collect();
-            all.extend(frontier.iter().cloned());
-        }
-        self.db
-            .query(
-                "BEGIN TRANSACTION; \
-                 FOR $f IN $ids { \
-                   DELETE $f<-in_file<-finding; \
-                   DELETE in_file WHERE out = $f; \
-                   DELETE has_ast WHERE in = $f; \
-                   DELETE has_indicators WHERE in = $f; \
-                   DELETE contained_in WHERE in = $f OR out = $f; \
-                   DELETE includes WHERE out = $f; \
-                   DELETE $f; \
-                 }; \
-                 COMMIT TRANSACTION;",
-            )
-            .bind(("ids", all))
-            .await
-            .context("drop file records")?
-            .check()
-            .context("drop statement failed")?;
+        let ids: Vec<String> = keys.iter().map(|k| node("file", k)).collect();
+        let tx = self.db.begin().await.context("begin")?;
+        // Plus everything extracted from them, recursively.
+        let all: Vec<String> = rows(
+            &tx,
+            "WITH RECURSIVE f(id) AS ( \
+               SELECT value FROM json_each(?) \
+               UNION SELECT e.src FROM edge e JOIN f ON e.rel = 'contained_in' AND e.dst = f.id \
+             ) SELECT id FROM f",
+            vec![json_list(&ids)?],
+        )
+        .await
+        .context("find expanded files")?
+        .iter()
+        .map(|row| text(row, 0))
+        .collect::<Result<_>>()?;
+        let all = json_list(&all)?;
+        exec(
+            &tx,
+            "DELETE FROM record WHERE tb = 'finding' AND key IN \
+             (SELECT substr(src, 9) FROM edge WHERE rel = 'in_file' \
+              AND dst IN (SELECT value FROM json_each(?)))",
+            vec![all.clone()],
+        )
+        .await
+        .context("drop findings")?;
+        exec(
+            &tx,
+            "DELETE FROM record WHERE tb = 'file' AND key IN \
+             (SELECT substr(value, 6) FROM json_each(?))",
+            vec![all],
+        )
+        .await
+        .context("drop file records")?;
+        tx.commit().await.context("commit")?;
         Ok(())
     }
 
-    /// A stat-cache index of every stored file: absolute path → (size, mtime,
-    /// content hash). The engine uses it to skip re-reading files whose size
-    /// and mtime are unchanged since the last scan.
+    /// Path -> (size, mtime, hash) for every stored file. Lets the engine skip
+    /// files whose size and mtime haven't changed.
     pub async fn file_index(&self) -> Result<HashMap<String, FileStat>> {
-        let mut res = self
-            .db
-            .query("SELECT abs, size, mtime, hash, ruleset FROM file")
+        rows(&self.db, "SELECT data FROM record WHERE tb = 'file'", vec![])
             .await
-            .context("load file index")?;
-        let rows: Vec<FileStat> = take_json(&mut res, 0)?;
-        Ok(rows.into_iter().map(|f| (f.abs.clone(), f)).collect())
+            .context("load file index")?
+            .iter()
+            .map(|row| {
+                let f: FileStat = decode(row, 0)?;
+                Ok((f.abs.clone(), f))
+            })
+            .collect()
     }
 
-    /// Which stored files were expanded out of which: container content hash →
-    /// the hashes of the entries found inside it, from the `contained_in` edges.
+    /// Container hash -> hashes of the files extracted from it.
     ///
-    /// This is the other half of the stat cache. [`file_index`](Self::file_index)
-    /// answers "has this path changed?", but a container that has not changed
-    /// still *stands for* the files inside it, and those have no path of their
-    /// own for the walk to visit. Without this the engine could only re-attach
-    /// an unchanged archive itself to the new scan, leaving its contents out of
-    /// `includes` — where [`gc`](Self::gc) would delete them as unreferenced.
+    /// When an archive is unchanged the engine skips it, but the new scan
+    /// still has to include its contents or [`gc`](Self::gc) would delete
+    /// them. This is how it finds them.
     pub async fn containment_index(&self) -> Result<HashMap<String, Vec<String>>> {
-        #[derive(Deserialize)]
-        struct Edge {
-            inner: String,
-            container: String,
-        }
-        let mut res = self
-            .db
-            .query("SELECT record::id(`in`) AS inner, record::id(`out`) AS container FROM contained_in")
-            .await
-            .context("load containment index")?;
-        let rows: Vec<Edge> = take_json(&mut res, 0)?;
         let mut map: HashMap<String, Vec<String>> = HashMap::new();
-        for e in rows {
-            map.entry(e.container).or_default().push(e.inner);
+        for row in rows(
+            &self.db,
+            "SELECT substr(src, 6), substr(dst, 6) FROM edge \
+             WHERE rel = 'contained_in' ORDER BY rowid",
+            vec![],
+        )
+        .await
+        .context("load containment index")?
+        {
+            map.entry(text(&row, 1)?).or_default().push(text(&row, 0)?);
         }
         Ok(map)
     }
 
-    /// Delete all findings attached to a file (and their edges), so a rescan
-    /// replaces them instead of piling up duplicates.
+    /// Delete a file's findings so a rescan doesn't duplicate them.
     pub async fn clear_findings(&self, file_hash: &str) -> Result<()> {
-        self.db
-            .query(
-                // Walk from the file record to its own findings. A
-                // `WHERE` over the finding table instead visits every
-                // finding in the store, once per file scanned.
-                "DELETE $file<-in_file<-finding; DELETE $file<-in_file;",
-            )
-            .bind(("file", RecordId::new("file", file_hash)))
-            .await
-            .context("clear findings")?
-            .check()
-            .context("clear findings statement failed")?;
-        Ok(())
+        clear_file_findings(&self.db, file_hash).await
     }
 
-    /// Relate an expanded file to the container (archive) it came from, so the
-    /// graph records that `inner` lives inside `container`. Idempotent.
+    /// Record that `inner` was extracted from `container`.
     pub async fn relate_contained_in(&self, inner_hash: &str, container_hash: &str) -> Result<()> {
-        self.db
-            .query(
-                "DELETE $inner->contained_in WHERE out = $container; \
-                 RELATE $inner->contained_in->$container;",
-            )
-            .bind(("inner", RecordId::new("file", inner_hash)))
-            .bind(("container", RecordId::new("file", container_hash)))
-            .await
-            .context("relate contained_in")?
-            .check()
-            .context("contained_in statement failed")?;
-        Ok(())
+        relate(
+            &self.db,
+            "contained_in",
+            &node("file", inner_hash),
+            &node("file", container_hash),
+        )
+        .await
     }
 
-    /// Store a file's AST (keyed by the file's content hash, so it dedups with
-    /// the file) and relate the file to it with `has_ast`. Idempotent.
+    /// Store a file's AST, keyed by the file's hash.
     pub async fn upsert_ast(
         &self,
         file_hash: &str,
         lang: &str,
         symbols: &serde_json::Value,
     ) -> Result<()> {
-        self.db
-            .query(
-                "UPSERT type::record('ast', $h) CONTENT { lang: $lang, symbols: $symbols }; \
-                 DELETE $file->has_ast; \
-                 RELATE $file->has_ast->(type::record('ast', $h));",
-            )
-            .bind(("h", file_hash.to_string()))
-            .bind(("lang", lang.to_string()))
-            .bind(("symbols", symbols.clone()))
-            .bind(("file", RecordId::new("file", file_hash)))
+        let data = to_json(&serde_json::json!({ "lang": lang, "symbols": symbols }))?;
+        let tx = self.db.begin().await.context("begin")?;
+        attach(&tx, "has_ast", "ast", file_hash, data)
             .await
-            .context("upsert ast")?
-            .check()
-            .context("ast statement failed")?;
+            .context("upsert ast")?;
+        tx.commit().await.context("commit")?;
         Ok(())
     }
 
-    /// Store a file's extracted indicators (keyed by content hash) and relate
-    /// the file to them with `has_indicators`. Idempotent.
+    /// Store a file's indicators, keyed by the file's hash.
     pub async fn upsert_indicators(
         &self,
         file_hash: &str,
         indicators: &serde_json::Value,
     ) -> Result<()> {
-        self.db
-            .query(
-                "UPSERT type::record('indicators', $h) CONTENT $ind; \
-                 DELETE $file->has_indicators; \
-                 RELATE $file->has_indicators->(type::record('indicators', $h));",
-            )
-            .bind(("h", file_hash.to_string()))
-            .bind(("ind", indicators.clone()))
-            .bind(("file", RecordId::new("file", file_hash)))
+        let tx = self.db.begin().await.context("begin")?;
+        attach(&tx, "has_indicators", "indicators", file_hash, to_json(indicators)?)
             .await
-            .context("upsert indicators")?
-            .check()
-            .context("indicators statement failed")?;
+            .context("upsert indicators")?;
+        tx.commit().await.context("commit")?;
         Ok(())
     }
 
-    /// Create a finding record and relate it to the file it was found in.
+    /// Add one finding to a file.
     pub async fn add_finding(&self, m: &Match, file_hash: &str) -> Result<()> {
-        self.db
-            .query("LET $f = (CREATE finding CONTENT $data)[0].id; RELATE $f->in_file->$file;")
-            .bind(("data", to_json(&m)?))
-            .bind(("file", RecordId::new("file", file_hash)))
+        let tx = self.db.begin().await.context("begin")?;
+        insert_finding(&tx, to_json(m)?, file_hash)
             .await
-            .context("create finding")?
-            .check()
-            .context("finding statement failed")?;
+            .context("create finding")?;
+        tx.commit().await.context("commit")?;
         Ok(())
     }
 
-    /// Write one scanned file and everything found in it (its findings, AST,
-    /// indicators and container edge) in a single transaction: one round
-    /// trip per file, which is what a scan of thousands of files pays for.
-    /// Replaces whatever was stored for this file before.
+    /// Write a file with its findings, AST, indicators and container edge in
+    /// one transaction, replacing what was stored for it before.
     pub async fn write_file(&self, w: &FileWrite<'_>) -> Result<()> {
-        let mut sql = String::from(
-            "BEGIN TRANSACTION; \
-             UPSERT $file CONTENT $meta; UPDATE $file SET ruleset = $ruleset; \
-             DELETE $file<-in_file<-finding; DELETE $file<-in_file; ",
-        );
-        if !w.matches.is_empty() {
-            sql.push_str(
-                "FOR $m IN $data { \
-                   LET $f = (CREATE finding CONTENT $m)[0].id; \
-                   RELATE $f->in_file->$file; \
-                 }; ",
-            );
+        let hash = w.meta.hash.as_str();
+        let mut meta = serde_json::to_value(w.meta).context("encode file")?;
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert("ruleset".into(), w.ruleset.into());
         }
-        if w.ast.is_some() {
-            sql.push_str(
-                "UPSERT type::record('ast', $h) CONTENT { lang: $lang, symbols: $symbols }; \
-                 DELETE $file->has_ast; \
-                 RELATE $file->has_ast->(type::record('ast', $h)); ",
-            );
+        let tx = self.db.begin().await.context("begin")?;
+        let result: Result<()> = async {
+            put(&tx, "file", hash, meta.to_string()).await?;
+            clear_file_findings(&tx, hash).await?;
+            for m in w.matches {
+                let row = FindingRow {
+                    m,
+                    redacted: w.redacted,
+                };
+                insert_finding(&tx, to_json(&row)?, hash).await?;
+            }
+            if let Some((lang, symbols)) = &w.ast {
+                let data = to_json(&serde_json::json!({ "lang": lang, "symbols": symbols }))?;
+                attach(&tx, "has_ast", "ast", hash, data).await?;
+            }
+            if let Some(ind) = &w.indicators {
+                attach(&tx, "has_indicators", "indicators", hash, to_json(ind)?).await?;
+            }
+            if let Some(container) = w.contained_in {
+                relate(&tx, "contained_in", &node("file", hash), &node("file", container))
+                    .await?;
+            }
+            Ok(())
         }
-        if w.indicators.is_some() {
-            sql.push_str(
-                "UPSERT type::record('indicators', $h) CONTENT $ind; \
-                 DELETE $file->has_indicators; \
-                 RELATE $file->has_indicators->(type::record('indicators', $h)); ",
-            );
-        }
-        if w.contained_in.is_some() {
-            sql.push_str(
-                "DELETE $file->contained_in WHERE out = $container; \
-                 RELATE $file->contained_in->$container; ",
-            );
-        }
-        sql.push_str("COMMIT TRANSACTION;");
-        let (lang, symbols) = match &w.ast {
-            Some((lang, symbols)) => (lang.to_string(), symbols.clone()),
-            None => (String::new(), serde_json::Value::Null),
-        };
-        self.db
-            .query(sql)
-            .bind(("file", RecordId::new("file", w.meta.hash.as_str())))
-            .bind(("h", w.meta.hash.clone()))
-            .bind(("meta", to_json(&w.meta)?))
-            .bind(("ruleset", w.ruleset.to_string()))
-            .bind((
-                "data",
-                serde_json::to_value(
-                    w.matches
-                        .iter()
-                        .map(|m| FindingRow {
-                            m,
-                            redacted: w.redacted,
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .context("serialize findings")?,
-            ))
-            .bind(("lang", lang))
-            .bind(("symbols", symbols))
-            .bind(("ind", w.indicators.clone().unwrap_or_default()))
-            .bind((
-                "container",
-                RecordId::new("file", w.contained_in.unwrap_or_default()),
-            ))
+        .await;
+        result.with_context(|| format!("store {}", w.meta.path))?;
+        tx.commit()
             .await
-            .with_context(|| format!("store {}", w.meta.path))?
-            .check()
-            .with_context(|| format!("store statement failed for {}", w.meta.path))?;
+            .with_context(|| format!("commit {}", w.meta.path))?;
         Ok(())
     }
 
-    /// Store several findings for one file in a single query: a file with
-    /// thousands of matches costs one round trip, not thousands.
+    /// Add findings to a file in one transaction.
     pub async fn add_findings(&self, ms: &[Match], file_hash: &str) -> Result<()> {
         if ms.is_empty() {
             return Ok(());
         }
-        self.db
-            .query(
-                "FOR $m IN $data { \
-                   LET $f = (CREATE finding CONTENT $m)[0].id; \
-                   RELATE $f->in_file->$file; \
-                 };",
-            )
-            .bind(("data", to_json(&ms)?))
-            .bind(("file", RecordId::new("file", file_hash)))
-            .await
-            .context("create findings")?
-            .check()
-            .context("findings statement failed")?;
+        let tx = self.db.begin().await.context("begin")?;
+        for m in ms {
+            insert_finding(&tx, to_json(m)?, file_hash)
+                .await
+                .context("create findings")?;
+        }
+        tx.commit().await.context("commit")?;
         Ok(())
     }
 
-    /// Write the scan record and its `includes` edges to every scanned file.
+    /// Save a scan and link it to the files it covered.
     pub async fn commit_scan(&self, scan: &ScanRecord, file_hashes: &[String]) -> Result<()> {
-        self.db
-            .query(
-                "LET $s = (CREATE scan CONTENT $data)[0].id; \
-                 FOR $h IN $hashes { RELATE $s->includes->(type::record('file', $h)); };",
-            )
-            .bind(("data", to_json(&scan)?))
-            .bind(("hashes", file_hashes.to_vec()))
+        let key = random_key()?;
+        let tx = self.db.begin().await.context("begin")?;
+        put(&tx, "scan", &key, to_json(scan)?)
             .await
-            .context("create scan record")?
-            .check()
-            .context("scan statement failed")?;
+            .context("create scan record")?;
+        exec(
+            &tx,
+            "INSERT OR IGNORE INTO edge (rel, src, dst) \
+             SELECT 'includes', ?, 'file:' || value FROM json_each(?)",
+            vec![node("scan", &key).into(), json_list(file_hashes)?],
+        )
+        .await
+        .context("relate scan to its files")?;
+        tx.commit().await.context("commit")?;
         Ok(())
     }
 
-    /// Query stored findings. `filter` is either empty (all), `key=value` for
-    /// an allowed field (`rule`, `cwe`, `severity`, `path`), or free text
-    /// matched against the rule name.
-    ///
-    /// The field name is checked against a whitelist because identifiers can't
-    /// be bound as `$params` — only the *value* side is user-controlled text.
+    /// Stored findings, worst first. `filter`: empty, `field=value` (`rule`,
+    /// `cwe`, `severity`, `path`, `run`), or text to look for in the rule name.
     pub async fn search_findings(&self, filter: &str) -> Result<Vec<Match>> {
-        let plan = FilterPlan::parse(filter, "SELECT * OMIT id FROM finding")?;
-        let mut rows: Vec<Match> = plan.run(&self.db).await.context("search findings")?;
-        // Worst-first: highest severity leads so the most serious findings are
-        // seen first; unrated findings sort last. Stable, so same-severity
-        // findings keep their storage order.
-        rows.sort_by_key(|m| std::cmp::Reverse(m.severity.map(|s| s.weight() + 1).unwrap_or(0)));
+        let found = FilterPlan::parse(filter)?
+            .run(&self.db)
+            .await
+            .context("search findings")?;
+        let mut rows: Vec<Match> = found
+            .into_iter()
+            .map(|(_, data)| serde_json::from_value(data).context("decode finding"))
+            .collect::<Result<_>>()?;
+        worst_first(&mut rows, |m| m);
         Ok(rows)
     }
 
-    /// Stored findings with their record ids and redaction flags, worst first
-    /// like [`search_findings`](Self::search_findings), for the same filter.
+    /// Like [`search_findings`](Self::search_findings), with ids and the
+    /// redaction flag.
     pub async fn search_stored(&self, filter: &str) -> Result<Vec<StoredFinding>> {
-        let plan = FilterPlan::parse(
-            filter,
-            "SELECT type::string(id) AS fid, * OMIT id FROM finding",
-        )?;
-        let mut rows: Vec<StoredFinding> = plan.run(&self.db).await.context("search findings")?;
-        rows.sort_by_key(|r| std::cmp::Reverse(r.m.severity.map(|s| s.weight() + 1).unwrap_or(0)));
+        let found = FilterPlan::parse(filter)?
+            .run(&self.db)
+            .await
+            .context("search findings")?;
+        let mut rows: Vec<StoredFinding> = found
+            .into_iter()
+            .map(|(id, data)| {
+                serde_json::from_value(with_id(data, "fid", id)).context("decode finding")
+            })
+            .collect::<Result<_>>()?;
+        worst_first(&mut rows, |r| &r.m);
         Ok(rows)
     }
 
-    /// Export the whole graph as a portable snapshot: every record table and
-    /// every edge table, keyed by name. Content-addressed record ids make the
-    /// result stable and deduplicated — suitable for CBOR (or JSON) export and
-    /// diffing between hosts.
+    /// Dump every node and edge as JSON, grouped by kind. Ids come from content
+    /// hashes, so dumps from two machines can be diffed.
     pub async fn export_snapshot(&self) -> Result<serde_json::Value> {
         let mut tables = serde_json::Map::new();
-        // Record tables: keep every field, but stringify the RecordId id (which
-        // JSON can't represent as-is) so the snapshot is plain JSON/CBOR.
-        const RECORD_TABLES: &[&str] = &[
-            "file",
-            "ast",
-            "indicators",
-            "source",
-            "dataset",
-            "rule",
-            "finding",
-            "event",
-            "scan",
-        ];
         for table in RECORD_TABLES {
-            let mut res = self
-                .db
-                .query(format!(
-                    "SELECT type::string(id) AS rid, * OMIT id FROM {table}"
-                ))
-                .await
-                .with_context(|| format!("export {table}"))?;
-            let rows: Vec<serde_json::Value> = res.take(0)?;
-            tables.insert((*table).to_string(), serde_json::Value::Array(rows));
+            let rows_out: Vec<serde_json::Value> = rows(
+                &self.db,
+                "SELECT key, data FROM record WHERE tb = ? ORDER BY key",
+                vec![(*table).into()],
+            )
+            .await
+            .with_context(|| format!("export {table}"))?
+            .iter()
+            .map(|row| Ok(with_id(json(row, 1)?, "rid", node(table, &text(row, 0)?))))
+            .collect::<Result<_>>()?;
+            tables.insert((*table).to_string(), serde_json::Value::Array(rows_out));
         }
-        // Edge tables: just the endpoints, stringified, keyed `from`/`to`.
         for table in EDGE_TABLES {
-            let mut res = self
-                .db
-                .query(format!(
-                    "SELECT type::string(id) AS rid, type::string(`in`) AS `from`, \
-                     type::string(`out`) AS `to` FROM {table}"
-                ))
-                .await
-                .with_context(|| format!("export edge {table}"))?;
-            let rows: Vec<serde_json::Value> = res.take(0)?;
-            tables.insert((*table).to_string(), serde_json::Value::Array(rows));
+            let rows_out: Vec<serde_json::Value> = rows(
+                &self.db,
+                "SELECT rowid, src, dst FROM edge WHERE rel = ? ORDER BY src, dst",
+                vec![(*table).into()],
+            )
+            .await
+            .with_context(|| format!("export edge {table}"))?
+            .iter()
+            .map(|row| {
+                Ok(serde_json::json!({
+                    "rid": node(table, &int(row, 0)?.to_string()),
+                    "from": text(row, 1)?,
+                    "to": text(row, 2)?,
+                }))
+            })
+            .collect::<Result<_>>()?;
+            tables.insert((*table).to_string(), serde_json::Value::Array(rows_out));
         }
         Ok(serde_json::json!({
             "version": 1,
-            "namespace": NAMESPACE,
+            "namespace": "exfil",
             "tables": tables,
         }))
     }
 
-    /// Garbage-collect the findings store: keep only the most recent scan and
-    /// delete everything not reachable from it — older scan records, file
-    /// records they alone referenced (e.g. superseded content versions), and
-    /// the findings, ASTs, and edges hanging off those files. Returns what was
-    /// removed. A store with zero or one scan is left untouched.
+    /// Keep the latest scan and delete everything it doesn't reach: older
+    /// scans, files only they referenced, and those files' findings, ASTs and
+    /// edges. Does nothing without a scan.
     pub async fn gc(&self) -> Result<GcStats> {
-        // The latest scan (by start time). Nothing to prune without one.
-        let mut res = self
-            .db
-            .query("SELECT id, started_at FROM scan ORDER BY started_at DESC LIMIT 1")
-            .await
-            .context("find latest scan")?;
-        // Take the `id` field natively: a RecordId is a SurrealValue, whereas a
-        // serde round-trip would see it rendered as a "scan:…" string.
-        let latest: Vec<RecordId> = res.take((0, "id"))?;
-        let Some(latest) = latest.into_iter().next() else {
+        let latest = rows(
+            &self.db,
+            "SELECT key FROM record WHERE tb = 'scan' \
+             ORDER BY json_extract(data, '$.started_at') DESC LIMIT 1",
+            vec![],
+        )
+        .await
+        .context("find latest scan")?;
+        let Some(latest) = latest.first() else {
             return Ok(GcStats::default());
         };
+        let latest = text(latest, 0)?;
 
         let before = self.gc_counts().await?;
-
-        // Drop older scans and their includes edges, then anything no longer
-        // referenced by a surviving includes edge.
-        self.db
-            .query(
-                "DELETE includes WHERE in != $latest; \
-                 DELETE scan WHERE id != $latest; \
-                 LET $live = (SELECT VALUE out FROM includes); \
-                 DELETE in_file WHERE out NOT IN $live; \
-                 DELETE has_ast WHERE in NOT IN $live; \
-                 DELETE has_indicators WHERE in NOT IN $live; \
-                 DELETE contained_in WHERE in NOT IN $live OR out NOT IN $live; \
-                 DELETE finding WHERE count(->in_file) = 0; \
-                 DELETE has_event WHERE in NOT IN (SELECT VALUE id FROM finding); \
-                 DELETE event WHERE count(<-has_event) = 0; \
-                 DELETE ast WHERE count(<-has_ast) = 0; \
-                 DELETE indicators WHERE count(<-has_indicators) = 0; \
-                 DELETE file WHERE id NOT IN $live;",
-            )
-            .bind(("latest", latest))
-            .await
-            .context("gc sweep")?
-            .check()
-            .context("gc statement failed")?;
+        const LIVE: &str = "(SELECT dst FROM edge WHERE rel = 'includes')";
+        let tx = self.db.begin().await.context("begin")?;
+        // Their `includes` edges go with them (trigger).
+        exec(
+            &tx,
+            "DELETE FROM record WHERE tb = 'scan' AND key != ?",
+            vec![latest.into()],
+        )
+        .await?;
+        for sql in [
+            format!("DELETE FROM edge WHERE rel = 'in_file' AND dst NOT IN {LIVE}"),
+            format!(
+                "DELETE FROM edge WHERE rel IN ('has_ast', 'has_indicators') \
+                 AND src NOT IN {LIVE}"
+            ),
+            format!(
+                "DELETE FROM edge WHERE rel = 'contained_in' \
+                 AND (src NOT IN {LIVE} OR dst NOT IN {LIVE})"
+            ),
+            "DELETE FROM record WHERE tb = 'finding' AND NOT EXISTS \
+             (SELECT 1 FROM edge WHERE rel = 'in_file' AND src = 'finding:' || record.key)"
+                .to_string(),
+            "DELETE FROM record WHERE tb = 'event' AND NOT EXISTS \
+             (SELECT 1 FROM edge WHERE rel = 'has_event' AND dst = 'event:' || record.key)"
+                .to_string(),
+            "DELETE FROM record WHERE tb = 'ast' AND NOT EXISTS \
+             (SELECT 1 FROM edge WHERE rel = 'has_ast' AND dst = 'ast:' || record.key)"
+                .to_string(),
+            "DELETE FROM record WHERE tb = 'indicators' AND NOT EXISTS \
+             (SELECT 1 FROM edge WHERE rel = 'has_indicators' \
+              AND dst = 'indicators:' || record.key)"
+                .to_string(),
+            format!("DELETE FROM record WHERE tb = 'file' AND 'file:' || key NOT IN {LIVE}"),
+        ] {
+            exec(&tx, &sql, vec![]).await.context("gc sweep")?;
+        }
+        tx.commit().await.context("commit gc")?;
 
         let after = self.gc_counts().await?;
         Ok(GcStats {
@@ -910,241 +1013,201 @@ impl Store {
         })
     }
 
-    /// `(scans, files, findings)` counts, for gc deltas.
+    async fn count(&self, tb: &str) -> Result<u64> {
+        let found = rows(
+            &self.db,
+            "SELECT count(*) FROM record WHERE tb = ?",
+            vec![tb.into()],
+        )
+        .await?;
+        Ok(found.first().map(|r| int(r, 0)).transpose()?.unwrap_or(0) as u64)
+    }
+
+    /// `(scans, files, findings)`.
     async fn gc_counts(&self) -> Result<(u64, u64, u64)> {
-        let mut res = self
-            .db
-            .query("SELECT count() AS n FROM scan GROUP ALL")
-            .query("SELECT count() AS n FROM file GROUP ALL")
-            .query("SELECT count() AS n FROM finding GROUP ALL")
-            .await
-            .context("gc counts")?;
-        let n =
-            |rows: Vec<serde_json::Value>| rows.first().and_then(|r| r["n"].as_u64()).unwrap_or(0);
-        Ok((n(res.take(0)?), n(res.take(1)?), n(res.take(2)?)))
+        Ok((
+            self.count("scan").await?,
+            self.count("file").await?,
+            self.count("finding").await?,
+        ))
     }
 
-    /// Whole-store counts for reports: `(files, scans)`.
+    /// `(files, scans)`.
     pub async fn counts(&self) -> Result<(u64, u64)> {
-        let mut res = self
-            .db
-            .query("SELECT count() AS n FROM file GROUP ALL")
-            .query("SELECT count() AS n FROM scan GROUP ALL")
-            .await
-            .context("count store")?;
-        let files: Vec<serde_json::Value> = res.take(0)?;
-        let scans: Vec<serde_json::Value> = res.take(1)?;
-        let n =
-            |rows: Vec<serde_json::Value>| rows.first().and_then(|r| r["n"].as_u64()).unwrap_or(0);
-        Ok((n(files), n(scans)))
+        Ok((self.count("file").await?, self.count("scan").await?))
     }
 
-    /// Every recorded run, newest first. Backs `exfil run list`.
+    /// All runs, newest first (`exfil run list`).
     pub async fn list_runs(&self) -> Result<Vec<ScanRecord>> {
-        let mut res = self
-            .db
-            .query("SELECT * OMIT id FROM scan ORDER BY started_at DESC")
-            .await
-            .context("list runs")?;
-        take_json(&mut res, 0)
+        rows(
+            &self.db,
+            "SELECT data FROM record WHERE tb = 'scan' \
+             ORDER BY json_extract(data, '$.started_at') DESC",
+            vec![],
+        )
+        .await
+        .context("list runs")?
+        .iter()
+        .map(|row| decode(row, 0))
+        .collect()
     }
 
-    /// One run by name, or `None`. When two runs share a name — nothing stops
-    /// `--name nightly` twice — the most recent wins, which is what "the
-    /// nightly run" means in practice.
+    /// A run by name. If the name was used more than once, the newest.
     pub async fn get_run(&self, name: &str) -> Result<Option<ScanRecord>> {
-        let mut res = self
-            .db
-            .query("SELECT * OMIT id FROM scan WHERE name = $n ORDER BY started_at DESC LIMIT 1")
-            .bind(("n", name.to_string()))
-            .await
-            .context("get run")?;
-        let rows: Vec<ScanRecord> = take_json(&mut res, 0)?;
-        Ok(rows.into_iter().next())
+        rows(
+            &self.db,
+            "SELECT data FROM record WHERE tb = 'scan' AND json_extract(data, '$.name') = ? \
+             ORDER BY json_extract(data, '$.started_at') DESC LIMIT 1",
+            vec![name.into()],
+        )
+        .await
+        .context("get run")?
+        .first()
+        .map(|row| decode(row, 0))
+        .transpose()
     }
 
-    /// Forget every run with this name, returning how many were removed.
-    ///
-    /// Only the run records and their `includes` edges go: the files and
-    /// findings they point at are shared with other runs and are left for
-    /// [`Store::gc`] to collect once nothing references them. Removing a run
-    /// must not silently delete findings another run still stands behind.
+    /// Delete the runs with this name and return how many there were. Their
+    /// files and findings may belong to other runs too, so those are left for
+    /// [`Store::gc`].
     pub async fn remove_run(&self, name: &str) -> Result<u64> {
-        let mut res = self
-            .db
-            .query("SELECT count() AS n FROM scan WHERE name = $n GROUP ALL")
-            .query("DELETE scan WHERE name = $n")
-            .bind(("n", name.to_string()))
-            .await
-            .context("remove run")?;
-        let rows: Vec<serde_json::Value> = res.take(0)?;
-        Ok(rows.first().and_then(|r| r["n"].as_u64()).unwrap_or(0))
+        exec(
+            &self.db,
+            "DELETE FROM record WHERE tb = 'scan' AND json_extract(data, '$.name') = ?",
+            vec![name.into()],
+        )
+        .await
+        .context("remove run")
     }
 
-    /// Store a dataset and its rules in the catalog: upsert the dataset record
-    /// (with a denormalized rule count), content-address each rule (so the same
-    /// rule shared by two datasets dedups), and relate rules to the dataset with
-    /// `from_dataset`. Replaces the dataset's previous rule set. Returns the
-    /// number of rules stored.
+    /// Store a dataset and its rules, replacing its old rule set. Rules are
+    /// keyed by content, so one shared by two datasets is stored once. Returns
+    /// the rule count.
     pub async fn upsert_dataset(&self, dataset: &Dataset) -> Result<usize> {
         let name = dataset.name.as_str();
         let count = dataset.rules.len();
-        // Dataset record + clear its old rule edges (rules may have changed).
-        self.db
-            .query(
-                "UPSERT type::record('dataset', $name) CONTENT { name: $name, rules: $count }; \
-                 DELETE from_dataset WHERE out = type::record('dataset', $name);",
-            )
-            .bind(("name", name.to_string()))
-            .bind(("count", count))
-            .await
-            .with_context(|| format!("upsert dataset {name}"))?
-            .check()
-            .context("dataset statement failed")?;
-
+        let ds = node("dataset", name);
+        let tx = self.db.begin().await.context("begin")?;
+        put(
+            &tx,
+            "dataset",
+            name,
+            to_json(&serde_json::json!({ "name": name, "rules": count }))?,
+        )
+        .await
+        .with_context(|| format!("upsert dataset {name}"))?;
+        exec(
+            &tx,
+            "DELETE FROM edge WHERE rel = 'from_dataset' AND dst = ?",
+            vec![ds.clone().into()],
+        )
+        .await?;
         for rule in &dataset.rules {
             let id = rule_id(rule);
-            self.db
-                .query(
-                    "UPSERT type::record('rule', $id) CONTENT $rule; \
-                     RELATE (type::record('rule', $id))->from_dataset->(type::record('dataset', $name));",
-                )
-                .bind(("id", id))
-                .bind(("rule", to_json(&rule)?))
-                .bind(("name", name.to_string()))
+            put(&tx, "rule", &id, to_json(rule)?)
                 .await
-                .with_context(|| format!("store rule {}", rule.name))?
-                .check()
-                .context("rule statement failed")?;
+                .with_context(|| format!("store rule {}", rule.name))?;
+            relate(&tx, "from_dataset", &node("rule", &id), &ds).await?;
         }
+        tx.commit().await.context("commit dataset")?;
         Ok(count)
     }
 
-    /// Findings with their record ids, for normalization/enrichment passes.
-    /// Returns `(finding_id, Match)` pairs matching the (optional) `filter`.
+    /// `(id, finding)` pairs for `filter`, for the normalize/enrich passes.
     pub async fn findings_with_ids(&self, filter: &str) -> Result<Vec<(String, Match)>> {
-        #[derive(Deserialize)]
-        struct Row {
-            fid: String,
-            #[serde(flatten)]
-            m: Match,
-        }
-        // The same parser `search_findings` uses. This used to re-implement the
-        // grammar and drifted: it omitted `run`, and split on `=` without
-        // trimming, so `rule = aws` was an error here and a match there.
-        let plan = FilterPlan::parse(
-            filter,
-            "SELECT type::string(id) AS fid, * OMIT id FROM finding",
-        )?;
-        let rows: Vec<Row> = plan.run(&self.db).await.context("findings with ids")?;
-        Ok(rows.into_iter().map(|r| (r.fid, r.m)).collect())
+        FilterPlan::parse(filter)?
+            .run(&self.db)
+            .await
+            .context("findings with ids")?
+            .into_iter()
+            .map(|(id, data)| Ok((id, serde_json::from_value(data).context("decode finding")?)))
+            .collect()
     }
 
-    /// Store a normalized CIM event and relate the finding to it with
-    /// `has_event`. Idempotent per finding (replaces any prior event).
+    /// Set a finding's CIM event, replacing any previous one.
     pub async fn upsert_event(&self, finding_id: &str, event: &serde_json::Value) -> Result<()> {
-        let fid = record_id(finding_id)?;
-        self.db
-            .query(
-                "DELETE event WHERE id IN (SELECT VALUE out FROM has_event WHERE in = $f); \
-                 DELETE has_event WHERE in = $f; \
-                 LET $e = (CREATE event CONTENT $data)[0].id; \
-                 RELATE $f->has_event->$e;",
-            )
-            .bind(("f", fid))
-            .bind(("data", event.clone()))
-            .await
-            .context("upsert event")?
-            .check()
-            .context("event statement failed")?;
+        if !finding_id.contains(':') {
+            bail!("record id {finding_id:?} is not table:key");
+        }
+        let key = random_key()?;
+        let tx = self.db.begin().await.context("begin")?;
+        exec(
+            &tx,
+            "DELETE FROM record WHERE tb = 'event' AND key IN \
+             (SELECT substr(dst, 7) FROM edge WHERE rel = 'has_event' AND src = ?)",
+            vec![finding_id.into()],
+        )
+        .await
+        .context("replace event")?;
+        put(&tx, "event", &key, to_json(event)?).await?;
+        relate(&tx, "has_event", finding_id, &node("event", &key)).await?;
+        tx.commit().await.context("commit event")?;
         Ok(())
     }
 
-    /// Count normalized events per CIM category, most-frequent first.
+    /// Event counts per CIM category, largest first.
     pub async fn event_summary(&self) -> Result<Vec<(String, u64)>> {
-        #[derive(Deserialize)]
-        struct Row {
-            category: String,
-            n: u64,
-        }
-        let mut res = self
-            .db
-            .query("SELECT category, count() AS n FROM event GROUP BY category")
-            .await
-            .context("event summary")?;
-        let mut rows: Vec<Row> = take_json(&mut res, 0)?;
-        rows.sort_by(|a, b| b.n.cmp(&a.n).then(a.category.cmp(&b.category)));
-        Ok(rows.into_iter().map(|r| (r.category, r.n)).collect())
+        let mut out: Vec<(String, u64)> = rows(
+            &self.db,
+            "SELECT json_extract(data, '$.category'), count(*) FROM record \
+             WHERE tb = 'event' GROUP BY 1",
+            vec![],
+        )
+        .await
+        .context("event summary")?
+        .iter()
+        .map(|row| Ok((text(row, 0)?, int(row, 1)? as u64)))
+        .collect::<Result<_>>()?;
+        out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        Ok(out)
     }
 
-    /// Every stored indicators node as `(file_hash, domains)`. Used by the DNS
-    /// checker to resolve domains observed during a scan. The `indicators`
-    /// record id is the file's content hash (keyed alongside the file).
+    /// `(file hash, domains)` for every file with domains, for the DNS check.
     pub async fn indicator_domains(&self) -> Result<Vec<(String, Vec<String>)>> {
         #[derive(Deserialize)]
         struct Row {
-            iid: String,
             #[serde(default)]
             domains: Vec<String>,
         }
-        let mut res = self
-            .db
-            .query("SELECT type::string(id) AS iid, domains FROM indicators")
-            .await
-            .context("list indicator domains")?;
-        let rows: Vec<Row> = take_json(&mut res, 0)?;
-        Ok(rows
-            .into_iter()
-            .filter(|r| !r.domains.is_empty())
-            .map(|r| {
-                // `iid` is `indicators:<hash>`; the file hash is the key part.
-                let hash = r.iid.split_once(':').map(|(_, k)| k).unwrap_or(&r.iid);
-                (hash.to_string(), r.domains)
-            })
-            .collect())
+        let mut out = Vec::new();
+        for row in rows(
+            &self.db,
+            "SELECT key, data FROM record WHERE tb = 'indicators' ORDER BY key",
+            vec![],
+        )
+        .await
+        .context("list indicator domains")?
+        {
+            let r: Row = decode(&row, 1)?;
+            if !r.domains.is_empty() {
+                out.push((text(&row, 0)?, r.domains));
+            }
+        }
+        Ok(out)
     }
 
-    /// List records of a table as `(record_id, label)` for browsing, capped at
-    /// `limit`. `kind` must be a known record table (whitelisted, since it is
-    /// interpolated into the query — table names can't be bound as `$params`).
+    /// Up to `limit` records of `kind` as `(id, label)`, for browsing.
     pub async fn list_records(&self, kind: &str, limit: usize) -> Result<Vec<(String, String)>> {
-        const TABLES: &[&str] = &[
-            "file",
-            "ast",
-            "indicators",
-            "source",
-            "dataset",
-            "rule",
-            "finding",
-            "event",
-            "scan",
-        ];
-        if !TABLES.contains(&kind) {
+        if !RECORD_TABLES.contains(&kind) {
             bail!("unknown record table {kind:?}");
         }
-        let mut res = self
-            .db
-            .query(format!(
-                "SELECT type::string(id) AS rid, * OMIT id FROM {kind} LIMIT {limit}"
-            ))
-            .await
-            .with_context(|| format!("list {kind}"))?;
-        let rows: Vec<serde_json::Value> = res.take(0)?;
-        Ok(rows
-            .into_iter()
-            .map(|v| {
-                let id = v
-                    .get("rid")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let label = node_label(kind, &v).unwrap_or_else(|| id.clone());
-                (id, label)
-            })
-            .collect())
+        rows(
+            &self.db,
+            "SELECT key, data FROM record WHERE tb = ? ORDER BY key LIMIT ?",
+            vec![kind.into(), (limit.min(i64::MAX as usize) as i64).into()],
+        )
+        .await
+        .with_context(|| format!("list {kind}"))?
+        .iter()
+        .map(|row| {
+            let id = node(kind, &text(row, 0)?);
+            let label = node_label(kind, &json(row, 1)?).unwrap_or_else(|| id.clone());
+            Ok((id, label))
+        })
+        .collect()
     }
 
-    /// List stored datasets as `(name, rule_count)`, alphabetical.
+    /// `(name, rule count)` per dataset, by name.
     pub async fn list_datasets(&self) -> Result<Vec<(String, u64)>> {
         #[derive(Deserialize)]
         struct Row {
@@ -1152,26 +1215,24 @@ impl Store {
             #[serde(default)]
             rules: u64,
         }
-        let mut res = self
-            .db
-            .query("SELECT name, rules FROM dataset ORDER BY name")
-            .await
-            .context("list datasets")?;
-        let rows: Vec<Row> = take_json(&mut res, 0)?;
-        Ok(rows.into_iter().map(|r| (r.name, r.rules)).collect())
+        rows(
+            &self.db,
+            "SELECT data FROM record WHERE tb = 'dataset' ORDER BY json_extract(data, '$.name')",
+            vec![],
+        )
+        .await
+        .context("list datasets")?
+        .iter()
+        .map(|row| {
+            let r: Row = decode(row, 0)?;
+            Ok((r.name, r.rules))
+        })
+        .collect()
     }
 
-    /// Fetch one dataset with its rules, or `None` if absent.
+    /// A dataset with its rules.
     pub async fn get_dataset(&self, name: &str) -> Result<Option<Dataset>> {
-        // Confirm the dataset exists.
-        let mut d = self
-            .db
-            .query("SELECT name FROM type::record('dataset', $name)")
-            .bind(("name", name.to_string()))
-            .await
-            .context("get dataset")?;
-        let names: Vec<serde_json::Value> = d.take(0)?;
-        if names.is_empty() {
+        if get(&self.db, "dataset", name).await?.is_none() {
             return Ok(None);
         }
         let rules = self.rules_of(name).await?;
@@ -1181,61 +1242,59 @@ impl Store {
         }))
     }
 
-    /// The rules related to one dataset.
     async fn rules_of(&self, name: &str) -> Result<Vec<Rule>> {
-        let mut res = self
-            .db
-            .query(
-                "SELECT * OMIT id FROM rule \
-                 WHERE ->from_dataset->dataset CONTAINS type::record('dataset', $name)",
-            )
-            .bind(("name", name.to_string()))
-            .await
-            .context("rules of dataset")?;
-        take_json(&mut res, 0)
+        rows(
+            &self.db,
+            "SELECT r.data FROM edge e JOIN record r ON r.tb = 'rule' AND r.key = substr(e.src, 6) \
+             WHERE e.rel = 'from_dataset' AND e.dst = ? ORDER BY r.rowid",
+            vec![node("dataset", name).into()],
+        )
+        .await
+        .context("rules of dataset")?
+        .iter()
+        .map(|row| decode(row, 0))
+        .collect()
     }
 
-    /// Every rule reachable from a dataset (what a scan applies). Deduplicated
-    /// by content-addressed id at the storage layer.
+    /// Every rule that belongs to some dataset, i.e. what a scan uses.
     pub async fn all_rules(&self) -> Result<Vec<Rule>> {
-        let mut res = self
-            .db
-            .query("SELECT * OMIT id FROM rule WHERE count(->from_dataset) > 0")
-            .await
-            .context("all rules")?;
-        take_json(&mut res, 0)
+        rows(
+            &self.db,
+            "SELECT r.data FROM record r WHERE r.tb = 'rule' AND EXISTS \
+             (SELECT 1 FROM edge e WHERE e.rel = 'from_dataset' AND e.src = 'rule:' || r.key) \
+             ORDER BY r.key",
+            vec![],
+        )
+        .await
+        .context("all rules")?
+        .iter()
+        .map(|row| decode(row, 0))
+        .collect()
     }
 
-    /// Store (or refresh) the MITRE CWE catalog: reference data used to enrich
-    /// findings, keyed by the numeric CWE id. Idempotent per entry. The struct's
-    /// `id` field is not stored (it clashes with the record id); it is
-    /// reconstructed from the key on read.
+    /// Store or refresh MITRE CWE entries, keyed by the number (`798`).
     pub async fn upsert_cwe(&self, entries: &[CweEntry]) -> Result<usize> {
+        let tx = self.db.begin().await.context("begin")?;
         for e in entries {
             let key = e.id.strip_prefix("CWE-").unwrap_or(&e.id);
-            self.db
-                .query(
-                    "UPSERT type::record('cwe', $k) CONTENT \
-                     { name: $n, abstraction: $a, status: $s, description: $d }",
-                )
-                .bind(("k", key.to_string()))
-                .bind(("n", e.name.clone()))
-                .bind(("a", e.abstraction.clone()))
-                .bind(("s", e.status.clone()))
-                .bind(("d", e.description.clone()))
+            let data = serde_json::json!({
+                "name": e.name,
+                "abstraction": e.abstraction,
+                "status": e.status,
+                "description": e.description,
+            });
+            put(&tx, "cwe", key, to_json(&data)?)
                 .await
-                .with_context(|| format!("upsert {}", e.id))?
-                .check()
-                .context("cwe upsert failed")?;
+                .with_context(|| format!("upsert {}", e.id))?;
         }
+        tx.commit().await.context("commit cwe catalog")?;
         Ok(entries.len())
     }
 
-    /// The whole stored CWE catalog as an `id → entry` map, for enrichment.
+    /// All CWE entries by id (`CWE-798`).
     pub async fn cwe_catalog(&self) -> Result<HashMap<String, CweEntry>> {
         #[derive(Deserialize)]
         struct Row {
-            rid: String,
             #[serde(default)]
             name: String,
             #[serde(default)]
@@ -1245,33 +1304,30 @@ impl Store {
             #[serde(default)]
             description: String,
         }
-        let mut res = self
-            .db
-            .query(
-                "SELECT type::string(id) AS rid, name, abstraction, status, description FROM cwe",
-            )
-            .await
-            .context("load cwe catalog")?;
-        let rows: Vec<Row> = take_json(&mut res, 0)?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let key = r.rid.split_once(':').map(|(_, k)| k).unwrap_or(&r.rid);
-                let key = key.trim_matches(|c| c == '`' || c == '⟨' || c == '⟩');
-                let id = format!("CWE-{key}");
-                let entry = CweEntry {
-                    id: id.clone(),
-                    name: r.name,
-                    abstraction: r.abstraction,
-                    status: r.status,
-                    description: r.description,
-                };
-                (id, entry)
-            })
-            .collect())
+        rows(
+            &self.db,
+            "SELECT key, data FROM record WHERE tb = 'cwe'",
+            vec![],
+        )
+        .await
+        .context("load cwe catalog")?
+        .iter()
+        .map(|row| {
+            let r: Row = decode(row, 1)?;
+            let id = format!("CWE-{}", text(row, 0)?);
+            let entry = CweEntry {
+                id: id.clone(),
+                name: r.name,
+                abstraction: r.abstraction,
+                status: r.status,
+                description: r.description,
+            };
+            Ok((id, entry))
+        })
+        .collect()
     }
 
-    /// Look up one CWE entry by id (`CWE-798` or `798`).
+    /// One CWE entry, by `CWE-798` or `798`.
     pub async fn cwe_get(&self, id: &str) -> Result<Option<CweEntry>> {
         let want = if id.to_ascii_uppercase().starts_with("CWE-") {
             id.to_ascii_uppercase()
@@ -1281,327 +1337,208 @@ impl Store {
         Ok(self.cwe_catalog().await?.remove(&want))
     }
 
-    /// Add or update a feed URL in the catalog, keyed by name. A feed is a URL
-    /// that publishes detection data; `feeds pull` fetches it into a dataset.
+    /// Add or update a feed (a URL that `feeds pull` turns into a dataset).
     pub async fn upsert_feed(&self, name: &str, url: &str) -> Result<()> {
-        self.db
-            .query("UPSERT type::record('feed', $n) CONTENT { url: $u }")
-            .bind(("n", name.to_string()))
-            .bind(("u", url.to_string()))
-            .await
-            .context("upsert feed")?
-            .check()
-            .context("feed upsert failed")?;
-        Ok(())
+        put(
+            &self.db,
+            "feed",
+            name,
+            to_json(&serde_json::json!({ "url": url }))?,
+        )
+        .await
+        .context("upsert feed")
     }
 
-    /// List stored feeds as `(name, url)`, alphabetical by name.
+    /// `(name, url)` per feed, by name.
     pub async fn list_feeds(&self) -> Result<Vec<(String, String)>> {
         #[derive(Deserialize)]
         struct Row {
-            rid: String,
             #[serde(default)]
             url: String,
         }
-        let mut res = self
-            .db
-            .query("SELECT type::string(id) AS rid, url FROM feed")
-            .await
-            .context("list feeds")?;
-        let rows: Vec<Row> = take_json(&mut res, 0)?;
-        let mut feeds: Vec<(String, String)> = rows
-            .into_iter()
-            .map(|r| {
-                let name = r
-                    .rid
-                    .split_once(':')
-                    .map(|(_, k)| k)
-                    .unwrap_or(&r.rid)
-                    .trim_matches(|c| c == '`' || c == '⟨' || c == '⟩')
-                    .to_string();
-                (name, r.url)
-            })
-            .collect();
-        feeds.sort();
-        Ok(feeds)
+        rows(
+            &self.db,
+            "SELECT key, data FROM record WHERE tb = 'feed' ORDER BY key",
+            vec![],
+        )
+        .await
+        .context("list feeds")?
+        .iter()
+        .map(|row| {
+            let r: Row = decode(row, 1)?;
+            Ok((text(row, 0)?, r.url))
+        })
+        .collect()
     }
 
-    /// Remove a feed by name. Returns whether it existed.
+    /// Returns whether the feed existed.
     pub async fn remove_feed(&self, name: &str) -> Result<bool> {
-        let existed = self.list_feeds().await?.iter().any(|(n, _)| n == name);
-        self.db
-            .query("DELETE type::record('feed', $n)")
-            .bind(("n", name.to_string()))
-            .await
-            .context("remove feed")?
-            .check()
-            .context("feed delete failed")?;
-        Ok(existed)
+        del(&self.db, "feed", name).await.context("remove feed")
     }
 
-    /// Set a plugin setting override, keyed by the `[plugin, key]` pair as a
-    /// composite record id (not a `"{plugin}.{key}"` string: a plugin or key
-    /// name containing a `.` could otherwise collide with a different
-    /// plugin/key pair that happens to concatenate to the same string).
-    /// Takes precedence over the plugin's `[plugins.<plugin>]` config-file
-    /// value at read time (see `exfil_config::PluginSchema`); survives
-    /// `store clean` since it lives in the catalog, not the findings store.
-    ///
-    /// (The stored field is `setting_value`, not `value` — SurrealQL parses a
-    /// bare `value` after `SELECT` as its special `SELECT VALUE <field>`
-    /// shorthand, not an ordinary field name.)
+    /// `["plugin","key"]` as JSON. Joining with `.` could collide when a name
+    /// contains a dot.
+    fn plugin_setting_key(plugin: &str, key: &str) -> Result<String> {
+        serde_json::to_string(&[plugin, key]).context("encode plugin setting key")
+    }
+
+    /// Set a plugin setting override. Wins over `[plugins.<plugin>]` in the
+    /// config file and lives in the catalog, so `store clean` keeps it.
     pub async fn set_plugin_setting(&self, plugin: &str, key: &str, value: &str) -> Result<()> {
-        self.db
-            .query(
-                "UPSERT type::record('plugin_setting', [$p, $k]) CONTENT { plugin: $p, key: $k, setting_value: $v }",
-            )
-            .bind(("p", plugin.to_string()))
-            .bind(("k", key.to_string()))
-            .bind(("v", value.to_string()))
-            .await
-            .context("upsert plugin setting")?
-            .check()
-            .context("plugin setting upsert failed")?;
-        Ok(())
+        put(
+            &self.db,
+            "plugin_setting",
+            &Self::plugin_setting_key(plugin, key)?,
+            to_json(&serde_json::json!({ "plugin": plugin, "key": key, "setting_value": value }))?,
+        )
+        .await
+        .context("upsert plugin setting")
     }
 
-    /// Get a plugin setting override, or `None` if it hasn't been set.
+    /// A plugin setting override, if set.
     pub async fn get_plugin_setting(&self, plugin: &str, key: &str) -> Result<Option<String>> {
-        #[derive(Deserialize)]
-        struct Row {
-            setting_value: String,
-        }
-        let mut res = self
-            .db
-            .query("SELECT setting_value FROM type::record('plugin_setting', [$p, $k])")
-            .bind(("p", plugin.to_string()))
-            .bind(("k", key.to_string()))
-            .await
-            .context("get plugin setting")?;
-        let rows: Vec<Row> = take_json(&mut res, 0)?;
-        Ok(rows.into_iter().next().map(|r| r.setting_value))
+        let found = get(
+            &self.db,
+            "plugin_setting",
+            &Self::plugin_setting_key(plugin, key)?,
+        )
+        .await
+        .context("get plugin setting")?;
+        Ok(found.and_then(|v| v["setting_value"].as_str().map(String::from)))
     }
 
-    /// Drop a stored override, returning whether one was there. With `key` as
-    /// `None`, drops every override for the plugin.
-    ///
-    /// Removing an override is not the same as setting a value: it restores
-    /// whatever the config file or the field's own default says, which is the
-    /// only way back to "unset" once something has been stored.
+    /// Remove an override (or all of a plugin's with `key = None`), falling
+    /// back to the config file or default. Returns how many were removed.
     pub async fn remove_plugin_setting(&self, plugin: &str, key: Option<&str>) -> Result<usize> {
-        let existing = self.list_plugin_settings(plugin).await?;
-        let hits = match key {
-            Some(k) => existing.iter().filter(|(name, _)| name == k).count(),
-            None => existing.len(),
+        let n = match key {
+            Some(k) => usize::from(
+                del(&self.db, "plugin_setting", &Self::plugin_setting_key(plugin, k)?)
+                    .await
+                    .context("remove plugin setting")?,
+            ),
+            None => exec(
+                &self.db,
+                "DELETE FROM record WHERE tb = 'plugin_setting' \
+                 AND json_extract(data, '$.plugin') = ?",
+                vec![plugin.into()],
+            )
+            .await
+            .context("remove plugin settings")? as usize,
         };
-        if hits == 0 {
-            return Ok(0);
-        }
-        match key {
-            Some(k) => {
-                self.db
-                    .query("DELETE type::record('plugin_setting', [$p, $k])")
-                    .bind(("p", plugin.to_string()))
-                    .bind(("k", k.to_string()))
-                    .await
-                    .context("remove plugin setting")?
-                    .check()
-                    .context("plugin setting delete failed")?;
-            }
-            None => {
-                self.db
-                    .query("DELETE plugin_setting WHERE plugin = $p")
-                    .bind(("p", plugin.to_string()))
-                    .await
-                    .context("remove plugin settings")?
-                    .check()
-                    .context("plugin settings delete failed")?;
-            }
-        }
-        Ok(hits)
+        Ok(n)
     }
 
-    /// List every setting override for a plugin as `(key, value)`.
+    /// A plugin's overrides as `(key, value)`, sorted by key.
     pub async fn list_plugin_settings(&self, plugin: &str) -> Result<Vec<(String, String)>> {
         #[derive(Deserialize)]
         struct Row {
             key: String,
             setting_value: String,
         }
-        let mut res = self
-            .db
-            .query("SELECT key, setting_value FROM plugin_setting WHERE plugin = $p")
-            .bind(("p", plugin.to_string()))
-            .await
-            .context("list plugin settings")?;
-        let rows: Vec<Row> = take_json(&mut res, 0)?;
-        Ok(rows.into_iter().map(|r| (r.key, r.setting_value)).collect())
+        rows(
+            &self.db,
+            "SELECT data FROM record WHERE tb = 'plugin_setting' \
+             AND json_extract(data, '$.plugin') = ? ORDER BY json_extract(data, '$.key')",
+            vec![plugin.into()],
+        )
+        .await
+        .context("list plugin settings")?
+        .iter()
+        .map(|row| {
+            let r: Row = decode(row, 0)?;
+            Ok((r.key, r.setting_value))
+        })
+        .collect()
     }
 
-    /// Store (or replace) a trained path model under `name`.
-    ///
-    /// The model is a JSON blob rather than a decomposed record: its matrices
-    /// mean nothing to SurrealQL, nothing queries into them, and keeping them
-    /// opaque means the model's own shape can change without a store
-    /// migration. Lives in the catalog, so it survives `store clean` like every
-    /// other trained/downloaded artifact.
+    /// Store or replace a trained path model. Kept as an opaque JSON blob so
+    /// its format can change without a migration. Lives in the catalog.
     pub async fn upsert_path_model(&self, name: &str, model: &serde_json::Value) -> Result<()> {
-        self.db
-            .query("UPSERT type::record('path_model', $k) CONTENT { model: $m }")
-            .bind(("k", name.to_string()))
-            .bind(("m", model.clone()))
-            .await
-            .with_context(|| format!("upsert path model {name:?}"))?
-            .check()
-            .context("path model upsert failed")?;
-        Ok(())
+        put(
+            &self.db,
+            "path_model",
+            name,
+            to_json(&serde_json::json!({ "model": model }))?,
+        )
+        .await
+        .with_context(|| format!("upsert path model {name:?}"))
     }
 
-    /// Load a trained path model by name, or `None` when none has been trained.
+    /// A trained path model, if there is one.
     pub async fn load_path_model(&self, name: &str) -> Result<Option<serde_json::Value>> {
-        #[derive(Deserialize)]
-        struct Row {
-            model: serde_json::Value,
-        }
-        let mut res = self
-            .db
-            .query("SELECT model FROM type::record('path_model', $k)")
-            .bind(("k", name.to_string()))
+        Ok(get(&self.db, "path_model", name)
             .await
-            .context("load path model")?;
-        let rows: Vec<Row> = take_json(&mut res, 0)?;
-        Ok(rows.into_iter().next().map(|r| r.model))
+            .context("load path model")?
+            .map(|mut v| v["model"].take()))
     }
 
-    /// Forget a trained model, returning whether one was there to forget.
+    /// Returns whether the model existed.
     pub async fn remove_path_model(&self, name: &str) -> Result<bool> {
-        let existed = self.load_path_model(name).await?.is_some();
-        self.db
-            .query("DELETE type::record('path_model', $k)")
-            .bind(("k", name.to_string()))
+        del(&self.db, "path_model", name)
             .await
-            .context("remove path model")?
-            .check()
-            .context("path model delete failed")?;
-        Ok(existed)
+            .context("remove path model")
     }
 
-    /// The names of every stored path model.
+    /// Names of the stored path models.
     pub async fn list_path_models(&self) -> Result<Vec<String>> {
-        let mut res = self
-            .db
-            .query("SELECT type::string(id) AS rid FROM path_model")
-            .await
-            .context("list path models")?;
-        #[derive(Deserialize)]
-        struct Row {
-            rid: String,
-        }
-        let rows: Vec<Row> = take_json(&mut res, 0)?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                r.rid
-                    .split_once(':')
-                    .map(|(_, k)| k.trim_matches('⟨').trim_matches('⟩').to_string())
-                    .unwrap_or(r.rid)
-            })
-            .collect())
+        rows(
+            &self.db,
+            "SELECT key FROM record WHERE tb = 'path_model' ORDER BY key",
+            vec![],
+        )
+        .await
+        .context("list path models")?
+        .iter()
+        .map(|row| text(row, 0))
+        .collect()
     }
 
-    /// The ruleset fingerprint the most recent scan applied, if it recorded
-    /// one. `None` on an empty store, or one written before fingerprints
-    /// existed — in which case the caller must not treat it as a mismatch.
+    /// Ruleset fingerprint of the latest scan that recorded one. `None` (empty
+    /// or old store) shouldn't be treated as a mismatch.
     pub async fn last_ruleset(&self) -> Result<Option<String>> {
-        #[derive(Deserialize)]
-        struct Row {
-            ruleset: Option<String>,
-        }
-        // `started_at` must appear in the projection: SurrealDB rejects an
-        // ORDER BY over a field the selection doesn't include.
-        let mut res = self
-            .db
-            .query(
-                "SELECT started_at, ruleset FROM scan \
-                 WHERE ruleset != NONE AND ruleset != '' \
-                 ORDER BY started_at DESC LIMIT 1",
-            )
-            .await
-            .context("read last scan ruleset")?;
-        let rows: Vec<Row> = take_json(&mut res, 0)?;
-        Ok(rows
-            .into_iter()
-            .next()
-            .and_then(|r| r.ruleset)
+        let found = rows(
+            &self.db,
+            "SELECT json_extract(data, '$.ruleset') FROM record WHERE tb = 'scan' \
+             AND coalesce(json_extract(data, '$.ruleset'), '') != '' \
+             ORDER BY json_extract(data, '$.started_at') DESC LIMIT 1",
+            vec![],
+        )
+        .await
+        .context("read last scan ruleset")?;
+        Ok(found
+            .first()
+            .map(|row| text(row, 0))
+            .transpose()?
             .filter(|s| !s.is_empty()))
     }
 
-    /// Training samples for the path model: every recorded file's path, paired
-    /// with whether any finding was ever attached to it.
-    ///
-    /// This is the whole supervision signal — every scan already in the graph
-    /// is labelled data, so training needs no new scanning and no human
-    /// labelling. Note the labels are only as good as the ruleset that
-    /// produced them, which is why a model records the ruleset it was trained
-    /// under.
+    /// Training data for the path model: each file's path and whether it has
+    /// any findings. Labels depend on the ruleset, which is why models record
+    /// the one they were trained with.
     pub async fn training_paths(&self) -> Result<Vec<(String, bool)>> {
-        #[derive(Deserialize)]
-        struct FileRow {
-            abs: String,
-            hash: String,
-        }
-        #[derive(Deserialize)]
-        struct EdgeRow {
-            f: String,
-        }
-        let mut res = self
-            .db
-            .query("SELECT abs, hash FROM file")
-            .query("SELECT type::string(out) AS f FROM in_file")
-            .await
-            .context("load training paths")?;
-        let files: Vec<FileRow> = take_json(&mut res, 0)?;
-        let edges: Vec<EdgeRow> = take_json(&mut res, 1)?;
-
-        // Edge targets arrive as `file:<hash>` (sometimes bracket-quoted);
-        // reduce to the bare hash so it matches the file rows.
-        let flagged: std::collections::HashSet<String> = edges
-            .into_iter()
-            .filter_map(|e| {
-                e.f.split_once(':')
-                    .map(|(_, k)| k.trim_matches('⟨').trim_matches('⟩').to_string())
-            })
-            .collect();
-
-        Ok(files
-            .into_iter()
-            .map(|f| {
-                let found = flagged.contains(&f.hash);
-                (f.abs, found)
-            })
-            .collect())
+        rows(
+            &self.db,
+            "SELECT json_extract(r.data, '$.abs'), EXISTS \
+             (SELECT 1 FROM edge e WHERE e.rel = 'in_file' AND e.dst = 'file:' || r.key) \
+             FROM record r WHERE r.tb = 'file' ORDER BY r.rowid",
+            vec![],
+        )
+        .await
+        .context("load training paths")?
+        .iter()
+        .map(|row| Ok((text(row, 0)?, int(row, 1)? != 0)))
+        .collect()
     }
 
-    /// Remove a dataset and its rule edges. Orphaned rule records are left for
-    /// `gc`. Returns whether the dataset existed.
+    /// Remove a dataset. Its rules stay until `gc`. Returns whether it existed.
     pub async fn remove_dataset(&self, name: &str) -> Result<bool> {
-        let existed = self.get_dataset(name).await?.is_some();
-        self.db
-            .query(
-                "DELETE from_dataset WHERE out = type::record('dataset', $name); \
-                 DELETE type::record('dataset', $name);",
-            )
-            .bind(("name", name.to_string()))
+        del(&self.db, "dataset", name)
             .await
-            .with_context(|| format!("remove dataset {name}"))?
-            .check()
-            .context("remove dataset statement failed")?;
-        Ok(existed)
+            .with_context(|| format!("remove dataset {name}"))
     }
 
-    /// Build the findings graph: for each finding (optionally filtered like
-    /// [`search_findings`]), a finding node plus its file, and edges
-    /// `finding -in_file-> file`. Findings also link to their rule by name.
+    /// Graph of findings (filtered like [`search_findings`]) with their files
+    /// and rules.
     pub async fn graph(&self, filter: &str) -> Result<Graph> {
         let findings = self.search_findings(filter).await?;
         let mut graph = Graph::default();
@@ -1614,7 +1551,6 @@ impl Store {
                 kind: "finding".into(),
                 label: format!("{} @ {}:{}", m.rule, m.path, m.line),
             });
-            // File node (deduped by path).
             let file_id = format!("file:{}", m.path);
             if seen_files.insert(m.path.clone()) {
                 graph.nodes.push(GraphNode {
@@ -1628,7 +1564,6 @@ impl Store {
                 to: file_id,
                 rel: "in_file".into(),
             });
-            // Rule node (deduped by name).
             let rule_id = format!("rule:{}", m.rule);
             if seen_files.insert(rule_id.clone()) {
                 graph.nodes.push(GraphNode {
@@ -1646,9 +1581,8 @@ impl Store {
         Ok(graph)
     }
 
-    /// Set a field on a node, returning its previous value (for undo). The
-    /// field name is validated (identifier characters only) since it can't be
-    /// bound as a `$param` — the value side is bound safely.
+    /// Set a field on a node and return the old value (for undo). The field
+    /// name goes into a JSON path, so only `[A-Za-z0-9_]` is allowed.
     pub async fn set_field(
         &self,
         node_id: &str,
@@ -1665,56 +1599,55 @@ impl Store {
         let (table, key) = node_id
             .split_once(':')
             .ok_or_else(|| anyhow::anyhow!("node id must be table:key"))?;
-        let rid = RecordId::new(table, key);
         let old = self
             .get_record(node_id)
             .await?
             .and_then(|v| v.get(field).cloned())
             .unwrap_or(serde_json::Value::Null);
-        self.db
-            .query(format!("UPDATE $id SET {field} = $v"))
-            .bind(("id", rid))
-            .bind(("v", value))
-            .await
-            .with_context(|| format!("set {field} on {node_id}"))?
-            .check()
-            .context("set_field statement failed")?;
+        exec(
+            &self.db,
+            "UPDATE record SET data = json_set(data, ?, json(?)) WHERE tb = ? AND key = ?",
+            vec![
+                format!("$.{field}").into(),
+                value.to_string().into(),
+                table.into(),
+                key.into(),
+            ],
+        )
+        .await
+        .with_context(|| format!("set {field} on {node_id}"))?;
         Ok(old)
     }
 
-    /// The nodes directly connected to `node_id` (`table:key`) by any graph
-    /// edge, each tagged with the relation and direction. This is the motion
-    /// primitive for graph navigation — "go to a neighbor by following an edge".
+    /// Nodes one edge away from `node_id` (`table:key`), with the relation and
+    /// direction.
     pub async fn neighbors(&self, node_id: &str) -> Result<Vec<Neighbor>> {
-        let Some((table, key)) = node_id.split_once(':') else {
+        if !node_id.contains(':') {
             bail!("node id must look like table:key, got {node_id:?}");
-        };
-        let node = RecordId::new(table, key);
+        }
         let mut out = Vec::new();
-        // (edge table, the field holding the *other* endpoint, the field to
-        // filter on, and whether that direction is outgoing from `node`).
         for edge in EDGE_TABLES {
-            for (other, filter, outgoing) in [("out", "in", true), ("in", "out", false)] {
-                let q = format!("SELECT VALUE {other} FROM {edge} WHERE {filter} = $n");
-                let mut res = self
-                    .db
-                    .query(q)
-                    .bind(("n", node.clone()))
+            for (sql, outgoing) in [
+                ("SELECT dst FROM edge WHERE rel = ? AND src = ? ORDER BY rowid", true),
+                ("SELECT src FROM edge WHERE rel = ? AND dst = ? ORDER BY rowid", false),
+            ] {
+                let ids: Vec<String> = rows(&self.db, sql, vec![(*edge).into(), node_id.into()])
                     .await
-                    .with_context(|| format!("neighbors via {edge}"))?;
-                let ids: Vec<RecordId> = res.take(0)?;
-                for nid in ids {
-                    let id_str = nid.to_sql();
-                    let kind = id_str.split(':').next().unwrap_or("").to_string();
+                    .with_context(|| format!("neighbors via {edge}"))?
+                    .iter()
+                    .map(|row| text(row, 0))
+                    .collect::<Result<_>>()?;
+                for id in ids {
+                    let kind = id.split(':').next().unwrap_or("").to_string();
                     let data = self
-                        .get_record(&id_str)
+                        .get_record(&id)
                         .await?
                         .unwrap_or(serde_json::Value::Null);
-                    let label = node_label(&kind, &data).unwrap_or_else(|| id_str.clone());
+                    let label = node_label(&kind, &data).unwrap_or_else(|| id.clone());
                     out.push(Neighbor {
                         rel: (*edge).to_string(),
                         outgoing,
-                        id: id_str,
+                        id,
                         kind,
                         label,
                         data,
@@ -1725,24 +1658,16 @@ impl Store {
         Ok(out)
     }
 
-    /// Fetch one record by full id (`table:key`) as JSON.
+    /// A record's data by `table:key` id.
     pub async fn get_record(&self, id: &str) -> Result<Option<serde_json::Value>> {
         let Some((table, key)) = id.split_once(':') else {
             bail!("record id must look like table:key, got {id:?}");
         };
-        let mut res = self
-            .db
-            .query("SELECT * OMIT id FROM type::record($tb, $key)")
-            .bind(("tb", table.to_string()))
-            .bind(("key", key.to_string()))
-            .await
-            .with_context(|| format!("get {id}"))?;
-        let rows: Vec<serde_json::Value> = res.take(0)?;
-        Ok(rows.into_iter().next())
+        get(&self.db, table, key).await
     }
 }
 
-/// The graph edge tables traversed by [`Store::neighbors`].
+/// Relations [`Store::neighbors`] follows.
 const EDGE_TABLES: &[&str] = &[
     "has_ast",
     "has_indicators",
@@ -1756,13 +1681,12 @@ const EDGE_TABLES: &[&str] = &[
     "contained_in",
 ];
 
-/// A node reachable from another by one edge: the relation, its direction, and
-/// the neighbor's id/kind/label/data.
+/// A neighbouring node and the edge that leads to it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Neighbor {
     /// The edge relation (`in_file`, `flagged_by`, …).
     pub rel: String,
-    /// True if the edge points *from* the queried node *to* this neighbor.
+    /// Edge points from the queried node to this one.
     pub outgoing: bool,
     /// Neighbor record id (`table:key`).
     pub id: String,
@@ -1774,8 +1698,7 @@ pub struct Neighbor {
     pub data: serde_json::Value,
 }
 
-/// A short human label for a node of `kind` from its `data`, if derivable.
-/// Used for breadcrumbs and neighbor lists in the graph navigator.
+/// Short display label for a node, used by the graph navigator.
 pub fn node_label(kind: &str, data: &serde_json::Value) -> Option<String> {
     let s = |k: &str| data.get(k).and_then(|v| v.as_str());
     let n = |k: &str| data.get(k).and_then(|v| v.as_u64());
@@ -1816,16 +1739,7 @@ pub fn node_label(kind: &str, data: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// Parse a `table:key` string into a [`RecordId`].
-fn record_id(id: &str) -> Result<RecordId> {
-    let (table, key) = id
-        .split_once(':')
-        .with_context(|| format!("record id {id:?} is not table:key"))?;
-    Ok(RecordId::new(table, key))
-}
-
-/// Content-addressed id for a rule (blake3 of name+pattern), so the same rule
-/// shared by two datasets stores once with two `from_dataset` edges.
+/// blake3 of name and pattern, so a rule in two datasets is stored once.
 fn rule_id(rule: &Rule) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(rule.name.as_bytes());
@@ -1834,11 +1748,8 @@ fn rule_id(rule: &Rule) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-/// The stat-cache row for one stored file, keyed by absolute path.
-///
-/// Size + mtime is the classic freshness heuristic (same one `make` and
-/// `rsync` use): if both are unchanged the content is assumed unchanged and
-/// the stored hash is reused without reading the file.
+/// What the stat cache knows about a stored file. Same size and mtime means
+/// we assume the content is unchanged and reuse the hash.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileStat {
     /// Absolute, canonicalized path.
@@ -1855,14 +1766,9 @@ pub struct FileStat {
 }
 
 impl FileStat {
-    /// Whether the file on disk is still the one this record describes, and may
-    /// therefore keep its stored hash and findings without being re-read.
-    ///
-    /// This is the *only* place the incremental fast path is decided. It used to
-    /// be open-coded at each call site in the engine, which is how the two
-    /// copies came to disagree about whether an absent mtime counted as a match.
-    /// A file whose stamp cannot be read is never unchanged: an unanswerable
-    /// question is not a yes.
+    /// Whether the file on disk still matches this record, so it can skip a
+    /// reread. Keep this the only place that decides it. No readable mtime
+    /// means no.
     pub fn still_matches(&self, md: &std::fs::Metadata) -> bool {
         let Some(stamp) = exfil_core::mtime_stamp(md) else {
             return false;
@@ -1916,27 +1822,21 @@ pub struct Graph {
 /// One scan run: the root, host, and result counters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanRecord {
-    /// What this run is called. Set by `scan --name`, or generated from the
-    /// start time when the caller gives none, so every run is addressable —
-    /// a name you never chose is still better than no handle at all.
+    /// From `scan --name`, or made up from the start time.
     #[serde(default)]
     pub name: String,
     /// The directory tree that was scanned.
     pub root: String,
     /// Hostname the scan ran on.
     pub host: String,
-    /// **Milliseconds** since the Unix epoch when the scan started.
+    /// Start time, in milliseconds since the Unix epoch.
     pub started_at: u64,
     /// Regular files recorded.
     pub files: u64,
     /// Total matches found.
     pub matches: u64,
-    /// Fingerprint of the ruleset this scan applied.
-    ///
-    /// Without it, "unchanged since last scan" silently means "unchanged, and
-    /// also never re-examined under whatever rules you have pulled since".
-    /// Recording what each scan actually applied is what lets the next one
-    /// notice the rules moved.
+    /// Fingerprint of the ruleset used, so the next scan can tell the rules
+    /// changed and reread files.
     #[serde(default)]
     pub ruleset: String,
 }
@@ -1959,31 +1859,26 @@ mod tests {
         // Re-applying the schema must not error (idempotent).
         store.apply_schema().await.expect("reapply schema");
 
-        // A schema-defined table must accept a create and return it on select.
-        let created: Option<serde_json::Value> = store
-            .db()
-            .create(("file", "abc123"))
-            .content(
-                to_json(&FileRow {
-                    path: "src/main.rs".into(),
-                })
-                .expect("encode row"),
-            )
+        // Write a row and read it back.
+        put(
+            store.db(),
+            "file",
+            "abc123",
+            to_json(&FileRow {
+                path: "src/main.rs".into(),
+            })
+            .expect("encode row"),
+        )
+        .await
+        .expect("create file record");
+        let fetched = get(store.db(), "file", "abc123")
             .await
-            .expect("create file record");
-        let created: FileRow =
-            serde_json::from_value(created.expect("created row")).expect("decode row");
-        assert_eq!(created.path, "src/main.rs");
-
-        let fetched: Option<serde_json::Value> = store
-            .db()
-            .select(("file", "abc123"))
-            .await
-            .expect("select back");
-        let fetched: FileRow =
-            serde_json::from_value(fetched.expect("fetched row")).expect("decode row");
+            .expect("select back")
+            .expect("fetched row");
+        let fetched: FileRow = serde_json::from_value(fetched).expect("decode row");
         assert_eq!(fetched.path, "src/main.rs");
 
+        Store::release(&dir).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2050,14 +1945,11 @@ mod tests {
         let left = store.search_findings("").await.unwrap();
         assert_eq!(left.len(), 4);
         assert!(left.iter().all(|m| m.path != "f1"), "{left:?}");
-        let edges: Option<usize> = store
-            .db()
-            .query("RETURN count((SELECT id FROM in_file))")
+        let edges = store
+            .sql_count("SELECT count(*) FROM edge WHERE rel = 'in_file'", &[])
             .await
-            .unwrap()
-            .take(0)
             .unwrap();
-        assert_eq!(edges, Some(4));
+        assert_eq!(edges, 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2082,14 +1974,11 @@ mod tests {
         let b = per_write(&big, 980, 20).await;
         assert!(b < a * 5, "small store {a:?}/write, big store {b:?}/write");
         // Rewriting keeps one edge per file, not one per write.
-        let edges: Option<usize> = small
-            .db()
-            .query("RETURN count((SELECT id FROM has_indicators))")
+        let edges = small
+            .sql_count("SELECT count(*) FROM edge WHERE rel = 'has_indicators'", &[])
             .await
-            .unwrap()
-            .take(0)
             .unwrap();
-        assert_eq!(edges, Some(20));
+        assert_eq!(edges, 20);
         let _ = std::fs::remove_dir_all(&d1);
         let _ = std::fs::remove_dir_all(&d2);
     }
@@ -2121,20 +2010,16 @@ mod tests {
         let count = |table: &'static str| {
             let store = &store;
             async move {
-                let n: Option<usize> = store
-                    .db()
-                    .query(format!("RETURN count((SELECT id FROM {table}))"))
+                store
+                    .sql_count("SELECT count(*) FROM edge WHERE rel = ?", &[table])
                     .await
                     .unwrap()
-                    .take(0)
-                    .unwrap();
-                n
             }
         };
-        assert_eq!(count("in_file").await, Some(2));
-        assert_eq!(count("has_ast").await, Some(1));
-        assert_eq!(count("has_indicators").await, Some(1));
-        assert_eq!(count("contained_in").await, Some(1));
+        assert_eq!(count("in_file").await, 2);
+        assert_eq!(count("has_ast").await, 1);
+        assert_eq!(count("has_indicators").await, 1);
+        assert_eq!(count("contained_in").await, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2242,9 +2127,9 @@ mod tests {
         eprintln!("write_file: {:?}/file", t.elapsed() / 1000);
         let t = std::time::Instant::now();
         for _ in 0..1000 {
-            let _ = store.db().query("RETURN 1").await.unwrap();
+            let _ = store.sql_count("SELECT 1", &[]).await.unwrap();
         }
-        eprintln!("RETURN 1: {:?}/query", t.elapsed() / 1000);
+        eprintln!("SELECT 1: {:?}/query", t.elapsed() / 1000);
         let t = std::time::Instant::now();
         for m in &metas {
             store.upsert_file(m).await.unwrap();
@@ -2265,9 +2150,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Clearing a file's findings is a per-file step of every scan; its cost
-    /// must not grow with everything else the store holds, or a scan goes
-    /// quadratic (a Debian image's docs took minutes for 127 files).
+    /// Every scan clears findings per file, so this has to stay flat as the
+    /// store grows or scans go quadratic.
     #[tokio::test]
     async fn clearing_findings_does_not_slow_down_as_the_store_grows() {
         async fn per_clear(store: &Store, n: usize) -> std::time::Duration {
@@ -2337,14 +2221,12 @@ mod tests {
 
         // `run=` reaches findings through the graph, not a column.
         assert_eq!(store.search_findings("run=t1").await.unwrap().len(), 2);
-        // Spacing around `=` must not change which result slot is read: the
-        // branch and the slot used to be decided by two different predicates,
-        // so `run = t1` took the graph join and then read the `LET` slot.
+        // Spaces around `=` used to break `run=`.
         assert_eq!(store.search_findings("run = t1").await.unwrap().len(), 2);
         assert_eq!(store.search_findings(" run=t1 ").await.unwrap().len(), 2);
         // Free text is trimmed like every other branch.
         assert_eq!(store.search_findings("aws-key ").await.unwrap().len(), 1);
-        // …and both entry points accept the same grammar.
+        // Both entry points accept the same syntax.
         assert_eq!(
             store.findings_with_ids("run=t1").await.unwrap().len(),
             2,
@@ -2367,19 +2249,15 @@ mod tests {
         assert_eq!(store.get_run("t1").await.unwrap().unwrap().files, 2);
         assert!(store.get_run("nope").await.unwrap().is_none());
 
-        // Removing a run drops the run record, not the findings behind it:
-        // another run may still stand behind the same files.
+        // Removing a run keeps its findings; other runs may share them.
         assert_eq!(store.remove_run("t1").await.unwrap(), 1);
         assert!(store.list_runs().await.unwrap().is_empty());
-        // The `includes` edges go with it — SurrealDB cascades a TYPE RELATION
-        // when the record on either end is deleted, so nothing is left behind.
-        let mut res = store
-            .db
-            .query("SELECT count() AS n FROM includes GROUP ALL")
+        // Its `includes` edges are gone too.
+        let includes = store
+            .sql_count("SELECT count(*) FROM edge WHERE rel = 'includes'", &[])
             .await
             .unwrap();
-        let rows: Vec<serde_json::Value> = res.take(0).unwrap();
-        assert_eq!(rows.first().and_then(|v| v["n"].as_u64()).unwrap_or(0), 0);
+        assert_eq!(includes, 0);
         assert_eq!(store.search_findings("").await.unwrap().len(), 2);
         assert_eq!(store.remove_run("t1").await.unwrap(), 0);
 
@@ -2432,13 +2310,14 @@ mod tests {
         assert!(err.to_string().contains("table:key"), "{err}");
 
         // The finding is connected to its file (edge traversal works).
-        let mut res = store
-            .db()
-            .query("SELECT count() AS n FROM finding WHERE ->in_file->file CONTAINS file:aaa GROUP ALL")
+        let n = store
+            .sql_count(
+                "SELECT count(*) FROM edge WHERE rel = 'in_file' AND dst = 'file:aaa'",
+                &[],
+            )
             .await
             .unwrap();
-        let rows: Vec<serde_json::Value> = res.take(0).unwrap();
-        assert_eq!(rows[0]["n"], 1, "one finding relates to file:aaa");
+        assert_eq!(n, 1, "one finding relates to file:aaa");
 
         // The findings graph has finding, file, and rule nodes with edges.
         let graph = store.graph("").await.unwrap();
@@ -2582,7 +2461,7 @@ mod tests {
         let rec = store.get_record("file:aaa").await.unwrap().unwrap();
         assert_eq!(rec["path"], "renamed.txt");
 
-        // Invalid field names are rejected (no injection surface).
+        // Bad field names are rejected.
         assert!(store
             .set_field("file:aaa", "a; DROP", serde_json::json!(1))
             .await
@@ -2784,8 +2663,7 @@ mod tests {
         );
         assert_eq!(store.list_plugin_settings("scan").await.unwrap().len(), 2);
 
-        // Removing an override restores the layer beneath it; removing what is
-        // not there is not an error, just a zero.
+        // Removing a missing override returns 0, not an error.
         assert_eq!(
             store
                 .remove_plugin_setting("scan", Some("max-pages"))
@@ -2813,9 +2691,7 @@ mod tests {
 
     #[tokio::test]
     async fn plugin_setting_key_uses_a_composite_id_not_string_concat() {
-        // A dotted plugin/key name must not collide with a different pair
-        // that would concatenate to the same string (e.g. "a.b"+"c" vs
-        // "a"+"b.c" both naively stringify to "a.b.c").
+        // "a.b"+"c" and "a"+"b.c" must stay separate.
         let dir =
             std::env::temp_dir().join(format!("exfil-store-plugin-dots-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2841,12 +2717,8 @@ mod tests {
 
     #[tokio::test]
     async fn connect_to_in_memory_endpoint() {
-        // The `mem://` endpoint exercises the same engine::any path a remote
-        // `ws://` cluster endpoint uses (minus the network), with no sign-in.
         let cfg = DbConfig {
             endpoint: "mem://".into(),
-            username: String::new(),
-            password: String::new(),
         };
         let store = Store::connect(&cfg, DB_FINDINGS).await.unwrap();
         store
@@ -2860,10 +2732,8 @@ mod tests {
         assert_eq!(store.search_findings("").await.unwrap().len(), 1);
     }
 
-    /// Opening a store, writing, dropping it and opening it again at once
-    /// (what each MCP tool call does) must read back what was written. The
-    /// embedded engine closes a dropped handle in the background, so a
-    /// second datastore on the same files used to read half-written records.
+    /// Open, write, drop, reopen straight away (what each MCP call does) and
+    /// read back everything written.
     #[tokio::test(flavor = "multi_thread")]
     async fn reopening_a_store_at_once_reads_what_was_written() {
         let dir = std::env::temp_dir().join(format!("exfil-store-reopen-{}", std::process::id()));
@@ -2884,20 +2754,64 @@ mod tests {
             let found = again.search_findings("").await.expect("read back");
             assert_eq!(found.len(), i + 1, "round {i}");
         }
-        Store::release(&dir);
+        Store::release(&dir).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn surrealkv_endpoint_is_absolute() {
-        let ep = surrealkv_endpoint(Path::new("relative/store"));
-        let path = ep.strip_prefix("surrealkv://").expect("surrealkv scheme");
+    fn sqlite_endpoint_is_absolute() {
+        let ep = sqlite_endpoint(Path::new("relative/store"));
+        let path = ep.strip_prefix("sqlite://").expect("sqlite scheme");
         assert!(Path::new(path).is_absolute(), "{ep}");
         #[cfg(unix)]
-        assert_eq!(
-            surrealkv_endpoint(Path::new("/abs/store")),
-            "surrealkv:///abs/store"
-        );
+        assert_eq!(sqlite_endpoint(Path::new("/abs/store")), "sqlite:///abs/store");
+    }
+
+    #[tokio::test]
+    async fn remote_endpoints_are_refused_with_a_hint() {
+        for endpoint in ["ws://db:8000", "https://db", "surrealkv:///x"] {
+            let cfg = DbConfig {
+                endpoint: endpoint.into(),
+            };
+            let err = Store::connect(&cfg, DB_FINDINGS).await.err().expect(endpoint);
+            assert!(err.to_string().contains("sqlite://"), "{endpoint}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn each_mem_endpoint_is_its_own_database() {
+        let cfg = DbConfig {
+            endpoint: "mem://".into(),
+        };
+        let a = Store::connect(&cfg, DB_FINDINGS).await.unwrap();
+        a.upsert_file(&sample_meta("aaa", "a.env")).await.unwrap();
+        let b = Store::connect(&cfg, DB_FINDINGS).await.unwrap();
+        assert_eq!(a.counts().await.unwrap().0, 1);
+        assert_eq!(b.counts().await.unwrap().0, 0);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_record_deletes_its_edges() {
+        let store = Store::connect(
+            &DbConfig {
+                endpoint: "mem://".into(),
+            },
+            DB_FINDINGS,
+        )
+        .await
+        .unwrap();
+        store.upsert_file(&sample_meta("box", "a.zip")).await.unwrap();
+        store.upsert_file(&sample_meta("in", "a.zip!x")).await.unwrap();
+        store.relate_contained_in("in", "box").await.unwrap();
+        store
+            .add_finding(&sample_match("aws-key", "a.zip!x"), "in")
+            .await
+            .unwrap();
+        store.drop_files(&["box".to_string()]).await.unwrap();
+        // Container, extracted file, finding and edges all gone.
+        assert_eq!(store.counts().await.unwrap().0, 0);
+        assert!(store.search_findings("").await.unwrap().is_empty());
+        assert_eq!(store.sql_count("SELECT count(*) FROM edge", &[]).await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -2948,8 +2862,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_field_targets_a_findings_with_ids_id() {
-        // Mirrors the enrich CWE-annotation path: the id from findings_with_ids
-        // must be usable by set_field and readable back.
+        // Same path as enrich: an id from findings_with_ids works with set_field.
         let dir = std::env::temp_dir().join(format!("exfil-store-setfield-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Store::open(&dir, DB_FINDINGS).await.unwrap();
@@ -3002,9 +2915,8 @@ mod tests {
         store.commit_scan(&rec(5, "cccc"), &[]).await.unwrap();
         assert_eq!(store.last_ruleset().await.unwrap().as_deref(), Some("bbbb"));
 
-        // A scan with no fingerprint (a remote target) records nothing, so it
-        // neither mismatches nor hides the last fingerprint that was recorded:
-        // a ruleset change since then must still be noticed.
+        // A scan without a fingerprint (remote target) must not hide the last
+        // one that was recorded.
         store.commit_scan(&rec(20, ""), &[]).await.unwrap();
         assert_eq!(store.last_ruleset().await.unwrap().as_deref(), Some("bbbb"));
 

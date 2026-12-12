@@ -1777,13 +1777,14 @@ mod tests {
 
     /// The record key of the stored file whose path ends with `suffix`.
     async fn file_key(store: &Store, suffix: &str) -> String {
-        let mut res = store
-            .db()
-            .query("SELECT VALUE record::id(id) FROM file WHERE string::ends_with(path, $s)")
-            .bind(("s", suffix.to_string()))
+        let keys = store
+            .sql_strings(
+                "SELECT key FROM record WHERE tb = 'file' \
+                 AND substr(json_extract(data, '$.path'), -length(?)) = ?",
+                &[suffix, suffix],
+            )
             .await
             .unwrap();
-        let keys: Vec<String> = res.take(0).unwrap();
         assert_eq!(
             keys.len(),
             1,
@@ -1829,12 +1830,13 @@ mod tests {
             .unwrap();
         let left = store.search_findings("").await.unwrap();
         assert!(left.is_empty(), "stale findings: {left:?}");
-        let mut res = store
-            .db()
-            .query("SELECT VALUE path FROM file")
+        let mut paths = store
+            .sql_strings(
+                "SELECT json_extract(data, '$.path') FROM record WHERE tb = 'file'",
+                &[],
+            )
             .await
             .unwrap();
-        let mut paths: Vec<String> = res.take(0).unwrap();
         paths.sort();
         assert_eq!(paths.len(), 2, "one record per file on disk: {paths:?}");
         let _ = std::fs::remove_dir_all(&base);
@@ -2642,14 +2644,14 @@ rule Detect_Evil {
 
         // The file's AST was persisted and linked with has_ast.
         let hash = file_key(&store, "handler.py").await;
-        let mut res = store
-            .db()
-            .query("SELECT count() AS n FROM has_ast WHERE in = type::record('file', $h) GROUP ALL")
-            .bind(("h", hash.clone()))
+        let n = store
+            .sql_count(
+                "SELECT count(*) FROM edge WHERE rel = 'has_ast' AND src = 'file:' || ?",
+                &[&hash],
+            )
             .await
             .unwrap();
-        let rows: Vec<serde_json::Value> = res.take(0).unwrap();
-        assert_eq!(rows[0]["n"], 1, "file linked to its ast");
+        assert_eq!(n, 1, "file linked to its ast");
 
         // Navigation: from the file node, neighbors reach its ast and the
         // finding found in it (edge-following, both directions).
@@ -2821,18 +2823,15 @@ rule Detect_Evil {
         // The inner file is linked to its container via contained_in.
         let inner_hash = file_key(&store, "dist.zip!app/.env").await;
         let container_hash = file_key(&store, "dist.zip").await;
-        let mut res = store
-            .db()
-            .query(
-                "SELECT count() AS n FROM contained_in \
-                 WHERE in = type::record('file', $i) AND out = type::record('file', $c) GROUP ALL",
+        let n = store
+            .sql_count(
+                "SELECT count(*) FROM edge WHERE rel = 'contained_in' \
+                 AND src = 'file:' || ? AND dst = 'file:' || ?",
+                &[&inner_hash, &container_hash],
             )
-            .bind(("i", inner_hash))
-            .bind(("c", container_hash))
             .await
             .unwrap();
-        let rows: Vec<serde_json::Value> = res.take(0).unwrap();
-        assert_eq!(rows[0]["n"], 1, "inner file linked to container");
+        assert_eq!(n, 1, "inner file linked to container");
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2957,18 +2956,15 @@ rule Detect_Evil {
         // The expanded table is linked to its container database via contained_in.
         let inner_hash = file_key(&store, "app.db!users").await;
         let container_hash = file_key(&store, "app.db").await;
-        let mut res = store
-            .db()
-            .query(
-                "SELECT count() AS n FROM contained_in \
-                 WHERE in = type::record('file', $i) AND out = type::record('file', $c) GROUP ALL",
+        let n = store
+            .sql_count(
+                "SELECT count(*) FROM edge WHERE rel = 'contained_in' \
+                 AND src = 'file:' || ? AND dst = 'file:' || ?",
+                &[&inner_hash, &container_hash],
             )
-            .bind(("i", inner_hash))
-            .bind(("c", container_hash))
             .await
             .unwrap();
-        let rows: Vec<serde_json::Value> = res.take(0).unwrap();
-        assert_eq!(rows[0]["n"], 1, "expanded table linked to its database");
+        assert_eq!(n, 1, "expanded table linked to its database");
 
         let _ = std::fs::remove_dir_all(&base);
     }
