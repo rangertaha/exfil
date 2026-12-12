@@ -99,8 +99,10 @@ big into a GitHub issue.
 
 ## Refactors
 
-- [ ] Typed `Dataset` enum instead of reference strings
-- [ ] One HTTP client builder and capped body reader, with caps on the
+- [x] Typed `Dataset` enum instead of reference strings
+- [x] One HTTP client builder and capped body reader, with caps on the
       `exfil-source` downloads
-- [ ] One reporter table for `FORMATS`, `reporter_for` and MCP's format list
-- [ ] Move the pre- and post-scan checks the CLI and MCP both run into one place
+- [x] One reporter table for `FORMATS`, `reporter_for` and MCP's format list
+- [x] Move the pre- and post-scan checks the CLI and MCP both run into one place
+      (`Target::check_allowed`; MCP calls it once the parity question below
+      is decided)

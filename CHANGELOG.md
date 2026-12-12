@@ -864,6 +864,8 @@ First tagged release.
 
 ### Fixed
 
+- Dataset and feed downloads have size caps, so a broken or hostile server
+  can't fill memory or the disk.
 - Archives, disc images and SQLite files that were only partly read now say
   so. A tar entry over 32 MiB was cut to 32 MiB and scanned as if that were
   the whole file; now it's skipped like an oversize zip entry. Entries left
