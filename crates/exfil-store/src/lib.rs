@@ -10,7 +10,7 @@
 //! edges, with both ends written `tb:key`. Deleting a record deletes its edges
 //! (trigger). The fields we filter on have indexes on `json_extract(data, ...)`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -692,21 +692,43 @@ impl Store {
         }
         let ids: Vec<String> = keys.iter().map(|k| node("file", k)).collect();
         let tx = self.db.begin().await.context("begin")?;
-        // Plus everything extracted from them, recursively.
-        let all: Vec<String> = rows(
+        // Plus everything extracted from them, recursively, unless another
+        // container still holds it: an identical archive elsewhere yields
+        // entries with the same ids.
+        let mut all: HashSet<String> = ids.iter().cloned().collect();
+        loop {
+            let set = json_list(&all.iter().cloned().collect::<Vec<_>>())?;
+            let more: Vec<String> = rows(
+                &tx,
+                "SELECT DISTINCT e.src FROM edge e \
+                 WHERE e.rel = 'contained_in' AND e.dst IN (SELECT value FROM json_each(?)) \
+                 AND NOT EXISTS (SELECT 1 FROM edge o WHERE o.rel = 'contained_in' \
+                   AND o.src = e.src AND o.dst NOT IN (SELECT value FROM json_each(?)) \
+                   AND EXISTS (SELECT 1 FROM record r WHERE r.tb = 'file' \
+                     AND r.key = substr(o.dst, 6)))",
+                vec![set.clone(), set],
+            )
+            .await
+            .context("find expanded files")?
+            .iter()
+            .map(|row| text(row, 0))
+            .collect::<Result<_>>()?;
+            let before = all.len();
+            all.extend(more);
+            if all.len() == before {
+                break;
+            }
+        }
+        let all = json_list(&all.into_iter().collect::<Vec<_>>())?;
+        // A kept entry must not point at a container that's gone.
+        exec(
             &tx,
-            "WITH RECURSIVE f(id) AS ( \
-               SELECT value FROM json_each(?) \
-               UNION SELECT e.src FROM edge e JOIN f ON e.rel = 'contained_in' AND e.dst = f.id \
-             ) SELECT id FROM f",
-            vec![json_list(&ids)?],
+            "DELETE FROM edge WHERE rel = 'contained_in' \
+             AND dst IN (SELECT value FROM json_each(?))",
+            vec![all.clone()],
         )
         .await
-        .context("find expanded files")?
-        .iter()
-        .map(|row| text(row, 0))
-        .collect::<Result<_>>()?;
-        let all = json_list(&all)?;
+        .context("drop container edges")?;
         exec(
             &tx,
             "DELETE FROM record WHERE tb = 'finding' AND key IN \
@@ -2943,6 +2965,36 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    /// Two identical archives yield entries with one id. Dropping one archive
+    /// keeps the entry the other still holds.
+    #[tokio::test]
+    async fn an_entry_another_container_holds_is_kept() {
+        let store = Store::connect(
+            &DbConfig {
+                endpoint: "mem://".into(),
+            },
+            DB_FINDINGS,
+        )
+        .await
+        .unwrap();
+        for key in ["box-a", "box-b", "in"] {
+            store.upsert_file(&sample_meta(key, key)).await.unwrap();
+        }
+        store.relate_contained_in("in", "box-a").await.unwrap();
+        store.relate_contained_in("in", "box-b").await.unwrap();
+        store
+            .add_finding(&sample_match("aws-key", "lib.zip!x"), "in")
+            .await
+            .unwrap();
+        store.drop_files(&["box-a".to_string()]).await.unwrap();
+        assert_eq!(store.counts().await.unwrap().0, 2);
+        assert_eq!(store.search_findings("").await.unwrap().len(), 1);
+
+        store.drop_files(&["box-b".to_string()]).await.unwrap();
+        assert_eq!(store.counts().await.unwrap().0, 0);
+        assert!(store.search_findings("").await.unwrap().is_empty());
     }
 
     #[tokio::test]

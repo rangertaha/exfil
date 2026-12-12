@@ -2134,13 +2134,16 @@ fn parse_interval(s: &str) -> std::result::Result<std::time::Duration, String> {
     let n: u64 = num
         .parse()
         .map_err(|_| format!("{s:?} is not a number followed by s, m, h or d"))?;
-    let secs = match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        "d" => n * 86_400,
+    let per = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
         _ => return Err(format!("{s:?}: the unit must be s, m, h or d")),
     };
+    let secs = n
+        .checked_mul(per)
+        .ok_or_else(|| format!("{s:?} is too long an interval"))?;
     if secs < 10 {
         return Err("the interval must be at least 10s".into());
     }
@@ -2381,6 +2384,7 @@ mod tests {
         assert!(parse_interval("5s").is_err());
         assert!(parse_interval("1w").is_err());
         assert!(parse_interval("soon").is_err());
+        assert!(parse_interval("307445734561825861m").is_err());
         assert_eq!(humanize(Duration::from_secs(5400)), "1h30m");
         assert_eq!(humanize(Duration::from_secs(45)), "45s");
     }

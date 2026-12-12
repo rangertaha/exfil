@@ -243,7 +243,7 @@ fn library(eco: Ecosystem, name: &str, version: &str, path: &str) -> Component {
         _ => format!("pkg:generic/{}", pct(name)),
     };
     Component {
-        purl: format!("{purl}@{}", pct(version)),
+        purl: format!("{purl}@{}", pct_version(version)),
         name: short,
         group,
         version: version.to_string(),
@@ -266,7 +266,7 @@ fn os_package(
     };
     let ns = distro.as_deref().unwrap_or(default);
     Component {
-        purl: format!("pkg:{ty}/{ns}/{}@{}", pct(name), pct(version)),
+        purl: format!("pkg:{ty}/{ns}/{}@{}", pct(name), pct_version(version)),
         name: name.to_string(),
         group: None,
         version: version.to_string(),
@@ -308,6 +308,12 @@ fn segments(name: &str) -> String {
 }
 
 /// Percent-encode everything but the characters purl leaves alone.
+/// [`pct`] for a purl version, where the spec leaves `:` as it is (a dpkg
+/// epoch, `1:7.88.1-10`).
+fn pct_version(s: &str) -> String {
+    pct(s).replace("%3A", ":")
+}
+
 fn pct(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -400,6 +406,12 @@ mod tests {
             "pkg:deb/debian/curl@7.88.1-10"
         );
         assert!(render("xml", "app", &c).is_err());
+    }
+
+    #[test]
+    fn purl_versions_keep_epoch_colons() {
+        let c = os_package(DbKind::Dpkg, &None, "curl", "1:7.88.1-10+deb12u5", "x");
+        assert_eq!(c.purl, "pkg:deb/debian/curl@1:7.88.1-10%2Bdeb12u5");
     }
 
     #[test]

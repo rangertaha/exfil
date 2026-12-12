@@ -116,6 +116,39 @@ and this project adheres to
 - A Ctrl-C while headless Chrome was still starting could leave its
   temporary profile behind. The launch is now dropped at once and the
   profile removed.
+- `exfil baseline` found nothing when the scan and the baseline spelled the
+  directory differently (`src` against `.`, `./src` against `src`), and then
+  wrote an empty baseline over the old one. Paths are compared in absolute
+  form, and a baseline that would come out empty isn't written.
+- A `!pattern` in a closer `.exfilignore`, or `rule !pattern`, now keeps a
+  file a pattern further up hides. A pattern with a space in it no longer
+  reads as a rule name, and each pattern gets only its own comment as the
+  reason.
+- `exfil:ignored` and similar words no longer count as a marker that hides
+  every rule, and `exfil:ignore [rule]` with a space limits to that rule.
+- Findings from URLs and images no longer pick up the `.exfilignore` of the
+  directory you ran exfil in.
+- SARIF keeps URLs and Windows drive paths absolute (`file:///C:/…`)
+  instead of turning them into relative paths.
+- A non-breaking space before an email crashed the PII scanner for that
+  file.
+- An IBAN followed by a word (`… 1332 EUR`) wasn't reported.
+- A literal `subprocess.run([...])` hid a non-literal one on the same line.
+- Zip and tar expansion kept inflating entries after the total cap was hit,
+  and an ISO whose records all point at one large extent could use many
+  times its size in memory.
+- Maven `LATEST`/`RELEASE` and Gradle `+`, `1.+` and `latest.release` were
+  matched as real (very old) versions. They're reported as unresolved now.
+  Gradle's `@jar` and `!!` suffixes are stripped, and `g:a:v:classifier`
+  is read.
+- NuGet `1.0.0-*` was read as a prerelease of 1.0.0.
+- "Fixed in" could name the fix of a later affected range when the current
+  one ends with `last_affected`.
+- Changing or deleting an archive dropped the findings of an identical
+  archive in another tree scanned into the same store.
+- `--every` with a huge value overflowed. Purl versions keep `:` (dpkg
+  epochs) unencoded, as the purl spec says.
+- Breach-corpus findings carried the email address in the clear.
 
 ### Removed
 
