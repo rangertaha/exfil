@@ -21,6 +21,9 @@ big into a GitHub issue.
 ## Integration and distribution
 
 - [x] GitHub Action with SARIF upload to code scanning
+- [ ] Version tags for the Action (`@v0.1.0`), so users don't pin `@main`
+- [ ] A release with Linux ARM64 and Intel macOS builds; 0.0.1 has neither,
+      so the Action fails on those runners
 - [x] pre-commit hook
 - [x] Document the `--fail-on` exit codes
 - [ ] `cargo install`, Homebrew tap, container image, deb/rpm, Scoop/winget
@@ -43,6 +46,9 @@ big into a GitHub issue.
 - [ ] NuGet floating versions (`1.0.*`), which need the feed to resolve
 - [x] Pub (Dart) and Hex (Erlang/Elixir)
 - [ ] BerkeleyDB and NDB rpm databases in images
+- [ ] Unfixed CVEs on Red Hat, Rocky and Alma: OSV only carries released
+      fixes, so this needs Red Hat's CSAF/VEX data
+- [ ] Debian `TEMP-…` tracker entries, which aren't in OSV
 
 ## OS and platform inventory
 
@@ -66,10 +72,20 @@ big into a GitHub issue.
 - [ ] Git repository targets, including secrets in history
 - [ ] Cloud storage targets: `s3://`, `gs://`, `az://`
 - [ ] Datastore targets: Elasticsearch, OpenSearch, FTP
+- [ ] Kubernetes in-cluster scanning: a `k8s://` target, an exfil container
+      image and a read-only ClusterRole
+- [ ] Crawler: logged-in crawling, sitemaps, rate limits
 - [ ] SSH pivot to hosts found in findings, opt-in with a host allowlist
 
 ## Known issues
 
+- [x] Suppressions apply to `exfil search`, the scan's live output and MCP
+      `search`/`stats`, not only reports and the gate
+- [x] Unused dependencies (`tree-sitter-sequel`, `serde_json` in
+      `exfil-model`) and the unused workspace `repository` field
+- [ ] Dependabot alert #135 (`cookie` 0.16 via `webdriver`) shows open on
+      GitHub. `deny.toml` ignores it with the reason; dismiss it there too,
+      and drop the ignore once `webdriver` moves to cookie 0.18
 - [ ] `interrupting_a_rendered_crawl_leaves_no_chrome_behind` is flaky on
       Linux CI: an interrupt during Chrome's launch can leave its profile
       directory behind
@@ -98,9 +114,11 @@ big into a GitHub issue.
 - [ ] Trivy's Terraform and CloudFormation checks, Terraform variables across
       modules, CloudFormation nested stacks and `Fn::ImportValue`
 - [ ] Per-field line numbers in manifests
+- [ ] Helm charts inside archives, and subcharts
 - [ ] Fetch trivy-checks with `exfil update`
 - [ ] Sigma, Nuclei, capa, Semgrep and Suricata/Snort rules
 - [ ] Neo23x0 signature-base and abuse.ch feeds as dataset sources
+      (MalwareBazaar also carries the TLSH hashes fuzzy matching needs)
 - [x] Fuzzy hashing (TLSH)
 - [x] XMP photo metadata
 - [ ] A starter path model so ranked scans work on a fresh install
