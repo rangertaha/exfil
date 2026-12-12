@@ -10,6 +10,8 @@ and this project adheres to
 
 ### Added
 
+- `--timings` shows scan and store time separately and files per second, and
+  `--timings-json FILE` writes the same as JSON.
 - An accuracy regression corpus in the test suite: files with known answers,
   scored for precision and recall on every CI run.
 - A rules reference in the docs with what each finding means and how to fix

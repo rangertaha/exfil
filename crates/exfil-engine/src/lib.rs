@@ -2487,14 +2487,12 @@ rule Detect_Evil {
         std::fs::create_dir_all(&tree).unwrap();
         let n = WRITE_BATCH * 2 + 7;
         for i in 0..n {
-            std::fs::write(
-                tree.join(format!("f{i}.env")),
-                format!("AWS=AKIA{i:016}\n"),
-            )
-            .unwrap();
+            std::fs::write(tree.join(format!("f{i}.env")), format!("AWS=AKIA{i:016}\n")).unwrap();
         }
         let pipeline = default_pipeline().unwrap();
-        let store = Store::open_findings(&base.path().join("store")).await.unwrap();
+        let store = Store::open_findings(&base.path().join("store"))
+            .await
+            .unwrap();
         let s = scan(&tree, &pipeline, &store, None, None).await.unwrap();
         assert_eq!((s.files, s.matches), (n as u64, n as u64));
         assert_eq!(store.search_findings("").await.unwrap().len(), n);

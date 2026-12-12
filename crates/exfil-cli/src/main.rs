@@ -226,6 +226,10 @@ enum Command {
         /// and each scanning task (summed over all threads).
         #[arg(long)]
         timings: bool,
+        /// Write the same timings as JSON to this file, for tracking scan
+        /// speed over time.
+        #[arg(long, value_name = "FILE")]
+        timings_json: Option<PathBuf>,
         /// Skip files excluded by `.gitignore` (and `.ignore`) rules in the
         /// tree. Off by default, since `.env`, `*.pem` and the like are
         /// usually gitignored and exactly what you want scanned.
@@ -579,6 +583,7 @@ async fn main() -> Result<()> {
             show_secrets,
             ignore_unfixed,
             timings,
+            timings_json,
             ranked,
             model,
             name,
@@ -598,6 +603,7 @@ async fn main() -> Result<()> {
                 show_secrets,
                 ignore_unfixed,
                 timings,
+                timings_json.as_deref(),
                 ranked,
                 &model,
                 name,
@@ -934,6 +940,7 @@ async fn cmd_scan(
     show_secrets: bool,
     ignore_unfixed: bool,
     timings: bool,
+    timings_json: Option<&std::path::Path>,
     ranked: bool,
     model_name: &str,
     name: Option<String>,
@@ -1118,6 +1125,11 @@ async fn cmd_scan(
     if timings {
         print_timings(wall, &outcome.summary, &built.pipeline);
     }
+    if let Some(path) = timings_json {
+        let doc = timings_doc(wall, &outcome.summary, &built.pipeline);
+        std::fs::write(path, serde_json::to_string_pretty(&doc)? + "\n")
+            .with_context(|| format!("write {}", path.display()))?;
+    }
 
     // Dependency coverage comes from the store: an unchanged lockfile isn't
     // re-read, but its "could not check" note still applies.
@@ -1260,10 +1272,13 @@ fn summary_line(outcome: &target::Outcome) -> String {
 /// `--timings`: where a scan's time went.
 fn print_timings(wall: std::time::Duration, s: &exfil_engine::Summary, p: &exfil_task::Pipeline) {
     let secs = |d: std::time::Duration| d.as_secs_f64();
+    let scan = wall.saturating_sub(s.store_time);
     eprintln!(
-        "timings: {:.2}s wall, {:.2}s writing to the store",
+        "timings: {:.2}s wall ({:.2}s scanning, {:.2}s writing to the store), {:.0} files/s",
         secs(wall),
-        secs(s.store_time)
+        secs(scan),
+        secs(s.store_time),
+        per_second(s.files, wall)
     );
     for t in p.timings().iter().filter(|t| t.calls > 0) {
         eprintln!(
@@ -1273,6 +1288,45 @@ fn print_timings(wall: std::time::Duration, s: &exfil_engine::Summary, p: &exfil
             t.calls,
             secs(t.total) * 1000.0 / t.calls as f64
         );
+    }
+}
+
+/// `--timings-json`: the same as [`print_timings`], as a document.
+fn timings_doc(
+    wall: std::time::Duration,
+    s: &exfil_engine::Summary,
+    p: &exfil_task::Pipeline,
+) -> serde_json::Value {
+    let tasks: Vec<serde_json::Value> = p
+        .timings()
+        .into_iter()
+        .filter(|t| t.calls > 0)
+        .map(|t| {
+            serde_json::json!({
+                "task": t.name,
+                "seconds": t.total.as_secs_f64(),
+                "files": t.calls,
+                "ms_per_file": t.total.as_secs_f64() * 1000.0 / t.calls as f64,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "exfil": env!("CARGO_PKG_VERSION"),
+        "wall_seconds": wall.as_secs_f64(),
+        "scan_seconds": wall.saturating_sub(s.store_time).as_secs_f64(),
+        "store_seconds": s.store_time.as_secs_f64(),
+        "files": s.files,
+        "unchanged": s.unchanged,
+        "files_per_second": per_second(s.files, wall),
+        "tasks": tasks,
+    })
+}
+
+fn per_second(n: u64, d: std::time::Duration) -> f64 {
+    if d.is_zero() {
+        0.0
+    } else {
+        n as f64 / d.as_secs_f64()
     }
 }
 
@@ -2076,6 +2130,7 @@ async fn cmd_watch(
             false,
             false,
             false,
+            None,
             false,
             DEFAULT_MODEL,
             None,

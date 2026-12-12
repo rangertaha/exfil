@@ -78,7 +78,8 @@ big into a GitHub issue.
 
 ## Performance
 
-- [ ] Timing per stage, scanner and source, with a JSON export
+- [x] Timing per stage and scanner, with a JSON export (`--timings-json`)
+- [ ] Timing per source for remote targets, and peak memory
 - [x] Write to the store in batches of 256 files (about 19% less store time)
 - [ ] Write to the store while the walk runs. Tried with a writer task: no
       gain in a debug build, where SQLite is unoptimized and the walk already
