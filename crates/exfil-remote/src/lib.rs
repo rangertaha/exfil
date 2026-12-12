@@ -9,11 +9,13 @@
 //! it names, so every front end dispatches a scan the same way.
 
 pub mod browser;
+pub mod cloud;
 pub mod git;
 pub mod image;
 pub mod netscan;
 pub mod package;
 pub mod proc;
+pub mod search;
 pub mod target;
 pub mod tcp;
 pub mod web;

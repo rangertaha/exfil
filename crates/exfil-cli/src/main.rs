@@ -1343,7 +1343,11 @@ fn summary_line(outcome: &target::Outcome) -> String {
             "scanned {} image file(s): {} matches, {} unreadable ({mode})",
             s.files, s.matches, s.errors
         ),
-        Target::Package(_) | Target::Git(_) => format!(
+        Target::Search(_) => format!(
+            "scanned {} document(s): {} matches, {} unreadable ({mode})",
+            s.files, s.matches, s.errors
+        ),
+        Target::Package(_) | Target::Git(_) | Target::Bucket(_) => format!(
             "scanned {} file(s): {} matches, {} unreadable ({mode})",
             s.files, s.matches, s.errors
         ),

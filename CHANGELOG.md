@@ -124,6 +124,10 @@ and this project adheres to
   `package-lock.json`, `composer.lock`, Alpine and RPM databases and Debian
   `copyright` files. `OR` in an expression counts as a choice. `exfil sbom`
   includes the same licenses (CycloneDX `licenses`, SPDX `licenseDeclared`).
+- `exfil scan s3://BUCKET`, `gs://BUCKET` and `az://ACCOUNT/CONTAINER` read a
+  public bucket's objects (anonymously, so it shows what the world sees),
+  and `es+http://HOST` / `es+https://HOST` read an Elasticsearch or
+  OpenSearch cluster's documents with the scroll API. Both need `--active`.
 - `exfil scan git+https://URL`, `git+ssh://URL` and `git+file://PATH` scan a
   git repository's history: every file at HEAD, and every other version any
   commit on a branch or tag held, at the commit that added it. Findings that

@@ -77,8 +77,10 @@ big into a GitHub issue.
 - [x] Package targets: `npm://`, `pypi://`, `crates://`
 - [x] More package targets: Maven Central, RubyGems, Go modules, NuGet
 - [x] Git repository targets, including secrets in history
-- [ ] Cloud storage targets: `s3://`, `gs://`, `az://`
-- [ ] Datastore targets: Elasticsearch, OpenSearch, FTP
+- [x] Cloud storage targets: `s3://`, `gs://`, `az://` (public buckets)
+- [ ] Signed bucket access: AWS SigV4, GCS and Azure credentials
+- [x] Datastore targets: Elasticsearch and OpenSearch
+- [ ] FTP targets
 - [ ] Kubernetes in-cluster scanning: a `k8s://` target, an exfil container
       image and a read-only ClusterRole
 - [x] Crawler: sitemaps and a delay between requests

@@ -22,6 +22,9 @@ Every surface goes through the same scanners and into the same findings graph.
   `oci://PATH` and `docker-archive://PATH` scan an image you already have.
 - Git history: `exfil scan git+https://URL` (or `git+file://PATH`) scans
   every file any commit ever held, so a deleted secret still turns up.
+- Cloud storage and search: `exfil scan s3://BUCKET` (or `gs://`, `az://`)
+  reads a public bucket, and `es+https://HOST` an Elasticsearch or OpenSearch
+  cluster's documents. Both need `--active`.
 - Published packages: `exfil scan npm://NAME` (or `pypi://`, `crates://`,
   `gem://`, `nuget://`, `maven://GROUP:ARTIFACT`, `go://MODULE`) downloads
   the package, checks its digest and scans it.
