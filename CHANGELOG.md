@@ -10,6 +10,9 @@ and this project adheres to
 
 ### Added
 
+- Dart and Flutter (`pubspec.lock`) and Erlang/Elixir (`mix.lock`) are
+  matched against OSV's Pub and Hex advisories. `osv://all` now downloads
+  both. Packages from a private pub host or Hex organization are skipped.
 - NuGet references with an inclusive range (`[1.0,2.0)`, `[1.0,)`, `[1.0]`)
   are matched at the lower bound, the version NuGet restores. Floating and
   exclusive ranges are still listed as unparsed.

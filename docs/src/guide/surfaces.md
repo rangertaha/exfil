@@ -38,7 +38,7 @@ Every surface goes through the same scanners and into the same findings graph.
   `requirements*.txt`, `Cargo.lock`, `go.mod`, `Gemfile.lock`,
   `composer.lock`, `packages.lock.json`, `packages.config`, `*.csproj`,
   `Directory.Packages.props`, `gradle.lockfile`, `pom.xml`, `build.gradle`,
-  `libs.versions.toml`) are matched against a local OSV.dev index for known
+  `libs.versions.toml`, `pubspec.lock`, `mix.lock`) are matched against a local OSV.dev index for known
   vulnerabilities (CVE/GHSA), with fix guidance. `package.json`,
   `requirements*.txt` and `Cargo.toml` manifests are also checked for
   known-malicious packages, typosquats and malicious install hooks.

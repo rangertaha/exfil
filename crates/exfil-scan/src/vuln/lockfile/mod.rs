@@ -14,7 +14,9 @@ use super::{Ecosystem, Package};
 
 mod cargo;
 mod composer;
+mod dart;
 mod golang;
+mod hex;
 mod maven;
 mod npm;
 mod nuget;
@@ -233,6 +235,18 @@ pub(crate) static LOCKFILES: &[Kind] = &[
         fix: |n, v| format!("composer require {n}:{v}"),
     },
     Kind {
+        matches: |n| n == "pubspec.lock",
+        eco: Ecosystem::Pub,
+        parse: dart::pubspec_lock,
+        fix: |n, v| format!("dart pub upgrade {n} (to {v} or later)"),
+    },
+    Kind {
+        matches: |n| n == "mix.lock",
+        eco: Ecosystem::Hex,
+        parse: |c| Ok(hex::mix_lock(c)),
+        fix: |n, v| format!("mix deps.update {n} (to {v} or later)"),
+    },
+    Kind {
         matches: |n| n == "packages.lock.json",
         eco: Ecosystem::NuGet,
         parse: nuget::packages_lock,
@@ -371,6 +385,8 @@ mod tests {
             detect(Path::new("composer.lock")),
             Some(Ecosystem::Packagist)
         );
+        assert_eq!(detect(Path::new("app/pubspec.lock")), Some(Ecosystem::Pub));
+        assert_eq!(detect(Path::new("mix.lock")), Some(Ecosystem::Hex));
         // NuGet: lockfile, legacy config, and C#/VB/F# project files.
         assert_eq!(
             detect(Path::new("src/App/packages.lock.json")),

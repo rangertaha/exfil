@@ -41,6 +41,10 @@ pub enum Ecosystem {
     /// Java packages (Maven Central and compatible repositories), named by
     /// `groupId:artifactId`.
     Maven,
+    /// Dart and Flutter packages (pub.dev).
+    Pub,
+    /// Erlang and Elixir packages (hex.pm).
+    Hex,
     /// Debian packages (advisories keyed by source package).
     Debian,
     /// Ubuntu packages (advisories keyed by source package).
@@ -57,7 +61,7 @@ pub enum Ecosystem {
 
 impl Ecosystem {
     /// Every supported ecosystem, in a stable order.
-    pub const ALL: [Ecosystem; 14] = [
+    pub const ALL: [Ecosystem; 16] = [
         Ecosystem::Npm,
         Ecosystem::PyPI,
         Ecosystem::CratesIo,
@@ -66,6 +70,8 @@ impl Ecosystem {
         Ecosystem::Packagist,
         Ecosystem::NuGet,
         Ecosystem::Maven,
+        Ecosystem::Pub,
+        Ecosystem::Hex,
         Ecosystem::Debian,
         Ecosystem::Ubuntu,
         Ecosystem::Alpine,
@@ -76,7 +82,7 @@ impl Ecosystem {
 
     /// What `osv://all` downloads: everything except Ubuntu, whose ~920 MB
     /// export is its own opt-in (`osv://ubuntu`).
-    pub const DEFAULT_UPDATE: [Ecosystem; 13] = [
+    pub const DEFAULT_UPDATE: [Ecosystem; 15] = [
         Ecosystem::Npm,
         Ecosystem::PyPI,
         Ecosystem::CratesIo,
@@ -85,6 +91,8 @@ impl Ecosystem {
         Ecosystem::Packagist,
         Ecosystem::NuGet,
         Ecosystem::Maven,
+        Ecosystem::Pub,
+        Ecosystem::Hex,
         Ecosystem::Debian,
         Ecosystem::Alpine,
         Ecosystem::RockyLinux,
@@ -134,6 +142,8 @@ impl Ecosystem {
             Ecosystem::Packagist => "Packagist",
             Ecosystem::NuGet => "NuGet",
             Ecosystem::Maven => "Maven",
+            Ecosystem::Pub => "Pub",
+            Ecosystem::Hex => "Hex",
             Ecosystem::Debian => "Debian",
             Ecosystem::Ubuntu => "Ubuntu",
             Ecosystem::Alpine => "Alpine",
@@ -159,6 +169,8 @@ impl Ecosystem {
             Ecosystem::Packagist => "packagist",
             Ecosystem::NuGet => "nuget",
             Ecosystem::Maven => "maven",
+            Ecosystem::Pub => "pub",
+            Ecosystem::Hex => "hex",
             Ecosystem::Debian => "debian",
             Ecosystem::Ubuntu => "ubuntu",
             Ecosystem::Alpine => "alpine",

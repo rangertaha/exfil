@@ -39,7 +39,7 @@ big into a GitHub issue.
 - [x] Share the XML scanning between the NuGet and Maven parsers
 - [x] NuGet range versions (`[1.0,2.0)`)
 - [ ] NuGet floating versions (`1.0.*`), which need the feed to resolve
-- [ ] Pub (Dart) and Hex (Erlang/Elixir)
+- [x] Pub (Dart) and Hex (Erlang/Elixir)
 - [ ] BerkeleyDB and NDB rpm databases in images
 
 ## OS and platform inventory

@@ -233,6 +233,8 @@ fn library(eco: Ecosystem, name: &str, version: &str, path: &str) -> Component {
         Ecosystem::RubyGems => format!("pkg:gem/{}", pct(name)),
         Ecosystem::Packagist => format!("pkg:composer/{}", segments(&name.to_lowercase())),
         Ecosystem::NuGet => format!("pkg:nuget/{}", pct(name)),
+        Ecosystem::Pub => format!("pkg:pub/{}", pct(name)),
+        Ecosystem::Hex => format!("pkg:hex/{}", pct(name)),
         Ecosystem::Maven => match &group {
             Some(g) => format!("pkg:maven/{}/{}", pct(g), pct(&short)),
             None => format!("pkg:maven/{}", pct(name)),

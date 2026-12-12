@@ -22,6 +22,8 @@ pub fn compare(eco: Ecosystem, a: &str, b: &str) -> Option<Ordering> {
 #[derive(Debug, Clone)]
 pub(crate) enum Version {
     Semver(semver::Version),
+    /// pub's SemVer, where build metadata takes part in ordering.
+    Pub(semver::Version),
     Pep440(pep440_rs::Version),
     Gem(Vec<GemSeg>),
     Composer(([u64; 4], u8, u64)),
@@ -38,6 +40,8 @@ impl Version {
         Some(match eco {
             Ecosystem::Npm | Ecosystem::CratesIo => Self::Semver(semver_of(v)?),
             Ecosystem::Go => Self::Semver(go_of(v)?),
+            Ecosystem::Hex => Self::Semver(semver_of(v)?),
+            Ecosystem::Pub => Self::Pub(semver_of(v)?),
             Ecosystem::PyPI => Self::Pep440(pep440_of(v)?),
             Ecosystem::RubyGems => Self::Gem(gem_canonical(&gem_of(v)?)),
             Ecosystem::Packagist => Self::Composer(composer_of(v)?),
@@ -57,6 +61,7 @@ impl Version {
         use Version::*;
         match (self, other) {
             (Semver(a), Semver(b)) => a.cmp_precedence(b),
+            (Pub(a), Pub(b)) => a.cmp(b),
             (Pep440(a), Pep440(b)) => a.cmp(b),
             (Gem(a), Gem(b)) => compare_gem(a, b),
             (Composer(a), Composer(b)) => a.cmp(b),
@@ -784,6 +789,16 @@ mod tests {
 
     fn cmp(eco: Ecosystem, a: &str, b: &str) -> Option<Ordering> {
         compare(eco, a, b)
+    }
+
+    #[test]
+    fn pub_orders_build_metadata_and_hex_ignores_it() {
+        use Ordering::*;
+        assert_eq!(cmp(Ecosystem::Pub, "1.0.0", "1.0.0+1"), Some(Less));
+        assert_eq!(cmp(Ecosystem::Pub, "1.0.0-dev", "1.0.0"), Some(Less));
+        assert_eq!(cmp(Ecosystem::Hex, "1.0.0", "1.0.0+build"), Some(Equal));
+        assert_eq!(cmp(Ecosystem::Hex, "1.10.0", "1.9.0"), Some(Greater));
+        assert_eq!(cmp(Ecosystem::Hex, "1.0", "1.0.0"), None);
     }
 
     #[test]

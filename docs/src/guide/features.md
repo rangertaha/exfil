@@ -12,7 +12,8 @@
   Go (`go.mod`), Ruby (`Gemfile.lock`), PHP (`composer.lock`), .NET
   (`packages.lock.json`, `packages.config`, `*.csproj`,
   `Directory.Packages.props`) and Java (`gradle.lockfile`, `pom.xml`,
-  `build.gradle(.kts)`, Gradle version catalogs) are matched against a local
+  `build.gradle(.kts)`, Gradle version catalogs), Dart (`pubspec.lock`) and
+  Elixir/Erlang (`mix.lock`) are matched against a local
   OSV.dev index, using each ecosystem's own version ordering. `pom.xml`
   properties and managed versions, and Gradle variables, are resolved within
   the file.
