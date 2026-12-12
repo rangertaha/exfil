@@ -8,8 +8,8 @@ pass, and the conventions the code already follows.
 exfil is a Cargo workspace of small library crates plus a thin CLI
 (`crates/exfil-cli`, the `exfil` binary). The architecture is in
 [`docs/src/architecture/`](docs/src/architecture/) and planned work is in
-[GitHub issues](https://github.com/rangertaha/exfil/issues). Read both before
-starting anything big. It's all Rust except the tree-sitter C grammars (built
+[`TODO.md`](TODO.md) and [GitHub issues](https://github.com/rangertaha/exfil/issues).
+Read them before starting anything big. It's all Rust except the tree-sitter C grammars (built
 with `cc`), so there's no system C/C++ dependency to install.
 
 ## Getting started

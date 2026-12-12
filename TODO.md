@@ -1,0 +1,97 @@
+# TODO
+
+Open work, grouped by area. Check items off as they land and move anything
+big into a GitHub issue.
+
+## Correctness and trust
+
+- [ ] Suppression and baseline: `.exfilignore`, inline `exfil:ignore` with a
+      reason, a baseline file, and suppressed findings kept for the audit trail
+- [ ] Accuracy regression corpus, precision and recall measured in CI
+- [ ] Record the dataset versions and OSV snapshot in every report
+- [ ] Signed releases: cosign signatures, SLSA provenance and an SBOM per release
+- [ ] Signed, published datasets so `exfil dataset update` works without
+      `--from-source`
+- [ ] Versioning and deprecation policy, and frozen JSON and SARIF schemas
+- [ ] Per-finding docs with remediation, linked from findings by rule id
+
+## Integration and distribution
+
+- [ ] GitHub Action with SARIF upload to code scanning
+- [ ] pre-commit hook
+- [ ] Document the `--fail-on` exit codes
+- [ ] `cargo install`, Homebrew tap, container image, deb/rpm, Scoop/winget
+- [ ] Published benchmarks against trivy, grype and semgrep
+- [ ] Watch mode: update datasets, scan, diff, and exit non-zero on new
+      critical or high findings
+- [ ] SBOM output, CycloneDX and SPDX
+- [ ] License detection with an allow/deny policy
+
+## Ecosystems
+
+- [ ] Maven: resolve `${property}` versions from `<properties>`
+- [ ] Gradle version catalogs (`libs.versions.toml`) and `libs.*` aliases
+- [ ] Gradle map-form and interpolated dependency declarations
+- [ ] Dedupe `<dependencyManagement>` against `<dependencies>`, keep
+      classifiers distinct
+- [ ] Share the XML scanning between the NuGet and Maven parsers
+- [ ] NuGet floating (`1.0.*`) and range (`[1.0,2.0)`) versions
+- [ ] Pub (Dart) and Hex (Erlang/Elixir)
+- [ ] BerkeleyDB and NDB rpm databases in images
+
+## OS and platform inventory
+
+- [ ] NVD CVE/CPE matching for packages installed without a pinned version
+- [ ] Windows software inventory (registry, MSI, Chocolatey, winget, Scoop,
+      PowerShell modules)
+- [ ] Windows patch level against MSRC advisories
+- [ ] PE version resources, Authenticode checks and .NET assembly metadata
+- [ ] Vulnerable drivers against LOLDrivers and Microsoft's block list
+- [ ] Windows config checks (`web.config`, unquoted service paths, ACLs,
+      registry hives) and path handling (ADS, `\\?\`, reparse points)
+- [ ] macOS inventory (pkgutil, `.app` bundles, Homebrew) and Mach-O parsing
+- [ ] Android `.apk`/`.aab` and iOS `.ipa` scanning
+
+## Targets
+
+- [ ] Local Docker and containerd images, `docker save` and OCI layout tarballs
+- [ ] Windows base image inventory
+- [ ] Remote Windows hosts over WinRM or SMB
+- [ ] Package targets: `npm://`, `pypi://`, `crates://` and friends
+- [ ] Git repository targets, including secrets in history
+- [ ] Cloud storage targets: `s3://`, `gs://`, `az://`
+- [ ] Datastore targets: Elasticsearch, OpenSearch, FTP
+- [ ] SSH pivot to hosts found in findings, opt-in with a host allowlist
+
+## Performance
+
+- [ ] Timing per stage, scanner and source, with a JSON export
+- [ ] Write to the store while the walk runs, in batches of about 256 files
+- [ ] Reuse YARA scanners across files (blocked: `yara_x::Scanner` isn't
+      `Send` and the workspace denies `unsafe`)
+
+## MCP
+
+- [ ] Run any task or pipeline over MCP, with per-call timings
+- [ ] Decide whether MCP `scan` applies the CLI's path, active-scan and model
+      checks
+
+## Detection content
+
+- [ ] Trivy's Terraform and CloudFormation checks, Terraform variables across
+      modules, CloudFormation nested stacks and `Fn::ImportValue`
+- [ ] Per-field line numbers in manifests
+- [ ] Fetch trivy-checks with `exfil update`
+- [ ] Sigma, Nuclei, capa, Semgrep and Suricata/Snort rules
+- [ ] Neo23x0 signature-base and abuse.ch feeds as dataset sources
+- [ ] Fuzzy hashing (TLSH or ssdeep)
+- [ ] XMP photo metadata
+- [ ] A starter path model so ranked scans work on a fresh install
+
+## Refactors
+
+- [ ] Typed `Dataset` enum instead of reference strings
+- [ ] One HTTP client builder and capped body reader, with caps on the
+      `exfil-source` downloads
+- [ ] One reporter table for `FORMATS`, `reporter_for` and MCP's format list
+- [ ] Move the pre- and post-scan checks the CLI and MCP both run into one place
