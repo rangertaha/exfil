@@ -91,6 +91,10 @@ and this project adheres to
   unpacks it. The global `--catalog <dir>` flag scans against it, so a scan
   can be rerun on the same data.
 
+- Packaged Helm charts (`web-1.0.0.tgz`), on disk or inside another
+  archive, are rendered with `helm template` and checked, reported against
+  `web-1.0.0.tgz!web/templates/<file>`. Their raw templates aren't checked
+  again as YAML.
 - `--timings` and `--timings-json` show the time spent fetching a remote
   target's source apart from scanning it, and peak memory on Linux.
 - `exfil sbom` takes an image too: `image://REF`, `oci://PATH`,

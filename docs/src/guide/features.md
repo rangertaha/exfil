@@ -96,7 +96,8 @@
   reference) stays as its source text, so a check comparing against a literal
   doesn't fire on an unknown. Each file is read on its own, without following
   variables across files or modules. (Trivy's own Terraform checks read a cloud
-  model built by its Go code and don't run here.) Helm charts are rendered with
+  model built by its Go code and don't run here.) Helm charts, as directories or
+  packaged `.tgz` files (inside other archives too), are rendered with
   `helm template` when `helm` is on `PATH`, and the resulting manifests are
   checked like any other Kubernetes manifest, each reported against the
   template that produced it. Without `helm`, a chart is reported as unchecked,

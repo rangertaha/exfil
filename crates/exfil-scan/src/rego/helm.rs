@@ -7,8 +7,9 @@
 //! `Chart.yaml`, and each rendered manifest is reported against the template
 //! that produced it. Without `helm`, the chart is reported as not checked.
 //!
-//! Only charts on disk are rendered: a chart inside an archive or on a
-//! remote host has no directory to hand to `helm`.
+//! A chart on disk is rendered from its directory. A packaged chart
+//! (`web-1.0.0.tgz`), on disk or inside another archive, is written to a
+//! temporary file and rendered from there.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -62,6 +63,57 @@ pub fn is_template(path: &Path) -> bool {
                 .parent()
                 .is_some_and(|chart| chart.join("Chart.yaml").is_file())
     })
+}
+
+/// The chart's directory name in a packaged chart (`web` for an archive
+/// holding `web/Chart.yaml`), or `None` when `bytes` isn't one.
+pub fn packaged_chart(bytes: &[u8]) -> Option<String> {
+    if !bytes.starts_with(&[0x1f, 0x8b]) {
+        return None;
+    }
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    // A chart's Chart.yaml comes first; don't read a large archive through
+    // to find out it isn't one.
+    for entry in tar.entries().ok()?.take(64) {
+        let entry = entry.ok()?;
+        let path = entry.path().ok()?.to_string_lossy().into_owned();
+        let parts: Vec<&str> = path.trim_start_matches("./").split('/').collect();
+        if let [dir, "Chart.yaml"] = parts[..] {
+            return Some(dir.to_string());
+        }
+    }
+    None
+}
+
+/// `helm template` of a packaged chart's bytes.
+pub fn render_package(helm: &Path, bytes: &[u8]) -> Result<String> {
+    let mut file = tempfile::Builder::new()
+        .prefix("exfil-chart-")
+        .suffix(".tgz")
+        .tempfile()
+        .context("create a temporary file for the chart")?;
+    std::io::Write::write_all(&mut file, bytes).context("write the chart")?;
+    render(helm, file.path())
+}
+
+/// Whether a path inside an archive is a template of a packaged chart:
+/// `web-1.0.0.tgz!web/templates/x.yaml`. Rendering the package checks it.
+pub fn is_packaged_template(path: &Path) -> bool {
+    let path = path.to_string_lossy();
+    let Some((container, inner)) = path.rsplit_once('!') else {
+        return false;
+    };
+    let container = container.to_ascii_lowercase();
+    if !(container.ends_with(".tgz") || container.ends_with(".tar.gz")) {
+        return false;
+    }
+    let parts: Vec<&str> = inner.split('/').collect();
+    // `<chart>/templates/…`, or a subchart's `<chart>/charts/<sub>/templates/…`.
+    parts.len() > 2
+        && parts
+            .windows(2)
+            .enumerate()
+            .any(|(i, w)| w[1] == "templates" && (i == 0 || parts[i - 1] == "charts"))
 }
 
 /// `helm template` of the chart at `dir`: its manifests, as one YAML stream.

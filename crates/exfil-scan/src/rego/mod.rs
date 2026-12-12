@@ -102,6 +102,8 @@ enum FileKind {
     /// `.json`/`.template`: a CloudFormation template, if its content is one.
     Json,
     Chart,
+    /// `.tgz`/`.tar.gz`: a packaged Helm chart, if its content is one.
+    ChartPackage,
 }
 
 impl FileKind {
@@ -112,7 +114,7 @@ impl FileKind {
             FileKind::Terraform => &[Input::Terraform],
             FileKind::Yaml => &[Input::Kubernetes, Input::CloudFormation],
             FileKind::Json => &[Input::CloudFormation],
-            FileKind::Chart => &[Input::Kubernetes],
+            FileKind::Chart | FileKind::ChartPackage => &[Input::Kubernetes],
         }
     }
 }
@@ -316,6 +318,9 @@ fn file_kind(path: &Path) -> Option<FileKind> {
     let ext = name.rsplit_once('.').map(|(_, e)| e);
     if name == "chart.yaml" {
         return Some(FileKind::Chart);
+    }
+    if name.ends_with(".tgz") || name.ends_with(".tar.gz") {
+        return Some(FileKind::ChartPackage);
     }
     if matches!(ext, Some("yaml" | "yml")) {
         return Some(FileKind::Yaml);
@@ -588,15 +593,32 @@ impl Scanner for RegoScanner {
         self.checks.iter().any(|c| kind.inputs().contains(&c.input))
     }
 
+    /// A packaged chart is a gzip file; everything else must be text.
+    fn binary_safe(&self) -> bool {
+        true
+    }
+
     fn scan(&self, path: &Path, content: &[u8]) -> Result<Vec<Match>> {
+        let shown = path.to_string_lossy().into_owned();
+        if file_kind(path) == Some(FileKind::ChartPackage) {
+            let mut out = Vec::new();
+            let inputs = self.chart_package(content, &shown)?;
+            if !inputs.is_empty() {
+                let mut engine = self.engine.clone();
+                for (file, line, value) in inputs {
+                    self.evaluate(&mut engine, value, Input::Kubernetes, line, &file, &mut out);
+                }
+            }
+            return Ok(out);
+        }
         let (Some(kind), Ok(text)) = (file_kind(path), std::str::from_utf8(content)) else {
             return Ok(Vec::new());
         };
-        let shown = path.to_string_lossy().into_owned();
         // Each input, the kind of check that reads it, the file it is
         // reported against, and the line its document starts on.
         let mut inputs: Vec<(Input, String, u32, Json)> = Vec::new();
         match kind {
+            FileKind::ChartPackage => {}
             FileKind::Chart => {
                 inputs.extend(
                     self.chart(path, &shown)?
@@ -615,7 +637,9 @@ impl Scanner for RegoScanner {
             }
             FileKind::Yaml => {
                 // A chart's template is checked through the rendered chart.
-                if self.helm.is_none() || !helm::is_template(path) {
+                if self.helm.is_none()
+                    || !(helm::is_template(path) || helm::is_packaged_template(path))
+                {
                     inputs.extend(
                         kubernetes::manifests(text)
                             .into_iter()
@@ -647,6 +671,28 @@ impl Scanner for RegoScanner {
 }
 
 impl RegoScanner {
+    /// The manifests a packaged chart renders to, each reported against the
+    /// template inside the package (`web-1.0.0.tgz!web/templates/x.yaml`).
+    /// Any other gzip tar gives none.
+    fn chart_package(&self, bytes: &[u8], shown: &str) -> Result<Vec<(String, u32, Json)>> {
+        let Some(dir) = helm::packaged_chart(bytes) else {
+            return Ok(Vec::new());
+        };
+        let Some(bin) = &self.helm else {
+            anyhow::bail!("Helm chart not checked: helm is not installed (or not on PATH)");
+        };
+        let rendered = helm::render_package(bin, bytes)?;
+        Ok(helm::documents(&rendered)
+            .into_iter()
+            .flat_map(|doc| {
+                let file = format!("{shown}!{dir}/{}", doc.template);
+                kubernetes::manifests(&doc.text)
+                    .into_iter()
+                    .map(move |m| (file.clone(), 1, m.value))
+            })
+            .collect())
+    }
+
     /// The manifests the chart whose `Chart.yaml` is at `path` renders to,
     /// each with the template it came from. A chart that is not on disk, or
     /// is a subchart its parent renders, gives none; one that cannot be
@@ -1241,6 +1287,77 @@ data "aws_iam_policy_document" "read" {
             .scan(&template, &std::fs::read(&template).unwrap())
             .unwrap();
         assert!(raw.is_empty(), "{raw:#?}");
+    }
+
+    /// The chart from [`chart`], packaged the way `helm package` does.
+    fn packaged(root: &Path) -> Vec<u8> {
+        let dir = chart(root);
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        for name in ["Chart.yaml", "values.yaml", "templates/pod.yaml"] {
+            tar.append_path_with_name(dir.join(name), format!("web/{name}"))
+                .unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn a_packaged_chart_is_rendered_from_its_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let bytes = packaged(root.path());
+        assert_eq!(helm::packaged_chart(&bytes).as_deref(), Some("web"));
+        assert_eq!(helm::packaged_chart(b"not gzip"), None);
+        assert!(helm::is_packaged_template(Path::new(
+            "dist/web-0.1.0.tgz!web/templates/pod.yaml"
+        )));
+        assert!(helm::is_packaged_template(Path::new(
+            "web.tgz!web/charts/db/templates/x.yaml"
+        )));
+        assert!(!helm::is_packaged_template(Path::new(
+            "app.tgz!k8s/pod.yaml"
+        )));
+        assert!(!helm::is_packaged_template(Path::new(
+            "web/templates/pod.yaml"
+        )));
+
+        let err = builtin()
+            .with_helm(None)
+            .scan(Path::new("web-0.1.0.tgz"), &bytes)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("helm is not installed"),
+            "{err:#}"
+        );
+        // Any other tarball is none of the scanner's business.
+        let other = {
+            let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::fast(),
+            ));
+            let mut h = tar::Header::new_gnu();
+            h.set_size(1);
+            h.set_cksum();
+            tar.append_data(&mut h, "src/a.txt", &b"x"[..]).unwrap();
+            tar.into_inner().unwrap().finish().unwrap()
+        };
+        assert!(builtin()
+            .with_helm(None)
+            .scan(Path::new("src.tar.gz"), &other)
+            .unwrap()
+            .is_empty());
+
+        let Some(bin) = helm::find_on_path() else {
+            eprintln!("helm is not installed; skipping the render");
+            return;
+        };
+        let found = builtin()
+            .with_helm(Some(bin))
+            .scan(Path::new("dist/web-0.1.0.tgz"), &bytes)
+            .unwrap();
+        assert_eq!(rules(&found), ["misconfig:KSV-0017"], "{found:#?}");
+        assert_eq!(found[0].path, "dist/web-0.1.0.tgz!web/templates/pod.yaml");
     }
 
     #[test]

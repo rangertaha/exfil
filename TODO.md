@@ -130,7 +130,7 @@ big into a GitHub issue.
 - [ ] Trivy's Terraform and CloudFormation checks, Terraform variables across
       modules, CloudFormation nested stacks and `Fn::ImportValue`
 - [ ] Per-field line numbers in manifests
-- [ ] Helm charts inside archives, and subcharts
+- [x] Helm charts inside archives, and subcharts
 - [ ] Fetch trivy-checks with `exfil update`
 - [ ] Sigma, Nuclei, capa, Semgrep and Suricata/Snort rules
 - [ ] Neo23x0 signature-base and abuse.ch feeds as dataset sources

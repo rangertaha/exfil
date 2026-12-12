@@ -129,9 +129,10 @@ reads it (`input.resource.<type>.<name>`). CloudFormation templates (YAML or
 JSON, recognised by content) are read as the template object
 (`input.Resources.<id>`). Trivy's own Terraform and CloudFormation checks read
 a cloud model built by its Go code, so they don't run. A Helm chart (a
-directory with a `Chart.yaml`) is rendered offline with `helm template`, which
-needs `helm` on `PATH`, and the rendered manifests are checked. Without `helm`,
-the chart is reported as unchecked.
+directory with a `Chart.yaml`, or a packaged `.tgz` on disk or inside another
+archive) is rendered offline with `helm template`, which needs `helm` on
+`PATH`, and the rendered manifests are checked. Subcharts render with their
+parent. Without `helm`, the chart is reported as unchecked.
 
 ## Container images (`[plugins.image]`)
 
