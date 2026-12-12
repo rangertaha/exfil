@@ -1005,6 +1005,18 @@ async fn cmd_scan(
         plugin_number(config, "web", "delay-ms", 0).await as u64,
     ));
     exfil_remote::web::set_sitemaps(plugin_bool(config, "web", "sitemaps", true).await);
+    {
+        let cfg = exfil_config::load(config).ok();
+        let list = |key: &str| {
+            cfg.as_ref()
+                .map(|c| c.plugin_strings("web", key))
+                .unwrap_or_default()
+        };
+        exfil_remote::web::set_login(exfil_remote::web::Login::parse(
+            &list("cookies"),
+            &list("headers"),
+        )?);
+    }
     let opts = target::Options {
         ports,
         // Bounds come from plugin settings (override, config, or default),

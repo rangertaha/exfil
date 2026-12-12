@@ -77,6 +77,62 @@ const MAX_PAGE_BYTES: u64 = 8 << 20;
 /// Default cap on pages fetched in one crawl.
 const DEFAULT_MAX_PAGES: usize = 64;
 
+/// Credentials for a logged-in crawl (`[plugins.web] cookies` and
+/// `headers`). They go only to the site being crawled.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Login {
+    /// `name=value` cookies.
+    pub cookies: Vec<(String, String)>,
+    /// Extra request headers, such as `Authorization`.
+    pub headers: Vec<(String, String)>,
+}
+
+impl Login {
+    /// Read `cookies` (`name=value`) and `headers` (`Name: value`).
+    pub fn parse(cookies: &[String], headers: &[String]) -> Result<Login> {
+        let mut login = Login::default();
+        for c in cookies {
+            let (name, value) = c.split_once('=').with_context(|| {
+                "[plugins.web] cookies takes \"name=value\" entries".to_string()
+            })?;
+            login
+                .cookies
+                .push((name.trim().to_string(), value.trim().to_string()));
+        }
+        for h in headers {
+            let (name, value) = h.split_once(':').with_context(|| {
+                "[plugins.web] headers takes \"Name: value\" entries".to_string()
+            })?;
+            let name = name.trim();
+            anyhow::ensure!(
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                "[plugins.web] headers: {name:?} is not a header name"
+            );
+            login
+                .headers
+                .push((name.to_string(), value.trim().to_string()));
+        }
+        Ok(login)
+    }
+
+    /// Whether there's anything to send.
+    pub fn is_empty(&self) -> bool {
+        self.cookies.is_empty() && self.headers.is_empty()
+    }
+}
+
+static LOGIN: std::sync::Mutex<Option<Login>> = std::sync::Mutex::new(None);
+
+/// Set the credentials every crawl this process runs sends to its site.
+pub fn set_login(login: Login) {
+    *LOGIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(login).filter(|l| !l.is_empty());
+}
+
+/// The credentials set with [`set_login`], if any.
+pub(crate) fn login() -> Option<Login> {
+    LOGIN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Least time between two crawl requests, in milliseconds.
 static DELAY_MS: AtomicU64 = AtomicU64::new(0);
 /// Whether crawls read the site's sitemaps.
@@ -127,7 +183,8 @@ pub(crate) async fn sitemap_pages(
     }
     let mut maps = vec![format!("{base}/sitemap.xml")];
     pace().await;
-    if let Ok(Some((_, robots))) = fetch(client, &format!("{base}/robots.txt")).await {
+    if let Ok(Some((_, robots))) = fetch(client, &format!("{base}/robots.txt"), Some(origin)).await
+    {
         for line in robots.lines() {
             let line = line.trim();
             if let Some((key, value)) = line.split_once(':') {
@@ -148,7 +205,7 @@ pub(crate) async fn sitemap_pages(
         }
         read += 1;
         pace().await;
-        let Ok(Some((_, xml))) = fetch(client, &map).await else {
+        let Ok(Some((_, xml))) = fetch(client, &map, Some(origin)).await else {
             continue;
         };
         let index = xml.contains("<sitemapindex");
@@ -210,7 +267,7 @@ impl WebFs {
                 break;
             }
             pace().await;
-            let Ok(Some((url, body))) = fetch(&client, &url).await else {
+            let Ok(Some((url, body))) = fetch(&client, &url, Some(&origin)).await else {
                 continue; // skip unreachable and oversized pages
             };
             // A seed that redirects (http -> https, apex -> www) names the site
@@ -281,8 +338,30 @@ impl RemoteFs for WebFs {
 
 /// Fetch a URL, following redirects: the URL it landed on and its body as
 /// text. `Ok(None)` when the body is over [`MAX_PAGE_BYTES`].
-async fn fetch(client: &reqwest::Client, url: &str) -> Result<Option<(String, String)>> {
-    let mut resp = client.get(url).send().await?.error_for_status()?;
+/// GET `url`. A request to `origin` carries the [`login`] credentials;
+/// reqwest drops them if a redirect leaves the host.
+async fn fetch(
+    client: &reqwest::Client,
+    url: &str,
+    origin: Option<&str>,
+) -> Result<Option<(String, String)>> {
+    let mut req = client.get(url);
+    if let (Some(login), Some(origin)) = (login(), origin) {
+        if host_of(url).as_deref() == Some(origin) {
+            for (name, value) in &login.headers {
+                req = req.header(name.as_str(), value.as_str());
+            }
+            if !login.cookies.is_empty() {
+                let jar: Vec<String> = login
+                    .cookies
+                    .iter()
+                    .map(|(n, v)| format!("{n}={v}"))
+                    .collect();
+                req = req.header(reqwest::header::COOKIE, jar.join("; "));
+            }
+        }
+    }
+    let mut resp = req.send().await?.error_for_status()?;
     if resp.content_length().is_some_and(|n| n > MAX_PAGE_BYTES) {
         return Ok(None);
     }
@@ -594,5 +673,60 @@ mod tests {
             "{:?}",
             t.elapsed()
         );
+    }
+
+    #[test]
+    fn login_settings_parse() {
+        let l = Login::parse(
+            &["session=abc".into()],
+            &["Authorization: Bearer t0k3n".into()],
+        )
+        .unwrap();
+        assert_eq!(l.cookies, [("session".to_string(), "abc".to_string())]);
+        assert_eq!(l.headers[0].0, "Authorization");
+        assert!(Login::parse(&["nocookie".into()], &[]).is_err());
+        assert!(Login::parse(&[], &["Bad Header: x".into()]).is_err());
+    }
+
+    /// A page behind a login is crawled with the configured cookie and
+    /// header, sent to the site's own address.
+    #[tokio::test]
+    async fn a_logged_in_crawl_sends_its_credentials_to_the_site() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr().to_ip().unwrap());
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                let headers: Vec<(String, String)> = req
+                    .headers()
+                    .iter()
+                    .map(|h| {
+                        (
+                            h.field.as_str().as_str().to_ascii_lowercase(),
+                            h.value.to_string(),
+                        )
+                    })
+                    .collect();
+                let has = |name: &str, want: &str| {
+                    headers
+                        .iter()
+                        .any(|(n, v)| n == &name.to_ascii_lowercase() && v.contains(want))
+                };
+                let body = match req.url() {
+                    "/" => "<a href=\"/account\">account</a>".to_string(),
+                    "/account" if has("Cookie", "session=abc") && has("X-Api-Key", "k1") => {
+                        "<html>signed in</html>".to_string()
+                    }
+                    "/account" => "<html>please log in</html>".to_string(),
+                    _ => String::new(),
+                };
+                let _ = req.respond(tiny_http::Response::from_string(body));
+            }
+        });
+        set_login(Login::parse(&["session=abc".into()], &["X-Api-Key: k1".into()]).unwrap());
+        let fs = WebFs::crawl(&format!("{base}/"), 5, 2).await;
+        set_login(Login::default());
+        let fs = fs.unwrap();
+        let page = fs.read(&format!("{base}/account")).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&page), "<html>signed in</html>");
     }
 }

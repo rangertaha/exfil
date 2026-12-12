@@ -192,6 +192,39 @@ impl BrowserFs {
             }
         };
         let events = tokio::spawn(async move { while handler.next().await.is_some() {} });
+        // Login cookies are set for the seed's site, so Chrome itself keeps
+        // them there. Extra headers would go to every host a page loads
+        // from, so they're left to the plain crawl.
+        if let Some(login) = crate::web::login() {
+            if let Some(base) = crate::web::site_base(seed) {
+                // No `?` here: Chrome is running, and only the end of this
+                // function shuts it down and removes its profile.
+                let jar: Vec<_> = login
+                    .cookies
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        chromiumoxide::cdp::browser_protocol::network::CookieParam::builder()
+                            .name(name)
+                            .value(value)
+                            .url(&base)
+                            .build()
+                            .ok()
+                    })
+                    .collect();
+                if !jar.is_empty() {
+                    if let Err(e) = browser.set_cookies(jar).await {
+                        notes.push(format!("login cookies not set: {e}"));
+                    }
+                }
+            }
+            if !login.headers.is_empty() {
+                notes.push(
+                    "[plugins.web] headers are sent by the plain crawl only (--static); \
+                     headless Chrome gets the cookies"
+                        .to_string(),
+                );
+            }
+        }
 
         let client = reqwest::Client::builder()
             .timeout(limits.page_timeout)

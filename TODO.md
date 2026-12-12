@@ -82,7 +82,7 @@ big into a GitHub issue.
 - [ ] Kubernetes in-cluster scanning: a `k8s://` target, an exfil container
       image and a read-only ClusterRole
 - [x] Crawler: sitemaps and a delay between requests
-- [ ] Crawler: logged-in crawling
+- [x] Crawler: logged-in crawling (cookies, and headers for the plain crawl)
 - [ ] SSH pivot to hosts found in findings, opt-in with a host allowlist
 
 ## Known issues

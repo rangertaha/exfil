@@ -154,7 +154,15 @@ delay-ms = 0        # least time between two requests, to go easy on a site
 sitemaps = true     # also crawl what sitemap.xml (and robots.txt's Sitemap:) lists
 render = true       # false: crawl with plain HTTP, as `--static` does
 browser = "/usr/bin/chromium"   # render with this browser instead of downloading one
+cookies = ["session=…"]                  # crawl logged in
+headers = ["Authorization: Bearer …"]    # sent by the plain crawl only
 ```
+
+Cookies and headers go only to the site being crawled. reqwest drops them
+if a redirect leaves the site, and headless Chrome gets the cookies scoped to
+the site's address. Chrome doesn't get the headers, since it would send them
+to every host a page loads from. These are credentials, so keep that config
+file to yourself.
 
 The downloaded headless Chrome lives under the catalog directory in
 `browser/`; `exfil dataset update browser://chrome` fetches it ahead of time

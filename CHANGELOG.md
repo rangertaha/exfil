@@ -98,6 +98,9 @@ and this project adheres to
   fixes on release 7 and older say `yum update`.
 - A starter path model ranks `--ranked` and `--budget` scans on a fresh
   install, until `exfil train` fits one to your own scans.
+- Logged-in crawls: `[plugins.web] cookies` and `headers` are sent to the
+  crawled site and nowhere else. Headless Chrome gets the cookies, scoped to
+  the site; the headers go with the plain crawl only.
 - Crawls also visit the pages a site's `sitemap.xml` lists (and any
   `Sitemap:` in `robots.txt`, one sitemap index deep), and
   `[plugins.web] delay-ms` spaces requests out. Both apply to plain and
