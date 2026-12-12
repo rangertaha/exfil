@@ -135,11 +135,16 @@ fn interval_end(t: &Target, range: &Range) -> Option<Option<String>> {
     if !vulnerable {
         return None;
     }
-    // The interval's end is the first `fixed` above the version.
-    let fix = events.iter().find_map(|(e, p)| match e {
-        Event::Fixed(v) if cmp(p) == Ordering::Less => Some(v.clone()),
-        _ => None,
-    });
+    // The interval ends at the first `fixed` or `last_affected` at or above
+    // the version. Only a `fixed` end is a fix; a later interval's fix isn't.
+    let fix = events
+        .iter()
+        .find_map(|(e, p)| match e {
+            Event::Fixed(v) if cmp(p) == Ordering::Less => Some(Some(v.clone())),
+            Event::LastAffected(_) if cmp(p) != Ordering::Greater => Some(None),
+            _ => None,
+        })
+        .flatten();
     Some(fix)
 }
 
@@ -216,6 +221,26 @@ mod tests {
         assert_eq!(
             fixed_in(Ecosystem::Npm, &a, "1.4.0").as_deref(),
             Some("1.5.0")
+        );
+    }
+
+    /// A fix for a later interval isn't a fix for this one.
+    #[test]
+    fn fixed_in_stops_at_its_own_interval() {
+        let a = adv(
+            RangeKind::Semver,
+            vec![
+                i("0"),
+                Event::LastAffected("1.4.9".into()),
+                i("2.0.0"),
+                f("2.1.0"),
+            ],
+            &[],
+        );
+        assert_eq!(fixed_in(Ecosystem::Npm, &a, "1.4.0"), None);
+        assert_eq!(
+            fixed_in(Ecosystem::Npm, &a, "2.0.5").as_deref(),
+            Some("2.1.0")
         );
     }
 

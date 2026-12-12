@@ -35,15 +35,32 @@ const ECO: Ecosystem = Ecosystem::Maven;
 /// placeholder or a version range, not a single resolved version) to
 /// `unparsed` rather than letting it pass as a package version.
 fn push_maven(out: &mut Parsed, name: &str, version: &str, line: u32) {
+    // Gradle's `@jar` artifact type and `!!` strict marker aren't part of
+    // the version.
     let version = version.trim();
+    let version = version.split_once('@').map_or(version, |(v, _)| v);
+    let version = version.strip_suffix("!!").unwrap_or(version).trim();
     if version.is_empty() {
         return;
     }
-    if name.contains('$') || version.contains('$') || version.starts_with(['[', '(']) {
+    if name.contains('$')
+        || version.contains('$')
+        || version.starts_with(['[', '('])
+        || dynamic(version)
+    {
         out.unparsed.push(format!("{name}@{version}"));
     } else {
         out.push(ECO, name, version, line);
     }
+}
+
+/// A version the build tool resolves at build time: Maven's `LATEST` and
+/// `RELEASE`, Gradle's `+`, `1.+` and `latest.release`.
+fn dynamic(version: &str) -> bool {
+    version.contains('+')
+        || version.eq_ignore_ascii_case("latest")
+        || version.eq_ignore_ascii_case("release")
+        || version.starts_with("latest.")
 }
 
 /// `gradle.lockfile`: `group:artifact:version=configurations` per line.
@@ -215,8 +232,13 @@ pub(super) fn build_gradle(content: &str) -> Parsed {
         }
         for tok in quoted_tokens(line) {
             let parts: Vec<&str> = tok.split(':').collect();
-            if let [group, artifact, version] = parts[..] {
-                if !group.is_empty() && !artifact.is_empty() && !group.contains(' ') {
+            // `g:a:v`, or `g:a:v:classifier`.
+            if let [group, artifact, version, ..] = parts[..] {
+                if parts.len() <= 4
+                    && !group.is_empty()
+                    && !artifact.is_empty()
+                    && !group.contains(' ')
+                {
                     push_maven(&mut out, &format!("{group}:{artifact}"), &fill(version), ln);
                 }
             }
@@ -400,6 +422,42 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn dynamic_versions_go_to_unparsed() {
+        let p = build_gradle(
+            "implementation 'com.google.guava:guava:+'\n\
+             implementation 'a:b:1.+'\n\
+             implementation 'a:c:latest.release'\n",
+        );
+        assert!(p.packages.is_empty(), "{:?}", p.packages);
+        assert_eq!(p.unparsed.len(), 3);
+        let pom = "<project><dependencies><dependency><groupId>g</groupId>\
+            <artifactId>a</artifactId><version>RELEASE</version></dependency>\
+            </dependencies></project>";
+        assert!(pom_xml(pom).packages.is_empty());
+    }
+
+    #[test]
+    fn gradle_suffixes_and_classifiers_are_read() {
+        let p = build_gradle(
+            "implementation 'org.apache.logging.log4j:log4j-core:2.14.1@jar'\n\
+             implementation 'g:strict:1.2.3!!'\n\
+             implementation 'g:natives:4.5.6:linux-x86_64'\n",
+        );
+        assert_eq!(
+            pairs(&p),
+            vec![
+                ("g:natives".into(), "4.5.6".into(), 3),
+                ("g:strict".into(), "1.2.3".into(), 2),
+                (
+                    "org.apache.logging.log4j:log4j-core".into(),
+                    "2.14.1".into(),
+                    1
+                ),
+            ]
+        );
     }
 
     #[test]

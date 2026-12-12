@@ -547,7 +547,8 @@ fn nuget_of(v: &str) -> Option<([u64; 4], Vec<NuGetPre>)> {
         Some(p) => {
             let mut out = Vec::new();
             for id in p.split('.') {
-                if id.is_empty() {
+                // `1.0.0-*` floats to the newest prerelease; it isn't one.
+                if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
                     return None;
                 }
                 out.push(if id.bytes().all(|c| c.is_ascii_digit()) {
@@ -905,6 +906,8 @@ mod tests {
         assert_eq!(c("1.0.*", "1.0.0"), None);
         assert_eq!(c("[1.0,2.0)", "1.0.0"), None);
         assert!(!parses(Ecosystem::NuGet, ""));
+        assert!(!parses(Ecosystem::NuGet, "1.0.0-*"));
+        assert!(parses(Ecosystem::NuGet, "1.0.0-beta-2.1"));
     }
 
     #[test]
