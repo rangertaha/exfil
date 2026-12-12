@@ -31,12 +31,12 @@ big into a GitHub issue.
 
 ## Ecosystems
 
-- [ ] Maven: resolve `${property}` versions from `<properties>`
-- [ ] Gradle version catalogs (`libs.versions.toml`) and `libs.*` aliases
-- [ ] Gradle map-form and interpolated dependency declarations
-- [ ] Dedupe `<dependencyManagement>` against `<dependencies>`, keep
+- [x] Maven: resolve `${property}` versions from `<properties>`
+- [x] Gradle version catalogs (`libs.versions.toml`) and `libs.*` aliases
+- [x] Gradle map-form and interpolated dependency declarations
+- [x] Dedupe `<dependencyManagement>` against `<dependencies>`, keep
       classifiers distinct
-- [ ] Share the XML scanning between the NuGet and Maven parsers
+- [x] Share the XML scanning between the NuGet and Maven parsers
 - [ ] NuGet floating (`1.0.*`) and range (`[1.0,2.0)`) versions
 - [ ] Pub (Dart) and Hex (Erlang/Elixir)
 - [ ] BerkeleyDB and NDB rpm databases in images
@@ -64,6 +64,12 @@ big into a GitHub issue.
 - [ ] Cloud storage targets: `s3://`, `gs://`, `az://`
 - [ ] Datastore targets: Elasticsearch, OpenSearch, FTP
 - [ ] SSH pivot to hosts found in findings, opt-in with a host allowlist
+
+## Known issues
+
+- [ ] `interrupting_a_rendered_crawl_leaves_no_chrome_behind` is flaky on
+      Linux CI: an interrupt during Chrome's launch can leave its profile
+      directory behind
 
 ## Performance
 

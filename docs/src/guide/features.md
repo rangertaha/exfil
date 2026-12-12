@@ -9,8 +9,13 @@
 - **Known-vulnerability matching (SCA)**: lockfiles for npm
   (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`), Python (`poetry.lock`,
   `uv.lock`, `Pipfile.lock`, pinned `requirements*.txt`), Rust (`Cargo.lock`),
-  Go (`go.mod`), Ruby (`Gemfile.lock`) and PHP (`composer.lock`) are matched
-  against a local OSV.dev index, using each ecosystem's own version ordering.
+  Go (`go.mod`), Ruby (`Gemfile.lock`), PHP (`composer.lock`), .NET
+  (`packages.lock.json`, `packages.config`, `*.csproj`,
+  `Directory.Packages.props`) and Java (`gradle.lockfile`, `pom.xml`,
+  `build.gradle(.kts)`, Gradle version catalogs) are matched against a local
+  OSV.dev index, using each ecosystem's own version ordering. `pom.xml`
+  properties and managed versions, and Gradle variables, are resolved within
+  the file.
   Each `vulnerable-dependency` finding names the advisory and CVE, the fixed
   version, the upgrade command for that lockfile's tool, and a link to the
   advisory. OSV's malicious-package reports (`MAL-…`) are flagged as known

@@ -22,6 +22,7 @@ mod pypi;
 mod ruby;
 #[cfg(test)]
 mod testutil;
+mod xml;
 
 /// What a lockfile resolved to.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -267,6 +268,12 @@ pub(crate) static LOCKFILES: &[Kind] = &[
         eco: Ecosystem::Maven,
         parse: |c| Ok(maven::pom_xml(c)),
         fix: |n, v| format!("mvn versions:use-dep-version -Dincludes={n} -DdepVersion={v}"),
+    },
+    Kind {
+        matches: |n| n.ends_with(".versions.toml"),
+        eco: Ecosystem::Maven,
+        parse: maven::version_catalog,
+        fix: |n, v| format!("set {n} to {v} in the version catalog"),
     },
     Kind {
         matches: |n| n == "build.gradle" || n == "build.gradle.kts",

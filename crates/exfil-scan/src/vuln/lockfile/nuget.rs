@@ -21,6 +21,7 @@
 
 use anyhow::{Context, Result};
 
+use super::xml::{attr, element};
 use super::{key_path, object_key_lines, Parsed};
 use crate::vuln::Ecosystem;
 
@@ -130,46 +131,6 @@ fn references(content: &str, tag: &str, name_attrs: &[&str]) -> Parsed {
         }
     }
     out
-}
-
-/// The value of attribute `key` on `line` (key matched case-insensitively,
-/// at a name boundary), for single- or double-quoted values. Only the first
-/// match on the line is returned.
-fn attr<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let lower = line.to_ascii_lowercase();
-    let key = key.to_ascii_lowercase();
-    let mut from = 0;
-    while let Some(rel) = lower[from..].find(&key) {
-        let at = from + rel;
-        let boundary = line[..at]
-            .chars()
-            .next_back()
-            .is_none_or(|c| c.is_whitespace() || c == '<');
-        let after = line[at + key.len()..].trim_start();
-        if boundary {
-            if let Some(rest) = after.strip_prefix('=') {
-                let rest = rest.trim_start();
-                let quote = rest.chars().next()?;
-                if quote == '"' || quote == '\'' {
-                    let end = rest[1..].find(quote)?;
-                    return Some(&rest[1..1 + end]);
-                }
-            }
-        }
-        from = at + key.len();
-    }
-    None
-}
-
-/// The text of a `<tag>…</tag>` element on `line` (tag case-insensitive).
-fn element<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
-    let lower = line.to_ascii_lowercase();
-    let tag = tag.to_ascii_lowercase();
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let s = lower.find(&open)? + open.len();
-    let e = lower[s..].find(&close)? + s;
-    Some(line[s..e].trim())
 }
 
 #[cfg(test)]

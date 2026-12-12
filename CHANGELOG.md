@@ -10,6 +10,12 @@ and this project adheres to
 
 ### Added
 
+- Java: `pom.xml` `${property}` versions resolve from `<properties>` and the
+  project or parent version, missing versions come from the same file's
+  `<dependencyManagement>`, and a managed dependency is counted once. Gradle
+  version catalogs (`libs.versions.toml`) are read, and build scripts fill
+  `$var` versions from the file's own assignments and read the
+  `group: …, name: …, version: …` form.
 - `exfil watch` rescans a directory on an interval, optionally refreshing
   datasets first, and prints only new findings. `--fail-on` exits 2 on a new
   one, and `--once` runs a single round for cron or a systemd timer.
