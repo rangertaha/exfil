@@ -37,7 +37,8 @@ big into a GitHub issue.
 - [x] Dedupe `<dependencyManagement>` against `<dependencies>`, keep
       classifiers distinct
 - [x] Share the XML scanning between the NuGet and Maven parsers
-- [ ] NuGet floating (`1.0.*`) and range (`[1.0,2.0)`) versions
+- [x] NuGet range versions (`[1.0,2.0)`)
+- [ ] NuGet floating versions (`1.0.*`), which need the feed to resolve
 - [ ] Pub (Dart) and Hex (Erlang/Elixir)
 - [ ] BerkeleyDB and NDB rpm databases in images
 

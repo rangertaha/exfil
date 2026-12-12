@@ -10,6 +10,9 @@ and this project adheres to
 
 ### Added
 
+- NuGet references with an inclusive range (`[1.0,2.0)`, `[1.0,)`, `[1.0]`)
+  are matched at the lower bound, the version NuGet restores. Floating and
+  exclusive ranges are still listed as unparsed.
 - Java: `pom.xml` `${property}` versions resolve from `<properties>` and the
   project or parent version, missing versions come from the same file's
   `<dependencyManagement>`, and a managed dependency is counted once. Gradle

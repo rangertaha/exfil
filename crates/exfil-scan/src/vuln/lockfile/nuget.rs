@@ -5,9 +5,11 @@
 //! - `packages.config`: the legacy format, `<package id="X" version="Y"/>`,
 //!   exact versions.
 //! - `*.csproj`: `<PackageReference Include="X" Version="Y"/>` (or the
-//!   version as a child `<Version>` element). A csproj version can be a range
-//!   (`[1.0,2.0)`) or a floating version (`1.0.*`); only an exact version is
-//!   matched, the rest are listed as unparsed by [`Parsed::push`]. A
+//!   version as a child `<Version>` element). NuGet restores a range to the
+//!   lowest version it allows, so `[1.0,2.0)`, `[1.0,)` and `[1.0]` are
+//!   matched as `1.0`. An exclusive lower bound (`(1.0,2.0)`) or a floating
+//!   version (`1.0.*`) depends on what the feed has, so those are listed as
+//!   unparsed. A
 //!   PackageReference with no version gets it from Central Package
 //!   Management (below) and is not recorded here.
 //! - `Directory.Packages.props`: Central Package Management's central version
@@ -110,7 +112,7 @@ fn references(content: &str, tag: &str, name_attrs: &[&str]) -> Parsed {
             .flatten();
         if let Some(name) = name {
             match attr(line, "Version") {
-                Some(version) => out.push(ECO, name, version, ln),
+                Some(version) => out.push(ECO, name, restored(version), ln),
                 // A child `<Version>` can only follow if the tag stays open.
                 // A self-closed or closed one with no version (a CPM reference)
                 // is dropped, so it can't grab an unrelated later `<Version>`.
@@ -123,7 +125,7 @@ fn references(content: &str, tag: &str, name_attrs: &[&str]) -> Parsed {
         }
         if let Some((name, at)) = pending.clone() {
             if let Some(version) = element(line, "Version") {
-                out.push(ECO, &name, version, at);
+                out.push(ECO, &name, restored(version), at);
                 pending = None;
             } else if lower.contains(&close) {
                 pending = None; // closed without an exact version
@@ -131,6 +133,25 @@ fn references(content: &str, tag: &str, name_attrs: &[&str]) -> Parsed {
         }
     }
     out
+}
+
+/// The version NuGet restores for a reference: the lower bound of a range
+/// that includes it. Anything else comes back as given.
+fn restored(version: &str) -> &str {
+    let v = version.trim();
+    let Some(inner) = v.strip_prefix('[') else {
+        return v;
+    };
+    let lower = inner
+        .split([',', ']', ')'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if lower.is_empty() {
+        v
+    } else {
+        lower
+    }
 }
 
 #[cfg(test)]
@@ -197,20 +218,34 @@ mod tests {
     }
 
     #[test]
-    fn csproj_ranges_and_floating_versions_are_listed_not_matched() {
+    fn csproj_ranges_resolve_to_their_lower_bound() {
         let xml = r#"<Project>
   <ItemGroup>
     <PackageReference Include="Floating" Version="1.0.*" />
     <PackageReference Include="Ranged" Version="[1.0,2.0)" />
+    <PackageReference Include="AtLeast" Version="[3.1, )" />
+    <PackageReference Include="Pinned" Version="[4.0.2]" />
+    <PackageReference Include="Above" Version="(1.0,2.0)" />
+    <PackageReference Include="AtMost" Version="(,2.0]" />
     <PackageReference Include="Unversioned" />
   </ItemGroup>
 </Project>
 "#;
         let p = csproj(xml);
-        assert!(p.packages.is_empty());
+        assert_eq!(
+            pairs(&p),
+            vec![
+                ("AtLeast".into(), "3.1".into(), 5),
+                ("Pinned".into(), "4.0.2".into(), 6),
+                ("Ranged".into(), "1.0".into(), 4),
+            ]
+        );
         let mut unparsed = p.unparsed.clone();
         unparsed.sort();
-        assert_eq!(unparsed, vec!["Floating@1.0.*", "Ranged@[1.0,2.0)"]);
+        assert_eq!(
+            unparsed,
+            vec!["Above@(1.0,2.0)", "AtMost@(,2.0]", "Floating@1.0.*"]
+        );
     }
 
     #[test]
