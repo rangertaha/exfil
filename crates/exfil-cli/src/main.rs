@@ -806,7 +806,8 @@ fn explicit_scan_mode(active: bool, passive: bool) -> Option<ScanMode> {
 /// The plugin registry lives in `exfil-remote` so the MCP server validates
 /// against the same schemas.
 use exfil_remote::{
-    find_plugin_field, plugin_number, render_by_default, resolve_plugin_setting, PLUGIN_SCHEMAS,
+    find_plugin_field, plugin_bool, plugin_number, render_by_default, resolve_plugin_setting,
+    PLUGIN_SCHEMAS,
 };
 
 /// Findings the `--fail-on` gate checks: stored findings under the scanned
@@ -1000,6 +1001,10 @@ async fn cmd_scan(
     name: Option<String>,
 ) -> Result<()> {
     GATE_PENDING.store(fail_on.is_some(), std::sync::atomic::Ordering::SeqCst);
+    exfil_remote::web::set_request_delay(std::time::Duration::from_millis(
+        plugin_number(config, "web", "delay-ms", 0).await as u64,
+    ));
+    exfil_remote::web::set_sitemaps(plugin_bool(config, "web", "sitemaps", true).await);
     let opts = target::Options {
         ports,
         // Bounds come from plugin settings (override, config, or default),

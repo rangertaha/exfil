@@ -91,6 +91,24 @@ pub async fn render_by_default(config: Option<&std::path::Path>) -> bool {
     }
 }
 
+/// A boolean plugin setting, resolved like [`plugin_number`], or `default`
+/// when the plugin has no such field.
+pub async fn plugin_bool(
+    config: Option<&std::path::Path>,
+    plugin: &str,
+    key: &str,
+    default: bool,
+) -> bool {
+    match find_plugin_field(plugin, key) {
+        Some((_, field)) => match resolve_plugin_setting(config, plugin, field).await.as_str() {
+            "true" => true,
+            "false" => false,
+            _ => default,
+        },
+        None => default,
+    }
+}
+
 /// Find a plugin's schema and one of its fields by name.
 pub fn find_plugin_field(
     plugin: &str,

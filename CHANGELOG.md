@@ -91,6 +91,10 @@ and this project adheres to
   unpacks it. The global `--catalog <dir>` flag scans against it, so a scan
   can be rerun on the same data.
 
+- Crawls also visit the pages a site's `sitemap.xml` lists (and any
+  `Sitemap:` in `robots.txt`, one sitemap index deep), and
+  `[plugins.web] delay-ms` spaces requests out. Both apply to plain and
+  rendered crawls.
 - New dataset references: `trivy://checks` installs Trivy's Rego checks,
   which scans then load; `sigbase://yara` imports Neo23x0's signature-base
   YARA rules; `abusech://feodo` imports the Feodo Tracker botnet C2 list.

@@ -4,12 +4,16 @@
 //! same-origin links up to a page and depth cap, and caches each page body
 //! for the normal pipeline to scan.
 //!
+//! The seed's `sitemap.xml` (and any `Sitemap:` in `robots.txt`) adds pages
+//! links don't reach. `[plugins.web] delay-ms` spaces requests out.
+//!
 //! Best-effort: a fetch failure skips the page. Online; only crawl sites you
-//! are authorized to. `robots.txt` is not honored yet.
+//! are authorized to. `robots.txt` is not honored as a rule list.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -43,6 +47,21 @@ pub const PLUGIN_SCHEMA: exfil_config::PluginSchema = exfil_config::PluginSchema
             default: "true",
         },
         exfil_config::FieldSchema {
+            key: "delay-ms",
+            description: "least time between two requests of a crawl, in milliseconds",
+            kind: exfil_config::FieldKind::Number {
+                min: 0,
+                max: 60_000,
+            },
+            default: "0",
+        },
+        exfil_config::FieldSchema {
+            key: "sitemaps",
+            description: "also crawl the pages the site's sitemap.xml lists",
+            kind: exfil_config::FieldKind::Bool,
+            default: "true",
+        },
+        exfil_config::FieldSchema {
             key: "browser",
             description: "Chrome/Chromium executable to render with (empty: download one)",
             kind: exfil_config::FieldKind::Text,
@@ -57,6 +76,105 @@ const MAX_PAGE_BYTES: u64 = 8 << 20;
 
 /// Default cap on pages fetched in one crawl.
 const DEFAULT_MAX_PAGES: usize = 64;
+
+/// Least time between two crawl requests, in milliseconds.
+static DELAY_MS: AtomicU64 = AtomicU64::new(0);
+/// Whether crawls read the site's sitemaps.
+static SITEMAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Set the least time between two crawl requests (`[plugins.web]
+/// delay-ms`), for every crawl this process runs.
+pub fn set_request_delay(delay: Duration) {
+    DELAY_MS.store(delay.as_millis() as u64, Ordering::SeqCst);
+}
+
+/// Whether crawls also visit what the site's sitemaps list
+/// (`[plugins.web] sitemaps`).
+pub fn set_sitemaps(on: bool) {
+    SITEMAPS.store(on, Ordering::SeqCst);
+}
+
+/// Wait until the delay since the last crawl request has passed.
+pub(crate) async fn pace() {
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let delay = Duration::from_millis(DELAY_MS.load(Ordering::SeqCst));
+    if delay.is_zero() {
+        return;
+    }
+    let wait = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let next = last.map_or(now, |t| (t + delay).max(now));
+        *last = Some(next);
+        next - now
+    };
+    tokio::time::sleep(wait).await;
+}
+
+/// Most sitemap documents read per crawl (an index and what it points to).
+const MAX_SITEMAPS: usize = 10;
+
+/// Page URLs on `origin` that the site's sitemaps list: `/sitemap.xml` and
+/// any `Sitemap:` lines in `/robots.txt`, following one level of sitemap
+/// index.
+pub(crate) async fn sitemap_pages(
+    client: &reqwest::Client,
+    base: &str,
+    origin: &str,
+) -> Vec<String> {
+    if !SITEMAPS.load(Ordering::SeqCst) {
+        return Vec::new();
+    }
+    let mut maps = vec![format!("{base}/sitemap.xml")];
+    pace().await;
+    if let Ok(Some((_, robots))) = fetch(client, &format!("{base}/robots.txt")).await {
+        for line in robots.lines() {
+            let line = line.trim();
+            if let Some((key, value)) = line.split_once(':') {
+                if key.trim().eq_ignore_ascii_case("sitemap") {
+                    let url = value.trim().to_string();
+                    if host_of(&url).as_deref() == Some(origin) && !maps.contains(&url) {
+                        maps.push(url);
+                    }
+                }
+            }
+        }
+    }
+    let mut pages = Vec::new();
+    let mut read = 0;
+    while let Some(map) = maps.pop() {
+        if read >= MAX_SITEMAPS {
+            break;
+        }
+        read += 1;
+        pace().await;
+        let Ok(Some((_, xml))) = fetch(client, &map).await else {
+            continue;
+        };
+        let index = xml.contains("<sitemapindex");
+        for loc in sitemap_locs(&xml) {
+            if host_of(&loc).as_deref() != Some(origin) {
+                continue;
+            }
+            if index {
+                maps.push(loc);
+            } else if !pages.contains(&loc) {
+                pages.push(loc);
+            }
+        }
+    }
+    pages
+}
+
+/// The `<loc>` URLs in a sitemap or sitemap index.
+fn sitemap_locs(xml: &str) -> Vec<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?is)<loc>\s*(.*?)\s*</loc>").unwrap());
+    re.captures_iter(xml)
+        .map(|c| c[1].replace("&amp;", "&"))
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .collect()
+}
 
 /// A crawled site: a map of URL -> page body, plus the origin host tag.
 pub struct WebFs {
@@ -86,10 +204,12 @@ impl WebFs {
         queue.push_back((seed.to_string(), 0));
         seen.insert(seed.to_string());
 
+        let mut sitemaps_read = false;
         while let Some((url, depth)) = queue.pop_front() {
             if pages.len() >= cap {
                 break;
             }
+            pace().await;
             let Ok(Some((url, body))) = fetch(&client, &url).await else {
                 continue; // skip unreachable and oversized pages
             };
@@ -116,6 +236,18 @@ impl WebFs {
                         && seen.insert(link.clone())
                     {
                         queue.push_back((link, depth + 1));
+                    }
+                }
+            }
+            // Once the site's address is settled, what its sitemaps list
+            // joins the queue one link deep.
+            if !sitemaps_read && max_depth > 0 {
+                sitemaps_read = true;
+                if let Some(base) = site_base(&url) {
+                    for page in sitemap_pages(&client, &base, &origin).await {
+                        if seen.insert(page.clone()) {
+                            queue.push_back((page, 1));
+                        }
                     }
                 }
             }
@@ -163,6 +295,13 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<Option<(String, St
         }
     }
     Ok(Some((landed, String::from_utf8_lossy(&body).into_owned())))
+}
+
+/// `scheme://host[:port]` of a URL.
+pub(crate) fn site_base(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Some(format!("{}://{}{port}", u.scheme(), u.host_str()?))
 }
 
 /// The host portion of a URL (scheme://host/…), lowercased.
@@ -396,5 +535,64 @@ mod tests {
         let second = format!("http://{addr}/second.html");
         let body = web.read(&second).await.unwrap();
         assert!(String::from_utf8_lossy(&body).contains("AKIA0123456789ABCDEF"));
+    }
+
+    /// A page no link reaches is still crawled when a sitemap lists it,
+    /// through an index named in robots.txt.
+    #[tokio::test]
+    async fn sitemaps_add_pages_links_do_not_reach() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let pages: HashMap<String, String> = HashMap::from([
+            ("/".into(), "<html>home</html>".into()),
+            ("/robots.txt".into(), format!("User-agent: *\nSitemap: {base}/maps.xml\n")),
+            (
+                "/maps.xml".into(),
+                format!("<sitemapindex><sitemap><loc>{base}/pages.xml</loc></sitemap></sitemapindex>"),
+            ),
+            (
+                "/pages.xml".into(),
+                format!("<urlset><url><loc>{base}/hidden</loc></url><url><loc>https://elsewhere.test/x</loc></url></urlset>"),
+            ),
+            ("/hidden".into(), "<html>AKIA0123456789ABCDEF</html>".into()),
+        ]);
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                let resp = match pages.get(req.url()) {
+                    Some(b) => tiny_http::Response::from_string(b.clone()),
+                    None => tiny_http::Response::from_string("").with_status_code(404),
+                };
+                let _ = req.respond(resp);
+            }
+        });
+        let fs = WebFs::crawl(&format!("{base}/"), 10, 2).await.unwrap();
+        let mut listed = fs.list("/").await.unwrap();
+        listed.sort();
+        assert_eq!(listed, [format!("{base}/"), format!("{base}/hidden")]);
+    }
+
+    #[test]
+    fn sitemap_locs_are_read() {
+        let xml = "<urlset><url><loc> https://a.test/x?y=1&amp;z=2 </loc></url><url><loc>ftp://a.test/f</loc></url></urlset>";
+        assert_eq!(sitemap_locs(xml), ["https://a.test/x?y=1&z=2"]);
+        assert_eq!(
+            site_base("https://a.test:8443/p?q").as_deref(),
+            Some("https://a.test:8443")
+        );
+    }
+
+    #[tokio::test]
+    async fn requests_are_spaced_out() {
+        set_request_delay(Duration::from_millis(60));
+        let t = Instant::now();
+        pace().await;
+        pace().await;
+        pace().await;
+        set_request_delay(Duration::ZERO);
+        assert!(
+            t.elapsed() >= Duration::from_millis(110),
+            "{:?}",
+            t.elapsed()
+        );
     }
 }

@@ -399,6 +399,7 @@ impl Crawl {
                 continue;
             }
             visited += 1;
+            crate::web::pace().await;
             let page = browser
                 .new_page("about:blank")
                 .await
@@ -420,6 +421,18 @@ impl Crawl {
                     "{seed} redirected to {final_host}; crawling {final_host}"
                 ));
                 self.origin = final_host.clone();
+            }
+            // The seed settles the site; its sitemaps join the queue one
+            // link deep.
+            if visited == 1 && max_depth > 0 && final_host == self.origin {
+                if let Some(base) = crate::web::site_base(&final_url) {
+                    let listed = crate::web::sitemap_pages(&self.client, &base, &self.origin).await;
+                    for page in listed {
+                        if seen.insert(page.clone()) {
+                            queue.push_back((page, 1));
+                        }
+                    }
+                }
             }
             match loaded {
                 Loaded::Raw(body) => self.cap.raw_page(&final_url, body, &self.limits),

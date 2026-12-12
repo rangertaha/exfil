@@ -79,7 +79,8 @@ big into a GitHub issue.
 - [ ] Datastore targets: Elasticsearch, OpenSearch, FTP
 - [ ] Kubernetes in-cluster scanning: a `k8s://` target, an exfil container
       image and a read-only ClusterRole
-- [ ] Crawler: logged-in crawling, sitemaps, rate limits
+- [x] Crawler: sitemaps and a delay between requests
+- [ ] Crawler: logged-in crawling
 - [ ] SSH pivot to hosts found in findings, opt-in with a host allowlist
 
 ## Known issues

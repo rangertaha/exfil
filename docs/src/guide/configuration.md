@@ -150,6 +150,8 @@ in `images/`; `exfil dataset prune-images` deletes them.
 [plugins.web]
 max-pages = 64      # most pages to crawl
 max-depth = 2       # links deep from the seed URL
+delay-ms = 0        # least time between two requests, to go easy on a site
+sitemaps = true     # also crawl what sitemap.xml (and robots.txt's Sitemap:) lists
 render = true       # false: crawl with plain HTTP, as `--static` does
 browser = "/usr/bin/chromium"   # render with this browser instead of downloading one
 ```
