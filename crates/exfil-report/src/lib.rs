@@ -290,6 +290,10 @@ pub trait Reporter {
     fn report(&self, w: &mut dyn Write, analysis: &Analysis) -> Result<()>;
 }
 
+/// The JSON report's shape. Adding a field doesn't change it; renaming or
+/// removing one, or changing what one means, does.
+pub const JSON_REPORT_VERSION: u32 = 1;
+
 /// One report format: its names, what it produces, and how to build it.
 pub struct Format {
     /// The canonical name.
@@ -527,6 +531,7 @@ impl Reporter for JsonReporter {
             .map(|(s, n)| (format!("{s:?}").to_lowercase(), serde_json::json!(n)))
             .collect();
         let doc = serde_json::json!({
+            "report_version": JSON_REPORT_VERSION,
             "summary": {
                 "findings": a.findings.len(),
                 "files": a.files,
@@ -1005,6 +1010,53 @@ mod tests {
             vec![(Severity::Critical, 2), (Severity::Low, 1)]
         );
         assert_eq!(a.risk_score(), 10 + 10 + 1);
+    }
+
+    /// The JSON report's field names are a contract with whatever reads it.
+    /// If this fails, the change needs a new [`JSON_REPORT_VERSION`] and a
+    /// changelog entry, or the field should be added instead of renamed.
+    #[test]
+    fn the_json_report_shape_is_pinned() {
+        let a = Analysis {
+            findings: vec![finding("aws-key", Severity::Critical)],
+            files: 1,
+            scans: 1,
+            ..Default::default()
+        };
+        let v: serde_json::Value = serde_json::from_str(&render(&JsonReporter, &a)).unwrap();
+        let keys = |v: &serde_json::Value| {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        assert_eq!(v["report_version"], 1);
+        assert_eq!(
+            keys(&v),
+            [
+                "findings",
+                "hotspots",
+                "provenance",
+                "report_version",
+                "summary",
+                "suppressed"
+            ]
+        );
+        assert_eq!(
+            keys(&v["summary"]),
+            [
+                "files",
+                "findings",
+                "risk_score",
+                "scans",
+                "severity",
+                "suppressed"
+            ]
+        );
+        assert_eq!(
+            keys(&v["findings"][0]),
+            ["col", "line", "path", "rule", "severity", "snippet"]
+        );
+        assert_eq!(keys(&v["provenance"]), ["datasets", "exfil"]);
     }
 
     #[test]

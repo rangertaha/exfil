@@ -13,7 +13,7 @@ big into a GitHub issue.
 - [ ] Signed releases: cosign signatures, SLSA provenance and an SBOM per release
 - [ ] Signed, published datasets so `exfil dataset update` works without
       `--from-source`
-- [ ] Versioning and deprecation policy, and frozen JSON and SARIF schemas
+- [x] Versioning and deprecation policy, and frozen JSON and SARIF schemas
 - [ ] Per-finding docs with remediation, linked from findings by rule id
 
 ## Integration and distribution

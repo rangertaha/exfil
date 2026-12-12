@@ -10,6 +10,8 @@ and this project adheres to
 
 ### Added
 
+- A versioning and stability policy (docs: Versioning and Stability), and
+  `report_version` in the JSON report.
 - Fuzzy hashing: `tlsh:T1…` IOCs match files within TLSH distance 30, and
   plain indicator feeds recognize TLSH digests.
 - Photo and document metadata now reads XMP too, in images and PDFs: author
