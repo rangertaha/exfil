@@ -91,6 +91,8 @@ and this project adheres to
   unpacks it. The global `--catalog <dir>` flag scans against it, so a scan
   can be rerun on the same data.
 
+- `exfil sbom` takes an image too: `image://REF`, `oci://PATH`,
+  `docker-archive://PATH` or `docker-daemon://NAME`, with `--platform`.
 - License checks: set `[plugins.license] deny` and/or `allow` and scans
   report `license-denied` and `license-not-allowed` for packages in
   `package-lock.json`, `composer.lock`, Alpine and RPM databases and Debian

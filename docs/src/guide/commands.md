@@ -335,7 +335,7 @@ exfil plugin config scan   # interactive: prompts for top-ports, pre-filled with
 | `exfil completions <shell>` | Print a shell completion script (bash, zsh, fish, powershell, elvish) |
 | `exfil man <dir>` | Write man pages for exfil and every subcommand |
 | `exfil watch [dir]` | Scan on an interval (`--every 6h`) and print only new findings; `--once` for cron |
-| `exfil sbom [dir]` | Write a CycloneDX (`-f cyclonedx`, default) or SPDX (`-f spdx`) SBOM of the packages in a directory |
+| `exfil sbom [dir or image]` | Write a CycloneDX (`-f cyclonedx`, default) or SPDX (`-f spdx`) SBOM of the packages in a directory or image |
 | `exfil baseline [dir]` | Hide the findings stored for a directory from future reports (see [Suppressing Findings](suppressing.md)) |
 
 ## AI agents (MCP) {#mcp}
@@ -440,18 +440,23 @@ a systemd `OnFailure=` unit can alert you. The store keeps what was found, so
 
 ## SBOM
 
-`exfil sbom` lists every package in a directory's lockfiles and OS package
-databases, the same ones the vulnerability scanner checks, as a software bill
-of materials. Each package gets a package URL (purl) and notes the manifest it
-came from. Nothing is downloaded.
+`exfil sbom` lists every package in a directory's or an image's lockfiles and
+OS package databases, the same ones the vulnerability scanner checks, as a
+software bill of materials. Each package gets a package URL (purl), its
+license when the source records one, and the manifest it came from. For a
+directory nothing is downloaded; an `image://` reference is pulled like a
+scan would.
 
 ```sh
 exfil sbom . > sbom.cdx.json              # CycloneDX 1.6
 exfil sbom . -f spdx -o sbom.spdx.json    # SPDX 2.3
 exfil sbom /mnt/rootfs                     # an unpacked image or VM disk
+exfil sbom image://debian:12               # an image, its final filesystem
+exfil sbom docker-daemon://app:dev         # or one in the local Docker
 ```
 
-Licenses are left as `NOASSERTION` for now.
+Licenses come from `package-lock.json`, `composer.lock`, Alpine and RPM
+databases and Debian `copyright` files. Anything else is `NOASSERTION`.
 
 ## Shell completions
 

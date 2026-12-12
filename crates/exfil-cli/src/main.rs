@@ -393,8 +393,14 @@ enum Command {
     /// Write a software bill of materials for a directory: every package in
     /// its lockfiles and OS package databases, as CycloneDX or SPDX JSON.
     Sbom {
-        /// The directory; defaults to the current one.
-        dir: Option<PathBuf>,
+        /// A directory (default: the current one), or an image:
+        /// `image://REF`, `oci://PATH`, `docker-archive://PATH` or
+        /// `docker-daemon://NAME`.
+        target: Option<String>,
+        /// The platform (`os/arch[/variant]`) to take from a multi-platform
+        /// image.
+        #[arg(long)]
+        platform: Option<String>,
         /// `cyclonedx` or `spdx`.
         #[arg(short, long, default_value = "cyclonedx")]
         format: String,
@@ -731,11 +737,12 @@ async fn run(cli: Cli) -> Result<()> {
             let dir = dir.unwrap_or_else(|| PathBuf::from("."));
             cmd_watch(&store_dir, cfg, &dir, every, update, fail_on, once).await?
         }
-        Command::Sbom { dir, format, out } => cmd_sbom(
-            &dir.unwrap_or_else(|| PathBuf::from(".")),
-            &format,
-            out.as_deref(),
-        )?,
+        Command::Sbom {
+            target,
+            platform,
+            format,
+            out,
+        } => cmd_sbom(cfg, target.as_deref(), platform, &format, out.as_deref()).await?,
         Command::Baseline { dir } => {
             cmd_baseline(&store_dir, cfg, &dir.unwrap_or_else(|| PathBuf::from("."))).await?
         }
@@ -2281,7 +2288,13 @@ fn humanize(d: std::time::Duration) -> String {
 }
 
 /// Write an SBOM of `dir` in `format` to `out` or stdout.
-fn cmd_sbom(dir: &std::path::Path, format: &str, out: Option<&std::path::Path>) -> Result<()> {
+async fn cmd_sbom(
+    config: Option<&std::path::Path>,
+    target: Option<&str>,
+    platform: Option<String>,
+    format: &str,
+    out: Option<&std::path::Path>,
+) -> Result<()> {
     // Check the format before walking, and before `out` is truncated.
     if !exfil_engine::sbom::FORMATS.contains(&format) {
         anyhow::bail!(
@@ -2289,14 +2302,44 @@ fn cmd_sbom(dir: &std::path::Path, format: &str, out: Option<&std::path::Path>) 
             exfil_engine::sbom::FORMATS.join(", ")
         );
     }
-    if !dir.is_dir() {
-        anyhow::bail!("{} is not a directory", dir.display());
-    }
-    let components = exfil_engine::sbom::collect(dir)?;
-    let name = std::fs::canonicalize(dir)
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| dir.display().to_string());
+    let opts = target::Options {
+        platform,
+        ..Default::default()
+    };
+    let parsed = target::parse(target, &opts)?;
+    let (components, name) = match &parsed {
+        Target::Path(dir) => {
+            if !dir.is_dir() {
+                anyhow::bail!("{} is not a directory", dir.display());
+            }
+            let name = std::fs::canonicalize(dir)
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| dir.display().to_string());
+            (exfil_engine::sbom::collect(dir)?, name)
+        }
+        Target::Image { .. } | Target::SavedImage { .. } => {
+            use exfil_engine::RemoteFs;
+            let env = target::RunEnv {
+                config: config.map(PathBuf::from),
+                ignore_unfixed: false,
+            };
+            let fs = target::open_image(&parsed, &env)
+                .await?
+                .context("not an image")?;
+            let mut files = std::collections::BTreeMap::new();
+            for (path, listed) in fs.final_files() {
+                if exfil_engine::sbom::wants(&path) {
+                    files.insert(path, fs.read(&listed).await?);
+                }
+            }
+            (
+                exfil_engine::sbom::components(&files),
+                fs.root().to_string(),
+            )
+        }
+        _ => anyhow::bail!("exfil sbom takes a directory or an image"),
+    };
     let text = exfil_engine::sbom::render(format, &name, &components)?;
     match out {
         Some(path) => {

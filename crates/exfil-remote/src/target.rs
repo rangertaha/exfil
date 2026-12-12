@@ -338,6 +338,67 @@ fn pick_browser(env: Option<std::ffi::OsString>, config: Option<String>) -> Opti
         .or_else(|| config.filter(|s| !s.trim().is_empty()).map(PathBuf::from))
 }
 
+/// Pull or read an image target, ready to list. `None` for any other target.
+pub async fn open_image(
+    target: &Target,
+    env: &RunEnv,
+) -> Result<Option<crate::image::fs::ImageFs>> {
+    use crate::image;
+    let config = env.config.as_deref();
+    let platform_of = |p: &Option<String>| match p {
+        Some(p) => image::reference::Platform::parse(p),
+        None => Ok(image::reference::Platform::host()),
+    };
+    let cache = image::cache_root()?.join("blobs").join("sha256");
+    let max = image::max_bytes(config)?;
+    let pulled = match target {
+        Target::Image {
+            reference,
+            platform,
+        } => {
+            let r = image::reference::Reference::parse(reference)?;
+            image::registry::pull(&r, &platform_of(platform)?, &cache, max)
+                .await
+                .with_context(|| format!("pull {}", r.display()))?
+        }
+        Target::SavedImage { source, platform } => {
+            let platform = platform_of(platform)?;
+            // `docker image save` writes a tar we read like any other, then
+            // drop with the temp dir.
+            let saved;
+            let path = match source {
+                ImageSource::File(p) => p.clone(),
+                ImageSource::Docker(name) => {
+                    saved = tempfile::tempdir().context("create a temporary directory")?;
+                    let out = saved.path().join(format!("{}.tar", safe_name(name)));
+                    let status = std::process::Command::new("docker")
+                        .args(["image", "save", "-o"])
+                        .arg(&out)
+                        .arg(name)
+                        .status()
+                        .context("run `docker image save` (is Docker installed?)")?;
+                    anyhow::ensure!(status.success(), "`docker image save {name}` failed");
+                    out
+                }
+            };
+            let mut pulled = tokio::task::spawn_blocking({
+                let path = path.clone();
+                move || image::archive::load(&path, &platform, &cache, max)
+            })
+            .await
+            .context("read the image")?
+            .with_context(|| format!("read {}", path.display()))?;
+            if let ImageSource::Docker(name) = source {
+                pulled.local = Some(name.clone());
+            }
+            pulled
+        }
+        _ => return Ok(None),
+    };
+    let vuln = exfil_engine::setup::vuln_scanner(config, env.ignore_unfixed);
+    Ok(Some(image::fs::ImageFs::open(pulled, vuln)?))
+}
+
 /// `name` with anything but letters, digits, `.`, `-` and `_` replaced, for
 /// a file name.
 fn safe_name(name: &str) -> String {
@@ -416,23 +477,10 @@ pub async fn run(
                 exfil_engine::scan_remote(fs.as_ref(), "/", pipeline, store, events).await?
             }
         },
-        Target::Image {
-            reference,
-            platform,
-        } => {
-            use crate::image;
-            let r = image::reference::Reference::parse(reference)?;
-            let platform = match platform {
-                Some(p) => image::reference::Platform::parse(p)?,
-                None => image::reference::Platform::host(),
-            };
-            let config = env.config.as_deref();
-            let cache = image::cache_root()?.join("blobs").join("sha256");
-            let pulled = image::registry::pull(&r, &platform, &cache, image::max_bytes(config)?)
-                .await
-                .with_context(|| format!("pull {}", r.display()))?;
-            let vuln = exfil_engine::setup::vuln_scanner(config, env.ignore_unfixed);
-            let fs = image::fs::ImageFs::open(pulled, vuln)?;
+        Target::Image { .. } => {
+            let fs = open_image(&target, env)
+                .await?
+                .context("not an image target")?;
             let summary = exfil_engine::scan_remote(&fs, "", pipeline, store, events).await?;
             notes.push(fs.summary_line());
             if let Some(helper) = fs.helper_used() {
@@ -466,46 +514,10 @@ pub async fn run(
             scope = Some(fs.root().to_string());
             summary
         }
-        Target::SavedImage { source, platform } => {
-            use crate::image;
-            let platform = match platform {
-                Some(p) => image::reference::Platform::parse(p)?,
-                None => image::reference::Platform::host(),
-            };
-            let config = env.config.as_deref();
-            let cache = image::cache_root()?.join("blobs").join("sha256");
-            let max = image::max_bytes(config)?;
-            // `docker image save` writes a tar we read like any other, then
-            // drop with the temp dir.
-            let saved;
-            let path = match source {
-                ImageSource::File(p) => p.clone(),
-                ImageSource::Docker(name) => {
-                    saved = tempfile::tempdir().context("create a temporary directory")?;
-                    let out = saved.path().join(format!("{}.tar", safe_name(name)));
-                    let status = std::process::Command::new("docker")
-                        .args(["image", "save", "-o"])
-                        .arg(&out)
-                        .arg(name)
-                        .status()
-                        .context("run `docker image save` (is Docker installed?)")?;
-                    anyhow::ensure!(status.success(), "`docker image save {name}` failed");
-                    out
-                }
-            };
-            let pulled = tokio::task::spawn_blocking({
-                let path = path.clone();
-                move || image::archive::load(&path, &platform, &cache, max)
-            })
-            .await
-            .context("read the image")?
-            .with_context(|| format!("read {}", path.display()))?;
-            let mut pulled = pulled;
-            if let ImageSource::Docker(name) = source {
-                pulled.local = Some(name.clone());
-            }
-            let vuln = exfil_engine::setup::vuln_scanner(config, env.ignore_unfixed);
-            let fs = image::fs::ImageFs::open(pulled, vuln)?;
+        Target::SavedImage { .. } => {
+            let fs = open_image(&target, env)
+                .await?
+                .context("not an image target")?;
             let summary = exfil_engine::scan_remote(&fs, "", pipeline, store, events).await?;
             notes.push(fs.summary_line());
             scope = Some(fs.root().to_string());

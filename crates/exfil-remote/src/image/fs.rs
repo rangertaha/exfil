@@ -148,6 +148,20 @@ impl ImageFs {
         )
     }
 
+    /// Files in the image's final filesystem: `(path, listed)`, where `path`
+    /// has no leading `/` and `listed` is what [`read`](RemoteFs::read)
+    /// takes.
+    pub fn final_files(&self) -> Vec<(String, String)> {
+        self.order
+            .iter()
+            .filter(|l| self.files.get(*l).is_some_and(|f| f.deleted_in.is_none()))
+            .filter_map(|l| {
+                let inner = l.strip_prefix(&self.root)?.strip_prefix('!')?;
+                Some((inner.trim_start_matches('/').to_string(), l.clone()))
+            })
+            .collect()
+    }
+
     /// The credential helper that supplied the login, if one ran.
     pub fn helper_used(&self) -> Option<&str> {
         self.pulled.helper_used.as_deref()

@@ -32,7 +32,7 @@ big into a GitHub issue.
       critical or high findings
 - [x] SBOM output, CycloneDX and SPDX
 - [x] Licenses in the SBOM
-- [ ] SBOM for image targets
+- [x] SBOM for image targets
 - [x] License detection with an allow/deny policy
 - [ ] Licenses for Cargo, Go, Python and Ruby packages, which their
       lockfiles don't record

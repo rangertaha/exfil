@@ -37,8 +37,7 @@ pub struct Component {
 /// Every package in the lockfiles and OS package databases under `root`,
 /// one per package URL, sorted by it.
 pub fn collect(root: &Path) -> Result<Vec<Component>> {
-    let mut found: BTreeMap<String, Component> = BTreeMap::new();
-    let distro = distro_of(root);
+    let mut files = BTreeMap::new();
     let walk = ignore::WalkBuilder::new(root)
         .standard_filters(false)
         .filter_entry(|e| !matches!(e.file_name().to_str(), Some(".git" | ".exfil")))
@@ -48,47 +47,74 @@ pub fn collect(root: &Path) -> Result<Vec<Component>> {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        let path = entry.path();
-        let rel = relative(path, root);
-        let eco = lockfile::detect(path);
-        let db = os::db_kind(&rel);
-        if eco.is_none() && db.is_none() {
+        let rel = relative(entry.path(), root);
+        if !wants(&rel) {
             continue;
         }
         if entry.metadata().map(|m| m.len()).unwrap_or(0) > MAX_MANIFEST_BYTES {
             eprintln!("skipped {rel}: too large to parse");
             continue;
         }
-        let Ok(bytes) = std::fs::read(path) else {
-            eprintln!("skipped {rel}: unreadable");
-            continue;
-        };
+        match std::fs::read(entry.path()) {
+            Ok(bytes) => {
+                files.insert(rel, bytes);
+            }
+            Err(_) => eprintln!("skipped {rel}: unreadable"),
+        }
+    }
+    Ok(components(&files))
+}
+
+/// Whether [`components`] reads the file at `rel` (relative, `/`
+/// separators): a lockfile, a package database, a Debian `copyright` file
+/// or `os-release`. For callers that list files some other way, such as an
+/// image's layers.
+pub fn wants(rel: &str) -> bool {
+    lockfile::detect(Path::new(rel)).is_some()
+        || os::db_kind(rel).is_some()
+        || copyright_of(rel).is_some()
+        || matches!(rel, "etc/os-release" | "usr/lib/os-release")
+}
+
+/// Files larger than this aren't parsed.
+pub const MAX_FILE: u64 = MAX_MANIFEST_BYTES;
+
+/// The packages in `files` (relative path to contents, as [`wants`] picks
+/// them), one per package URL, sorted by it.
+pub fn components(files: &BTreeMap<String, Vec<u8>>) -> Vec<Component> {
+    let mut found: BTreeMap<String, Component> = BTreeMap::new();
+    let distro = ["etc/os-release", "usr/lib/os-release"]
+        .iter()
+        .find_map(|p| files.get(*p))
+        .and_then(|b| distro_named(&String::from_utf8_lossy(b)));
+    for (rel, bytes) in files {
         let mut add = |c: Component| {
             found.entry(c.purl.clone()).or_insert(c);
         };
-        if let Some(eco) = eco {
-            let text = String::from_utf8_lossy(&bytes);
-            let licenses: HashMap<(String, String), String> =
-                exfil_scan::license::read(&rel, &bytes)
-                    .into_iter()
-                    .map(|l| ((l.name, l.version), l.license))
-                    .collect();
-            match lockfile::parse(eco, path, &text) {
+        if let Some(eco) = lockfile::detect(Path::new(rel)) {
+            let text = String::from_utf8_lossy(bytes);
+            let licenses: HashMap<(String, String), String> = exfil_scan::license::read(rel, bytes)
+                .into_iter()
+                .map(|l| ((l.name, l.version), l.license))
+                .collect();
+            match lockfile::parse(eco, Path::new(rel), &text) {
                 Ok(parsed) => {
                     for p in parsed.packages {
-                        let mut c = library(eco, &p.name, &p.version, &rel);
+                        let mut c = library(eco, &p.name, &p.version, rel);
                         c.license = licenses.get(&(p.name, p.version)).cloned();
                         add(c);
                     }
                 }
                 Err(e) => eprintln!("skipped {rel}: {e:#}"),
             }
-        } else if let Some(kind) = db {
-            match os::parse(kind, &bytes) {
+        } else if let Some(kind) = os::db_kind(rel) {
+            match os::parse(kind, bytes) {
                 Ok(pkgs) => {
                     for p in pkgs {
-                        let mut c = os_package(kind, &distro, &p.name, &p.version, &rel);
-                        c.license = p.license.or_else(|| debian_license(path, kind, &p.name));
+                        let mut c = os_package(kind, &distro, &p.name, &p.version, rel);
+                        c.license = p
+                            .license
+                            .or_else(|| debian_license(files, rel, kind, &p.name));
                         add(c);
                     }
                 }
@@ -96,28 +122,29 @@ pub fn collect(root: &Path) -> Result<Vec<Component>> {
             }
         }
     }
-    Ok(found.into_values().collect())
+    found.into_values().collect()
+}
+
+/// `pkg` for `…usr/share/doc/<pkg>/copyright`.
+fn copyright_of(rel: &str) -> Option<&str> {
+    let (dir, pkg) = rel.strip_suffix("/copyright")?.rsplit_once('/')?;
+    (dir == "usr/share/doc" || dir.ends_with("/usr/share/doc")).then_some(pkg)
 }
 
 /// For a dpkg package, the licenses in its `usr/share/doc/<pkg>/copyright`
-/// under the root the database sits in.
-fn debian_license(db: &Path, kind: DbKind, name: &str) -> Option<String> {
-    // var/lib/dpkg/status, or var/lib/dpkg/status.d/<pkg>
-    let up = match kind {
-        DbKind::Dpkg => 4,
-        DbKind::DpkgStatusD => 5,
+/// under the root its database `db` sits in.
+fn debian_license(
+    files: &BTreeMap<String, Vec<u8>>,
+    db: &str,
+    kind: DbKind,
+    name: &str,
+) -> Option<String> {
+    let at = match kind {
+        DbKind::Dpkg | DbKind::DpkgStatusD => db.find("var/lib/dpkg/status")?,
         _ => return None,
     };
-    let root = db.ancestors().nth(up)?;
-    if name.contains(['/', '\\']) || name.starts_with('.') {
-        return None;
-    }
-    let file = root.join("usr/share/doc").join(name).join("copyright");
-    let meta = std::fs::metadata(&file).ok()?;
-    if meta.len() > MAX_MANIFEST_BYTES {
-        return None;
-    }
-    exfil_scan::license::dep5(&std::fs::read_to_string(file).ok()?)
+    let text = files.get(&format!("{}usr/share/doc/{name}/copyright", &db[..at]))?;
+    exfil_scan::license::dep5(&String::from_utf8_lossy(text))
 }
 
 /// Whether `s` reads as an SPDX license expression: ids joined by `AND`,
@@ -363,11 +390,8 @@ fn os_package(
 }
 
 /// The purl namespace for the tree's distribution, from its `os-release`.
-fn distro_of(root: &Path) -> Option<String> {
-    let text = ["etc/os-release", "usr/lib/os-release"]
-        .iter()
-        .find_map(|p| std::fs::read_to_string(root.join(p)).ok())?;
-    let release = os::release::detect(&text).ok()?;
+fn distro_named(os_release: &str) -> Option<String> {
+    let release = os::release::detect(os_release).ok()?;
     Some(
         match release.eco {
             Ecosystem::Debian => "debian",
@@ -504,6 +528,27 @@ mod tests {
             .collect();
         assert!(declared.contains(&"MIT"), "{declared:?}");
         assert!(declared.contains(&"NOASSERTION"), "{declared:?}");
+    }
+
+    #[test]
+    fn only_the_files_an_sbom_needs_are_read() {
+        for yes in [
+            "package-lock.json",
+            "app/Cargo.lock",
+            "var/lib/dpkg/status",
+            "usr/share/doc/curl/copyright",
+            "etc/os-release",
+        ] {
+            assert!(wants(yes), "{yes}");
+        }
+        for no in [
+            "README.md",
+            "etc/passwd",
+            "doc/curl/copyright",
+            "app/etc/os-release",
+        ] {
+            assert!(!wants(no), "{no}");
+        }
     }
 
     #[test]
