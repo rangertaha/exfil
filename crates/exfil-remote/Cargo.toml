@@ -16,14 +16,14 @@ gethostname = "0.5"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 regex = "1"
 fantoccini = { version = "0.22", default-features = false, features = ["rustls-tls"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 serde_json = { workspace = true }
 serde = { workspace = true }
 exfil-core = { workspace = true }
 exfil-scan = { workspace = true }
 tar = "0.4"
 flate2 = "1"
-ruzstd = "0.8"
+ruzstd = "0.9"
 sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"

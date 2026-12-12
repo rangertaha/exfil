@@ -12,8 +12,8 @@ and this project adheres to
 
 - Project hygiene: `SECURITY.md` (private vulnerability disclosure),
   `CONTRIBUTING.md`, Dependabot config, and a `cargo-deny` supply-chain gate
-  in CI (`deny.toml`) enforcing licenses, bans, and sources, with an
-  informational RustSec advisory check.
+  in CI (`deny.toml`) enforcing licenses, bans, sources, and RustSec
+  advisories.
 - Photo metadata scanning: EXIF GPS location, camera owner or photographer,
   and camera or lens serial numbers in JPEG, TIFF, HEIC, PNG, WebP and DNG
   files (`exif-gps-location`, `exif-camera-owner`, `exif-device-serial`).
@@ -71,6 +71,19 @@ and this project adheres to
   removes a transitive zip 8), clearing the zip SUID/SGID-preservation advisory
   (GHSA-vv5m-jxxh-4627). Together with the SurrealDB upgrade, this reduces
   RustSec advisories against exfil's dependencies from 55 to 13.
+- Cleared the remaining RustSec advisories, and the CI advisory check is now
+  blocking. Upgraded `rusqlite` to 0.44 (bundled SQLite 3.54, fixing
+  CVE-2026-119375, where a crafted database and `-wal` pair could return
+  stale memory: exfil opens SQLite files from scanned targets), `ruzstd` to
+  0.9 (a decompression bomb in image layers), `ed25519-dalek` to 3 (the
+  `curve25519-dalek` AVX-512 bug), and `rustls`, `rustls-webpki`,
+  `webpki-roots`, `rustix`, `cookie` and `fantoccini` within their versions.
+  The webdriver client's TLS now uses the `aws-lc-rs` provider, as rustls
+  deprecated `ring`'s (no post-quantum key exchange). `cargo-deny` now checks
+  only the five release targets, which drops three advisories in crates
+  SurrealDB builds only for WebAssembly; one advisory is ignored with its
+  reason (`cookie` 0.16's private-cookie nonce reuse, in code exfil does not
+  compile).
 - Zip entries whose names are not valid UTF-8 are now skipped rather than
   decoded with a guessed encoding.
 
