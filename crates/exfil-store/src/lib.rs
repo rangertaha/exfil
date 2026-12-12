@@ -816,60 +816,73 @@ impl Store {
         Ok(())
     }
 
-    /// Write a file with its findings, AST, indicators and container edge in
-    /// one transaction, replacing what was stored for it before.
+    /// Write one file's record, findings, AST and indicators, replacing what
+    /// an earlier scan stored for the same content.
     pub async fn write_file(&self, w: &FileWrite<'_>) -> Result<()> {
-        let hash = w.meta.hash.as_str();
-        let mut meta = serde_json::to_value(w.meta).context("encode file")?;
-        if let Some(obj) = meta.as_object_mut() {
-            obj.insert("ruleset".into(), w.ruleset.into());
+        self.write_files(std::slice::from_ref(w)).await
+    }
+
+    /// [`write_file`](Self::write_file) for many files in one transaction.
+    /// SQLite pays for a sync on every commit, so batching is much faster
+    /// than one transaction each. If any file fails, none are written.
+    pub async fn write_files(&self, batch: &[FileWrite<'_>]) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
         }
         let tx = self.db.begin().await.context("begin")?;
-        let result: Result<()> = async {
-            put(&tx, "file", hash, meta.to_string()).await?;
-            clear_file_findings(&tx, hash).await?;
-            for m in w.matches {
-                let row = FindingRow {
-                    m,
-                    redacted: w.redacted,
-                };
-                insert_finding(&tx, to_json(&row)?, hash).await?;
+        for w in batch {
+            let hash = w.meta.hash.as_str();
+            let mut meta = serde_json::to_value(w.meta).context("encode file")?;
+            if let Some(obj) = meta.as_object_mut() {
+                obj.insert("ruleset".into(), w.ruleset.into());
             }
-            // None drops what an earlier scan of this file stored; the delete
-            // trigger takes the edge with it.
-            match &w.ast {
-                Some((lang, symbols)) => {
-                    let data = to_json(&serde_json::json!({ "lang": lang, "symbols": symbols }))?;
-                    attach(&tx, "has_ast", "ast", hash, data).await?;
+            let result: Result<()> = async {
+                put(&tx, "file", hash, meta.to_string()).await?;
+                clear_file_findings(&tx, hash).await?;
+                for m in w.matches {
+                    let row = FindingRow {
+                        m,
+                        redacted: w.redacted,
+                    };
+                    insert_finding(&tx, to_json(&row)?, hash).await?;
                 }
-                None => {
-                    del(&tx, "ast", hash).await?;
+                // None drops what an earlier scan of this file stored; the delete
+                // trigger takes the edge with it.
+                match &w.ast {
+                    Some((lang, symbols)) => {
+                        let data =
+                            to_json(&serde_json::json!({ "lang": lang, "symbols": symbols }))?;
+                        attach(&tx, "has_ast", "ast", hash, data).await?;
+                    }
+                    None => {
+                        del(&tx, "ast", hash).await?;
+                    }
                 }
+                match &w.indicators {
+                    Some(ind) => {
+                        attach(&tx, "has_indicators", "indicators", hash, to_json(ind)?).await?;
+                    }
+                    None => {
+                        del(&tx, "indicators", hash).await?;
+                    }
+                }
+                if let Some(container) = w.contained_in {
+                    relate(
+                        &tx,
+                        "contained_in",
+                        &node("file", hash),
+                        &node("file", container),
+                    )
+                    .await?;
+                }
+                Ok(())
             }
-            match &w.indicators {
-                Some(ind) => {
-                    attach(&tx, "has_indicators", "indicators", hash, to_json(ind)?).await?;
-                }
-                None => {
-                    del(&tx, "indicators", hash).await?;
-                }
-            }
-            if let Some(container) = w.contained_in {
-                relate(
-                    &tx,
-                    "contained_in",
-                    &node("file", hash),
-                    &node("file", container),
-                )
-                .await?;
-            }
-            Ok(())
+            .await;
+            result.with_context(|| format!("store {}", w.meta.path))?;
         }
-        .await;
-        result.with_context(|| format!("store {}", w.meta.path))?;
         tx.commit()
             .await
-            .with_context(|| format!("commit {}", w.meta.path))?;
+            .with_context(|| format!("commit {} file(s)", batch.len()))?;
         Ok(())
     }
 

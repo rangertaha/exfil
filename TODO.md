@@ -79,7 +79,10 @@ big into a GitHub issue.
 ## Performance
 
 - [ ] Timing per stage, scanner and source, with a JSON export
-- [ ] Write to the store while the walk runs, in batches of about 256 files
+- [x] Write to the store in batches of 256 files (about 19% less store time)
+- [ ] Write to the store while the walk runs. Tried with a writer task: no
+      gain in a debug build, where SQLite is unoptimized and the walk already
+      uses every core. Measure on a release build before trying again
 - [ ] Reuse YARA scanners across files (blocked: `yara_x::Scanner` isn't
       `Send` and the workspace denies `unsafe`)
 

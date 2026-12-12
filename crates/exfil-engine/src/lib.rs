@@ -352,6 +352,7 @@ async fn scan_streaming(
         store,
         redacted,
         ruleset: &plan.ruleset,
+        pending: Default::default(),
     };
     if let Some(ev) = &events {
         let _ = ev.send(ScanEvent::Total(count_files(root, skip_dir, &plan.walk)));
@@ -421,6 +422,7 @@ async fn scan_streaming(
         summary.candidates += 1;
         persist_outcome(&persist, res, &mut summary, &mut hashes).await?;
     }
+    flush(&persist, &mut summary).await?;
 
     drop_vanished(store, root, &host).await?;
     let run = plan.run_name(started_at);
@@ -534,6 +536,7 @@ async fn scan_ranked(
         store,
         redacted,
         ruleset: &plan.ruleset,
+        pending: Default::default(),
     };
     let (index, ruleset_changed) = stat_index(store, plan).await;
     let host = gethostname::gethostname().to_string_lossy().into_owned();
@@ -698,6 +701,7 @@ async fn scan_ranked(
         attempted += 1;
         persist_outcome(&persist, res, &mut summary, &mut hashes).await?;
     }
+    flush(&persist, &mut summary).await?;
     summary.skipped = total.saturating_sub(attempted);
     // Files the budget didn't reach keep what the last scan found in them.
     for (cand, reached) in candidates.iter().zip(&reached) {
@@ -747,6 +751,44 @@ struct Persist<'a> {
     store: &'a Store,
     redacted: bool,
     ruleset: &'a str,
+    /// Files waiting to be written in the next batch.
+    pending: std::sync::Mutex<Vec<Pending>>,
+}
+
+/// How many files go into one store transaction.
+const WRITE_BATCH: usize = 256;
+
+/// One file's records, owned, waiting for [`flush`].
+struct Pending {
+    meta: FileMeta,
+    matches: Vec<exfil_core::Match>,
+    ast: Option<(String, serde_json::Value)>,
+    indicators: Option<serde_json::Value>,
+    contained_in: Option<String>,
+}
+
+/// Write every pending file in one transaction.
+async fn flush(p: &Persist<'_>, summary: &mut Summary) -> Result<()> {
+    let batch = std::mem::take(&mut *p.pending.lock().expect("pending writes"));
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    let writes: Vec<exfil_store::FileWrite> = batch
+        .iter()
+        .map(|w| exfil_store::FileWrite {
+            meta: &w.meta,
+            matches: &w.matches,
+            ast: w.ast.as_ref().map(|(l, s)| (l.as_str(), s.clone())),
+            indicators: w.indicators.clone(),
+            contained_in: w.contained_in.as_deref(),
+            redacted: p.redacted,
+            ruleset: p.ruleset,
+        })
+        .collect();
+    let r = p.store.write_files(&writes).await;
+    summary.store_time += started.elapsed();
+    r
 }
 
 async fn persist_outcome(
@@ -783,19 +825,7 @@ async fn persist_file_result(
     summary: &mut Summary,
     hashes: &mut Vec<String>,
 ) -> Result<()> {
-    let started = std::time::Instant::now();
-    let r = persist_file_result_inner(p, fr, summary, hashes).await;
-    summary.store_time += started.elapsed();
-    r
-}
-
-async fn persist_file_result_inner(
-    p: &Persist<'_>,
-    fr: FileResult,
-    summary: &mut Summary,
-    hashes: &mut Vec<String>,
-) -> Result<()> {
-    let (store, redacted) = (p.store, p.redacted);
+    let store = p.store;
     summary.files += 1;
     summary.matches += fr.matches.len() as u64;
     match fr.examined {
@@ -804,11 +834,11 @@ async fn persist_file_result_inner(
         Examined::Failed => summary.unexamined.failed += 1,
         Examined::Partial => summary.unexamined.partial += 1,
     }
-    // One transaction per file. Replace, don't append: stale findings for
-    // this content are removed before the new ones go in.
+    // Replace, don't append: stale findings for this content are removed
+    // before the new ones go in.
     let ast = fr.ast.as_ref().filter(|a| !a.symbols.is_empty()).map(|a| {
         (
-            a.lang.as_str(),
+            a.lang.clone(),
             serde_json::to_value(&a.symbols).unwrap_or_default(),
         )
     });
@@ -819,35 +849,34 @@ async fn persist_file_result_inner(
         .map(|i| serde_json::to_value(i).unwrap_or_default());
     // A file not fully examined is stored without its mtime, so the next
     // scan examines it again instead of treating it as unchanged.
-    let retry;
-    let meta = if matches!(fr.examined, Examined::Yes) {
-        &fr.meta
-    } else {
-        retry = FileMeta {
-            mtime: String::new(),
-            ..fr.meta.clone()
-        };
-        &retry
-    };
+    let mut meta = fr.meta.clone();
+    if !matches!(fr.examined, Examined::Yes) {
+        meta.mtime = String::new();
+    }
     // The path held other content last time: that record, what was expanded
     // out of it and their findings describe a file that no longer exists.
+    // Write what's pending first, so the drop sees the store as it would be.
     if fr.replaces_path {
+        flush(p, summary).await?;
         let stale = store
             .files_at(&fr.meta.abs, &fr.meta.host, &fr.meta.hash)
             .await?;
         store.drop_files(&stale).await?;
     }
-    store
-        .write_file(&exfil_store::FileWrite {
+    let full = {
+        let mut pending = p.pending.lock().expect("pending writes");
+        pending.push(Pending {
             meta,
-            matches: &fr.matches,
+            matches: fr.matches,
             ast,
             indicators,
-            contained_in: fr.contained_in.as_deref(),
-            redacted,
-            ruleset: p.ruleset,
-        })
-        .await?;
+            contained_in: fr.contained_in,
+        });
+        pending.len() >= WRITE_BATCH
+    };
+    if full {
+        flush(p, summary).await?;
+    }
     hashes.push(fr.meta.hash);
     Ok(())
 }
@@ -927,6 +956,7 @@ pub async fn scan_remote(
         store,
         redacted,
         ruleset: "",
+        pending: Default::default(),
     };
     let host = fs.host().to_string();
     let started_at = SystemTime::now()
@@ -1016,6 +1046,7 @@ pub async fn scan_remote(
             let _ = ev.send(ScanEvent::FileDone);
         }
     }
+    flush(&persist, &mut summary).await?;
 
     let run = plan::generated_run_name(started_at);
     summary.run = Some(run.clone());
@@ -2447,6 +2478,30 @@ rule Detect_Evil {
 
     /// Regression: the walk used the `ignore` crate's gitignore handling, so
     /// `.env` and `*.pem` (usually gitignored) were never scanned.
+    /// Writes go to the store in batches; files on both sides of a batch
+    /// boundary, and the last partial batch, must all land.
+    #[tokio::test]
+    async fn every_file_is_stored_across_write_batches() {
+        let base = tempfile::tempdir().unwrap();
+        let tree = base.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        let n = WRITE_BATCH * 2 + 7;
+        for i in 0..n {
+            std::fs::write(
+                tree.join(format!("f{i}.env")),
+                format!("AWS=AKIA{i:016}\n"),
+            )
+            .unwrap();
+        }
+        let pipeline = default_pipeline().unwrap();
+        let store = Store::open_findings(&base.path().join("store")).await.unwrap();
+        let s = scan(&tree, &pipeline, &store, None, None).await.unwrap();
+        assert_eq!((s.files, s.matches), (n as u64, n as u64));
+        assert_eq!(store.search_findings("").await.unwrap().len(), n);
+        let again = scan(&tree, &pipeline, &store, None, None).await.unwrap();
+        assert_eq!(again.unchanged, n as u64, "{again:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn gitignored_files_are_scanned_unless_the_policy_says_otherwise() {
         let base = std::env::temp_dir().join(format!("exfil-engine-ignore-{}", std::process::id()));

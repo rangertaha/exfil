@@ -86,6 +86,8 @@ and this project adheres to
 
 ### Changed
 
+- Scans write results to the store 256 files per transaction instead of
+  one, which cuts store time by about a fifth.
 - The MCP tests no longer read or write the user's real catalog.
 - **Breaking:** the store now uses SQLite (through SeaORM) instead of
   SurrealDB, whose Business Source License isn't an open-source license.
