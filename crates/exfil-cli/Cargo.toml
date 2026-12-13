@@ -1,5 +1,6 @@
 [package]
 name = "exfil-cli"
+description = "Command-line interface for exfil, an offline DevSecOps tool for static code and systems analysis"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

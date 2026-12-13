@@ -1,5 +1,6 @@
 [package]
 name = "exfil-scan"
+description = "Pluggable scanners that turn file content into exfil matches"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,5 +1,6 @@
 [package]
 name = "exfil-config"
+description = "TOML configuration for exfil, with a built-in default and per-plugin tables"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
