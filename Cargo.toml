@@ -19,17 +19,19 @@ unsafe_code = "deny"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
-exfil-core = { path = "crates/exfil-core" }
-exfil-config = { path = "crates/exfil-config" }
-exfil-store = { path = "crates/exfil-store" }
-exfil-scan = { path = "crates/exfil-scan" }
-exfil-task = { path = "crates/exfil-task" }
-exfil-source = { path = "crates/exfil-source" }
-exfil-remote = { path = "crates/exfil-remote" }
-exfil-report = { path = "crates/exfil-report" }
-exfil-mcp = { path = "crates/exfil-mcp" }
-exfil-model = { path = "crates/exfil-model" }
-exfil-engine = { path = "crates/exfil-engine" }
+# The internal crates carry a version as well as a path so they can be
+# published to crates.io; keep it in step with [workspace.package].
+exfil-core = { path = "crates/exfil-core", version = "0.0.1" }
+exfil-config = { path = "crates/exfil-config", version = "0.0.1" }
+exfil-store = { path = "crates/exfil-store", version = "0.0.1" }
+exfil-scan = { path = "crates/exfil-scan", version = "0.0.1" }
+exfil-task = { path = "crates/exfil-task", version = "0.0.1" }
+exfil-source = { path = "crates/exfil-source", version = "0.0.1" }
+exfil-remote = { path = "crates/exfil-remote", version = "0.0.1" }
+exfil-report = { path = "crates/exfil-report", version = "0.0.1" }
+exfil-mcp = { path = "crates/exfil-mcp", version = "0.0.1" }
+exfil-model = { path = "crates/exfil-model", version = "0.0.1" }
+exfil-engine = { path = "crates/exfil-engine", version = "0.0.1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"

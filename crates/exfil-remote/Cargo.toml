@@ -1,5 +1,6 @@
 [package]
 name = "exfil-remote"
+description = "Remote and local scan sources for exfil beyond a plain directory tree"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

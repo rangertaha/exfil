@@ -1,5 +1,6 @@
 [package]
 name = "exfil-task"
+description = "Per-file plugin DAG that turns a file's bytes into findings, an AST, archive entries and indicators"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

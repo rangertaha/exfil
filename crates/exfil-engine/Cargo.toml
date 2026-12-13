@@ -1,5 +1,6 @@
 [package]
 name = "exfil-engine"
+description = "Parallel scan engine for exfil: walks a tree, hashes each file and runs the scanners over it"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

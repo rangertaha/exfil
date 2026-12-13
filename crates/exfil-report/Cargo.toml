@@ -1,5 +1,6 @@
 [package]
 name = "exfil-report"
+description = "Reporters that render exfil findings in different output formats"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

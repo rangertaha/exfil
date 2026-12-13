@@ -1,5 +1,6 @@
 [package]
 name = "exfil-core"
+description = "Core types shared by the exfil crates: rules, datasets, matches, findings and file metadata"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

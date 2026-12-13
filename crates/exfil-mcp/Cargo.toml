@@ -1,5 +1,6 @@
 [package]
 name = "exfil-mcp"
+description = "Model Context Protocol server that exposes exfil to AI agents over stdio"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

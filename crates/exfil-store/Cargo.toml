@@ -1,5 +1,6 @@
 [package]
 name = "exfil-store"
+description = "Embedded SQLite store for exfil findings, via SeaORM"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
