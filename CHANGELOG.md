@@ -8,8 +8,11 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.0.2] - 2026-12-13
+
 ### Added
 
+- The crates are published to crates.io, so `cargo install exfil-cli` works.
 - `--timings` shows scan and store time separately and files per second, and
   `--timings-json FILE` writes the same as JSON.
 - An accuracy regression corpus in the test suite: files with known answers,

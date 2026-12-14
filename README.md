@@ -37,7 +37,13 @@ Exfil builds to a single binary on Linux, macOS and Windows.
 
 ## Installation
 
-Install onto your PATH from a source checkout
+Install from crates.io
+
+```sh
+cargo install exfil-cli
+```
+
+Or onto your PATH from a source checkout
 
 ```sh
 cargo install --path crates/exfil-cli

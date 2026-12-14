@@ -5,7 +5,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/rangertaha/exfil"
@@ -21,17 +21,17 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 # The internal crates carry a version as well as a path so they can be
 # published to crates.io; keep it in step with [workspace.package].
-exfil-core = { path = "crates/exfil-core", version = "0.0.1" }
-exfil-config = { path = "crates/exfil-config", version = "0.0.1" }
-exfil-store = { path = "crates/exfil-store", version = "0.0.1" }
-exfil-scan = { path = "crates/exfil-scan", version = "0.0.1" }
-exfil-task = { path = "crates/exfil-task", version = "0.0.1" }
-exfil-source = { path = "crates/exfil-source", version = "0.0.1" }
-exfil-remote = { path = "crates/exfil-remote", version = "0.0.1" }
-exfil-report = { path = "crates/exfil-report", version = "0.0.1" }
-exfil-mcp = { path = "crates/exfil-mcp", version = "0.0.1" }
-exfil-model = { path = "crates/exfil-model", version = "0.0.1" }
-exfil-engine = { path = "crates/exfil-engine", version = "0.0.1" }
+exfil-core = { path = "crates/exfil-core", version = "0.0.2" }
+exfil-config = { path = "crates/exfil-config", version = "0.0.2" }
+exfil-store = { path = "crates/exfil-store", version = "0.0.2" }
+exfil-scan = { path = "crates/exfil-scan", version = "0.0.2" }
+exfil-task = { path = "crates/exfil-task", version = "0.0.2" }
+exfil-source = { path = "crates/exfil-source", version = "0.0.2" }
+exfil-remote = { path = "crates/exfil-remote", version = "0.0.2" }
+exfil-report = { path = "crates/exfil-report", version = "0.0.2" }
+exfil-mcp = { path = "crates/exfil-mcp", version = "0.0.2" }
+exfil-model = { path = "crates/exfil-model", version = "0.0.2" }
+exfil-engine = { path = "crates/exfil-engine", version = "0.0.2" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
