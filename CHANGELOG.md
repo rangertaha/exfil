@@ -8,6 +8,14 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-14
+
+### Fixed
+
+- All crates reach crates.io: 0.0.2 published only half of them before
+  crates.io's limit on new crates stopped it. The release now skips versions
+  already published and waits out the limit.
+
 ## [0.0.2] - 2026-12-13
 
 ### Added
