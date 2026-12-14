@@ -129,6 +129,9 @@ jobs:
     needs: check
     if: startsWith(github.ref, 'refs/tags/') && !github.event.repository.private
     runs-on: ubuntu-latest
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/exfil-cli
     permissions:
       contents: read
     steps:
