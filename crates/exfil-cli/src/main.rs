@@ -1005,6 +1005,7 @@ async fn cmd_scan(
         plugin_number(config, "web", "delay-ms", 0).await as u64,
     ));
     exfil_remote::web::set_sitemaps(plugin_bool(config, "web", "sitemaps", true).await);
+    exfil_remote::cloud::set_credentials(plugin_bool(config, "cloud", "credentials", false).await);
     {
         let cfg = exfil_config::load(config).ok();
         let list = |key: &str| {

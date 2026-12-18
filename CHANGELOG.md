@@ -139,6 +139,10 @@ and this project adheres to
   public bucket's objects (anonymously, so it shows what the world sees),
   and `es+http://HOST` / `es+https://HOST` read an Elasticsearch or
   OpenSearch cluster's documents with the scroll API. Both need `--active`.
+- `[plugins.cloud] credentials = true` reads `s3://`, `gs://` and `az://`
+  buckets with your own credentials: AWS SigV4 from the usual `AWS_*`
+  variables or `~/.aws/credentials`, a Google access token, or an Azure SAS
+  token, account key or `az` login.
 - `exfil scan ftp://HOST/PATH` reads the files on an FTP server, as
   `anonymous` unless the URL has a login. Needs `--active`.
 - `exfil scan git+https://URL`, `git+ssh://URL` and `git+file://PATH` scan a

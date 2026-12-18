@@ -30,8 +30,11 @@ pub use web::WebFs;
 ///
 /// Lives here rather than in the CLI binary so the MCP server can validate
 /// the overrides it writes: an invalid one is silently ignored at read time.
-pub const PLUGIN_SCHEMAS: &[exfil_config::PluginSchema] =
-    &[netscan::PLUGIN_SCHEMA, web::PLUGIN_SCHEMA];
+pub const PLUGIN_SCHEMAS: &[exfil_config::PluginSchema] = &[
+    netscan::PLUGIN_SCHEMA,
+    web::PLUGIN_SCHEMA,
+    cloud::PLUGIN_SCHEMA,
+];
 
 /// Resolve a setting's effective value: a catalog override, else the config
 /// file's `[plugins.<plugin>]` table, else the field's own schema default.

@@ -2,11 +2,35 @@
 //! Google Cloud Storage bucket (`gs://bucket[/prefix]`) or an Azure blob
 //! container (`az://account/container[/prefix]`).
 //!
-//! Read without credentials, so this finds what a bucket shows the world:
-//! listing and reading need it to be public. Objects are listed first, then
-//! read one at a time as the scan asks for them.
+//! Read without credentials by default, so this finds what a bucket shows
+//! the world: listing and reading need it to be public. With
+//! `[plugins.cloud] credentials` on, requests are signed with the user's own
+//! credentials instead (see [`sign`]). Objects are listed first, then read
+//! one at a time as the scan asks for them.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+mod sign;
+pub use sign::{Auth, AwsKey};
+
+/// The `cloud` plugin's settings.
+pub const PLUGIN_SCHEMA: exfil_config::PluginSchema = exfil_config::PluginSchema {
+    name: "cloud",
+    fields: &[exfil_config::FieldSchema {
+        key: "credentials",
+        description: "read buckets with your AWS, Google or Azure credentials (false: anonymously)",
+        kind: exfil_config::FieldKind::Bool,
+        default: "false",
+    }],
+};
+
+static CREDENTIALS: AtomicBool = AtomicBool::new(false);
+
+/// Whether bucket scans in this process sign their requests.
+pub fn set_credentials(on: bool) {
+    CREDENTIALS.store(on, Ordering::SeqCst);
+}
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -97,13 +121,18 @@ impl Bucket {
         }
     }
 
-    /// The service's base URL for this bucket, overridable for tests.
-    fn base(&self) -> String {
+    /// The service's base URL for this bucket, overridable for tests. A
+    /// signed S3 request goes to the bucket's own region, since a SigV4
+    /// signature is only good there.
+    fn base(&self, region: Option<&str>) -> String {
         let over = |var: &str| std::env::var(var).ok().filter(|v| !v.is_empty());
         match self.provider {
             Provider::S3 => over("EXFIL_S3_ENDPOINT")
                 .map(|e| format!("{}/{}", e.trim_end_matches('/'), self.name))
-                .unwrap_or_else(|| format!("https://{}.s3.amazonaws.com", self.name)),
+                .unwrap_or_else(|| match region {
+                    Some(r) => format!("https://{}.s3.{r}.amazonaws.com", self.name),
+                    None => format!("https://{}.s3.amazonaws.com", self.name),
+                }),
             Provider::Gcs => over("EXFIL_GCS_ENDPOINT")
                 .unwrap_or_else(|| "https://storage.googleapis.com".into())
                 .trim_end_matches('/')
@@ -136,6 +165,7 @@ pub struct BucketFs {
     base: String,
     root: String,
     client: reqwest::Client,
+    auth: Auth,
     /// Listed path → object key.
     keys: std::collections::HashMap<String, String>,
     order: Vec<String>,
@@ -144,11 +174,31 @@ pub struct BucketFs {
 }
 
 impl BucketFs {
-    /// List `bucket` (anonymously).
+    /// List `bucket`, signed when `[plugins.cloud] credentials` is on and
+    /// anonymously otherwise.
     pub async fn open(bucket: &Bucket) -> Result<BucketFs> {
         let client = exfil_source::http::client(Duration::from_secs(120));
-        let base = bucket.base();
-        let objects = list(&client, bucket, &base).await?;
+        let auth = if CREDENTIALS.load(Ordering::SeqCst) {
+            Auth::load(bucket, &client).await?
+        } else {
+            Auth::Anonymous
+        };
+        Self::open_as(bucket, auth, client).await
+    }
+
+    /// List `bucket` with `auth`.
+    pub async fn open_as(bucket: &Bucket, auth: Auth, client: reqwest::Client) -> Result<BucketFs> {
+        let base = bucket.base(auth.region());
+        Self::open_at(bucket, auth, client, base).await
+    }
+
+    async fn open_at(
+        bucket: &Bucket,
+        auth: Auth,
+        client: reqwest::Client,
+        base: String,
+    ) -> Result<BucketFs> {
+        let objects = list(&client, &auth, bucket, &base).await?;
         let root = bucket.display();
         let mut keys = std::collections::HashMap::new();
         let mut order = Vec::new();
@@ -171,6 +221,7 @@ impl BucketFs {
             base,
             root,
             client,
+            auth,
             keys,
             order,
             oversize,
@@ -214,14 +265,26 @@ impl RemoteFs for BucketFs {
             .get(path)
             .with_context(|| format!("not in the bucket: {path}"))?;
         let url = self.bucket.object_url(&self.base, key);
-        let resp = exfil_source::http::get(&self.client, &url).await?;
+        let resp = self
+            .auth
+            .get(&self.client, &url)?
+            .send()
+            .await
+            .with_context(|| format!("GET {path}"))?
+            .error_for_status()
+            .with_context(|| format!("read {path}"))?;
         exfil_source::http::read_capped(resp, MAX_OBJECT, "object").await
     }
 }
 
 /// Every object under the bucket's prefix, as `(key, size)`, following the
 /// service's paging up to [`MAX_OBJECTS`].
-async fn list(client: &reqwest::Client, b: &Bucket, base: &str) -> Result<Vec<(String, u64)>> {
+async fn list(
+    client: &reqwest::Client,
+    auth: &Auth,
+    b: &Bucket,
+    base: &str,
+) -> Result<Vec<(String, u64)>> {
     let mut out = Vec::new();
     let mut token: Option<String> = None;
     loop {
@@ -257,17 +320,20 @@ async fn list(client: &reqwest::Client, b: &Bucket, base: &str) -> Result<Vec<(S
                 u
             }
         };
-        let resp = client
-            .get(&url)
+        let resp = auth
+            .get(client, &url)?
             .send()
             .await
             .with_context(|| format!("list {}", b.display()))?;
         let status = resp.status();
         if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::UNAUTHORIZED {
-            bail!(
-                "{} can't be listed without credentials ({status}); only public buckets are read",
-                b.display()
-            );
+            if matches!(auth, Auth::Anonymous) {
+                bail!(
+                    "{} can't be listed without credentials ({status}); to use yours, set [plugins.cloud] credentials = true",
+                    b.display()
+                );
+            }
+            bail!("{} refused your credentials ({status})", b.display());
         }
         if status == reqwest::StatusCode::NOT_FOUND {
             bail!("{} doesn't exist", b.display());
@@ -479,5 +545,57 @@ mod tests {
             fs.read("s3://b!.env").await.unwrap(),
             b"AWS=AKIA0123456789ABCDEF\n"
         );
+    }
+
+    /// A private bucket answers only signed requests; the listing and the
+    /// read both carry the signature.
+    #[tokio::test]
+    async fn a_signed_bucket_is_listed_and_read() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr().to_ip().unwrap());
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                let signed = req.headers().iter().any(|h| {
+                    h.field.equiv("authorization")
+                        && h.value
+                            .as_str()
+                            .starts_with("AWS4-HMAC-SHA256 Credential=AKID/")
+                });
+                let url = req.url().to_string();
+                let (code, body) = if !signed {
+                    (403, String::new())
+                } else if url.starts_with("/p/?list-type=2") {
+                    (200, "<ListBucketResult><Contents><Key>k.env</Key><Size>5</Size></Contents></ListBucketResult>".into())
+                } else {
+                    (200, "token".into())
+                };
+                let _ = req.respond(tiny_http::Response::from_string(body).with_status_code(code));
+            }
+        });
+        let b = Bucket::parse("s3://p").unwrap().unwrap();
+        let key = AwsKey {
+            id: "AKID".into(),
+            secret: "s".into(),
+            token: None,
+            region: "us-east-1".into(),
+        };
+        // A full URL for the base, so the test doesn't touch EXFIL_S3_ENDPOINT,
+        // which the anonymous test sets.
+        let client = exfil_source::http::client(Duration::from_secs(10));
+        let fs = BucketFs::open_at(&b, Auth::Aws(key), client, format!("{base}/p"))
+            .await
+            .unwrap();
+        assert_eq!(fs.list("").await.unwrap(), ["s3://p!k.env"]);
+        assert_eq!(fs.read("s3://p!k.env").await.unwrap(), b"token");
+
+        let anon = BucketFs::open_at(
+            &b,
+            Auth::Anonymous,
+            exfil_source::http::client(Duration::from_secs(10)),
+            format!("{base}/p"),
+        )
+        .await;
+        let err = anon.err().unwrap().to_string();
+        assert!(err.contains("[plugins.cloud] credentials"), "{err}");
     }
 }

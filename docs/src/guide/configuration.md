@@ -169,6 +169,25 @@ The downloaded headless Chrome lives under the catalog directory in
 and `exfil dataset prune-browser` deletes it. See
 [Rendered crawling](commands.md#rendered-crawling).
 
+## Cloud buckets (`[plugins.cloud]`)
+
+```toml
+[plugins.cloud]
+credentials = false   # true: read s3://, gs:// and az:// with your credentials
+```
+
+Off, a bucket scan is anonymous and shows what the bucket gives the world.
+On, it reads the bucket the way you can:
+
+- `s3://`: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+  `AWS_SESSION_TOKEN`, or the `AWS_PROFILE` profile (else `default`) in
+  `~/.aws/credentials`. The region comes from `AWS_REGION`, or S3 is asked.
+- `gs://`: `GOOGLE_OAUTH_ACCESS_TOKEN`, or `gcloud auth print-access-token`.
+- `az://`: `AZURE_STORAGE_SAS_TOKEN`, then `AZURE_STORAGE_KEY` for the
+  account in the URL, then `az account get-access-token`.
+
+The credentials go only to the storage service.
+
 ## Database (`[database]`)
 
 exfil keeps its data in SQLite: findings in `findings.db` under the store
