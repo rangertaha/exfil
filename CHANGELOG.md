@@ -10,6 +10,8 @@ and this project adheres to
 
 ### Added
 
+- Each release moves a `v0` tag, so you can use the GitHub Action as
+  `rangertaha/exfil@v0` instead of `@main`.
 - Releases are signed with cosign (keyless) and carry SLSA build provenance
   and a CycloneDX and SPDX SBOM. The installation guide says how to verify a
   download.

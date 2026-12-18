@@ -52,7 +52,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: rangertaha/exfil@main
+      - uses: rangertaha/exfil@v0
         with:
           fail-on: high
 ```
@@ -70,6 +70,19 @@ Inputs, all optional:
 
 The SARIF upload runs before the gate, so findings show up in code scanning
 even when the job fails. The outputs are `exit-code` and `sarif`.
+
+`@v0` moves to each new 0.x release, so you get fixes and new rules without
+editing the workflow. To stay on one release, pin the release tag and the
+binary together:
+
+```yaml
+      - uses: rangertaha/exfil@0.0.3
+        with:
+          version: 0.0.3
+```
+
+`@main` runs whatever was last pushed, so don't use it in a pipeline you rely
+on.
 
 ## GitHub code scanning by hand
 
@@ -106,10 +119,12 @@ to `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/rangertaha/exfil
-    rev: main
+    rev: 0.0.3
     hooks:
       - id: exfil
 ```
+
+`pre-commit autoupdate` moves `rev` to the latest release.
 
 It runs `exfil scan --fail-on high` on the repository before each commit.
 The store goes in `.exfil/`, so add that to your `.gitignore`. Only the files
