@@ -500,8 +500,16 @@ fn go_h1(zip_bytes: &[u8]) -> Result<String> {
         }
         let name = f.name()?.to_string();
         let mut h = Sha256::new();
-        let n = std::io::copy(&mut (&mut f).take(MAX_TOTAL - total.min(MAX_TOTAL)), &mut h)?;
-        total += n;
+        let mut limited = (&mut f).take(MAX_TOTAL - total.min(MAX_TOTAL));
+        let mut buf = vec![0u8; 64 << 10];
+        loop {
+            let n = limited.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+            total += n as u64;
+        }
         if total >= MAX_TOTAL {
             bail!("module zip is too big to check");
         }
