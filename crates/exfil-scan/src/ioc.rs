@@ -176,6 +176,7 @@ impl Scanner for HashIocScanner {
                     cve: None,
                     known_exploited: None,
                     epss: None,
+                    key: None,
                 });
             }
         }
@@ -201,6 +202,7 @@ impl Scanner for HashIocScanner {
                         cve: None,
                         known_exploited: None,
                         epss: None,
+                        key: None,
                     });
                 }
             }

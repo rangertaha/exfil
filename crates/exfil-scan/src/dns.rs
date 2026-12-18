@@ -60,6 +60,7 @@ pub fn check_domain(domain: &str, path: &str) -> Option<Match> {
         cve: None,
         known_exploited: None,
         epss: None,
+        key: None,
     })
 }
 

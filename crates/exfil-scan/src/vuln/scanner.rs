@@ -334,6 +334,7 @@ impl VulnScanner {
             cve: None,
             known_exploited: None,
             epss: None,
+            key: None,
         }
     }
 
@@ -350,6 +351,7 @@ impl VulnScanner {
             cve: None,
             known_exploited: None,
             epss: None,
+            key: None,
         }
     }
 
@@ -370,6 +372,7 @@ impl VulnScanner {
             cve: Some(adv.id.clone()),
             known_exploited: None,
             epss: None,
+            key: None,
         }
     }
 
@@ -436,6 +439,7 @@ impl VulnScanner {
             cve: Some(g.cve.clone().unwrap_or_else(|| g.advisories[0].id.clone())),
             known_exploited: kev,
             epss,
+            key: None,
         }
     }
 }
@@ -498,6 +502,7 @@ impl VulnScanner {
             cve: None,
             known_exploited: None,
             epss: None,
+            key: None,
         }
     }
 
@@ -617,6 +622,7 @@ impl VulnScanner {
             cve: Some(g.cve.clone().unwrap_or_else(|| g.advisories[0].id.clone())),
             known_exploited: kev,
             epss,
+            key: None,
         }
     }
 }

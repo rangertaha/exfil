@@ -84,7 +84,7 @@ pub fn write_baseline(dir: &Path, findings: &[Match], places: &Suppressor) -> Re
         else {
             continue;
         };
-        let fp = fingerprint(&m.rule, &rel, m.snippet.as_str());
+        let fp = fingerprint(&m.rule, &rel, identity(m));
         if seen.insert(fp.clone()) {
             entries.push(serde_json::json!({
                 "rule": m.rule,
@@ -318,14 +318,18 @@ impl Suppressor {
             .or_insert_with(|| Baseline::load(dir))
             .as_ref()?;
         let rel = format!("{}{tail}", relative(real, dir)?);
-        baseline
-            .fingerprints
-            .contains(&fingerprint(&m.rule, &rel, m.snippet.as_str()))
-            .then(|| Suppression {
-                kind: "baseline".into(),
-                source: dir.join(BASELINE_FILE).display().to_string(),
-                justification: String::new(),
-            })
+        // Baselines written before findings had a key hold the snippet's
+        // fingerprint, so accept either.
+        let known = |what: &str| {
+            baseline
+                .fingerprints
+                .contains(&fingerprint(&m.rule, &rel, what))
+        };
+        (known(identity(m)) || known(m.snippet.as_str())).then(|| Suppression {
+            kind: "baseline".into(),
+            source: dir.join(BASELINE_FILE).display().to_string(),
+            justification: String::new(),
+        })
     }
 }
 
@@ -532,6 +536,11 @@ fn relative(path: &Path, dir: &Path) -> Option<String> {
     )
 }
 
+/// What tells a finding apart from others of its rule in the same file.
+fn identity(m: &Match) -> &str {
+    m.key.as_deref().unwrap_or(m.snippet.as_str())
+}
+
 /// What a baseline remembers a finding by: its rule, its path and what it
 /// matched. The line is left out, so edits above a finding don't bring it
 /// back.
@@ -561,6 +570,7 @@ mod tests {
             cve: None,
             known_exploited: None,
             epss: None,
+            key: None,
         }
     }
 
@@ -643,6 +653,42 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].snippet.as_str(), "AKIB…");
         assert_eq!(hidden[0].suppression.kind, "baseline");
+    }
+
+    #[test]
+    fn a_baseline_survives_show_secrets_and_edits_on_the_line() {
+        let t = tree();
+        let f = t.path().join("config.env");
+        let key = "AKIAIOSFODNN7REALKEY";
+        let mut old = hit(&f, "aws-key", 3, "aws_key = AKIA••••••••••••LKEY");
+        old.key = Some(Snippet::key(key));
+        write_baseline(t.path(), std::slice::from_ref(&old), &Suppressor::default()).unwrap();
+
+        let shown = Match {
+            snippet: Snippet::verbatim(format!("export AWS_KEY={key} # prod")),
+            ..old.clone()
+        };
+        let mut other = old.clone();
+        other.key = Some(Snippet::key("AKIAIOSFODNN7OTHERKY"));
+        let (kept, hidden) = apply(vec![shown, other]);
+        assert_eq!((kept.len(), hidden.len()), (1, 1));
+        assert_eq!(
+            kept[0].key.as_deref(),
+            Some(Snippet::key("AKIAIOSFODNN7OTHERKY").as_str())
+        );
+    }
+
+    #[test]
+    fn a_baseline_from_before_keys_still_matches() {
+        let t = tree();
+        let f = t.path().join("config.env");
+        let old = hit(&f, "aws-key", 3, "aws_key = AKIA…");
+        write_baseline(t.path(), std::slice::from_ref(&old), &Suppressor::default()).unwrap();
+
+        let mut now = old;
+        now.key = Some("AKIA…".into());
+        let (kept, hidden) = apply(vec![now]);
+        assert_eq!((kept.len(), hidden.len()), (0, 1));
     }
 
     #[test]

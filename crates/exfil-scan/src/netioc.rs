@@ -110,6 +110,7 @@ impl NetworkIocScanner {
                 cve: None,
                 known_exploited: None,
                 epss: None,
+                key: None,
             });
         };
         for d in &ind.domains {

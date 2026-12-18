@@ -151,6 +151,7 @@ impl crate::Scanner for ClamavScanner {
             cve: None,
             known_exploited: None,
             epss: None,
+            key: None,
         };
 
         // Hash signatures (size-gated).

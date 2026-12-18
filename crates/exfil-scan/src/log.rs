@@ -131,6 +131,7 @@ impl Scanner for LogScanner {
                         cve: None,
                         known_exploited: None,
                         epss: None,
+                        key: None,
                     });
                 }
             }

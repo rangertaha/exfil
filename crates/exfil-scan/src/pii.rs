@@ -153,6 +153,7 @@ impl Scanner for PiiScanner {
                     cve: None,
                     known_exploited: None,
                     epss: None,
+                    key: None,
                 });
             }
         }

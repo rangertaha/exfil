@@ -127,6 +127,12 @@ pub struct Match {
     /// FIRST EPSS's score for this finding's CVE, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epss: Option<EpssScore>,
+    /// The matched value on its own, masked the way a redacted snippet shows
+    /// it. Baselines remember a finding by this, so `--show-secrets` or an
+    /// edit elsewhere on the line doesn't change it. Unset when the whole
+    /// snippet is what tells findings apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 /// A CVE's entry in CISA's Known Exploited Vulnerabilities catalog.
@@ -272,6 +278,12 @@ impl Snippet {
             return Self(format!("{kept}…"));
         }
         Self(out)
+    }
+
+    /// What [`Match::key`] holds for a value matched by
+    /// [`around`](Self::around): the value masked, whatever the policy.
+    pub fn key(matched: &str) -> String {
+        redact(matched)
     }
 
     /// A bare value shown masked under a label, e.g. `email address:

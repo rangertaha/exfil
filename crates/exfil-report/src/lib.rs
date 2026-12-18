@@ -990,6 +990,7 @@ mod tests {
             cve: None,
             known_exploited: None,
             epss: None,
+            key: None,
         }
     }
 
@@ -1429,6 +1430,7 @@ mod tests {
             cve: None,
             known_exploited: None,
             epss: None,
+            key: None,
         };
         Analysis {
             findings: vec![
@@ -1472,6 +1474,7 @@ mod tests {
             cve: None,
             known_exploited: None,
             epss: None,
+            key: None,
         };
         // Equal counts: the more severe directory must come first.
         let a = Analysis {
@@ -1585,6 +1588,7 @@ mod tests {
             cve: None,
             known_exploited: None,
             epss: None,
+            key: None,
         };
         let a = Analysis {
             findings: vec![
@@ -1693,6 +1697,7 @@ mod tests {
             cve: None,
             known_exploited: None,
             epss: None,
+            key: None,
         };
         let a = Analysis {
             findings: vec![hostile],

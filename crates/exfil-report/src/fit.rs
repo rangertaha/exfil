@@ -174,6 +174,7 @@ mod tests {
             cve: None,
             known_exploited: None,
             epss: None,
+            key: None,
         }
     }
 

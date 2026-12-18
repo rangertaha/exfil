@@ -63,10 +63,11 @@ git add .exfil-baseline.json
 ```
 
 `exfil baseline` writes `.exfil-baseline.json` in the directory you give it.
-Each finding is stored by rule, path and the matched text, but not the line
-number, so editing above a finding doesn't bring it back. Changing the
+Each finding is stored by rule, path and the matched value, masked, but not
+the line number. Editing above a finding or elsewhere on its line doesn't
+bring it back, and neither does scanning with `--show-secrets`. Changing the
 matched value does. Run `exfil baseline` again when you've fixed some
 findings and want the file to shrink.
 
-The baseline records the snippet the way the scan stored it. If you scan with
-`--show-secrets`, write the baseline from a scan that used it too.
+Findings from log files are the exception: they're stored by the whole line,
+since the matched words alone don't tell one log entry from the next.

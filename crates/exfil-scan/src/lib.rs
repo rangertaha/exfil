@@ -323,6 +323,7 @@ impl Scanner for RegexScanner {
                 cve: c.rule.cve.clone(),
                 known_exploited: None,
                 epss: None,
+                key: Some(exfil_core::Snippet::key(hit.text)),
             });
         };
         match &self.set {

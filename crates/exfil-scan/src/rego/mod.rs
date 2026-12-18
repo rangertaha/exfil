@@ -291,6 +291,7 @@ impl RegoScanner {
                         cve: None,
                         known_exploited: None,
                         epss: None,
+                        key: None,
                     };
                     if !out.iter().any(|o| {
                         o.rule == m.rule

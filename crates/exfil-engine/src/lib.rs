@@ -2255,6 +2255,7 @@ mod tests {
                 cve: Some("CVE-1".into()),
                 known_exploited: None,
                 epss: None,
+                key: None,
             },
         )];
         scan_remote(&fs, "", &pipeline, &store, None).await.unwrap();

@@ -937,6 +937,7 @@ mod tests {
                     cve: None,
                     known_exploited: None,
                     epss: None,
+                    key: None,
                 };
                 store.add_finding(&m, &hash).await.unwrap();
             }

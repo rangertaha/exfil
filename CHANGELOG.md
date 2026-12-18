@@ -181,6 +181,9 @@ and this project adheres to
 
 ### Fixed
 
+- A baseline no longer loses a finding when you scan with `--show-secrets`
+  or edit elsewhere on its line. Findings carry a `key`, the matched value
+  masked, and baselines store that. Baselines written before still work.
 - A Ctrl-C while headless Chrome was still starting could leave its
   temporary profile behind. The launch is now dropped at once and the
   profile removed.

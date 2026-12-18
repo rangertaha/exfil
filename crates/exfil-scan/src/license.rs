@@ -375,6 +375,7 @@ impl Scanner for LicenseScanner {
                     cve: None,
                     known_exploited: None,
                     epss: None,
+                    key: None,
                 })
             })
             .collect())

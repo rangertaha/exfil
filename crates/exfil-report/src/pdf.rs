@@ -237,6 +237,7 @@ mod tests {
             cve: None,
             known_exploited: None,
             epss: None,
+            key: None,
         }
     }
 
@@ -318,6 +319,7 @@ mod dump {
                 cve: None,
                 known_exploited: None,
                 epss: None,
+                key: None,
             })
             .collect();
         let a = Analysis {
