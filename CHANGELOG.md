@@ -10,6 +10,9 @@ and this project adheres to
 
 ### Added
 
+- Releases are signed with cosign (keyless) and carry SLSA build provenance
+  and a CycloneDX and SPDX SBOM. The installation guide says how to verify a
+  download.
 - `exfil scan ftp://HOST/PATH` reads the files on an FTP server, as
   `anonymous` unless the URL has a login. Needs `--active`.
 - `[plugins.cloud] credentials = true` reads `s3://`, `gs://` and `az://`
