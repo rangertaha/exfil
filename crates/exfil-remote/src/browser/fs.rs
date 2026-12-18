@@ -384,19 +384,61 @@ async fn kill(browser: &mut Browser) {
 
 /// Delete Chrome's profile. Its helper processes (crash handler, zygote)
 /// can outlive the main process by a moment and keep writing into it, so
-/// one `remove_dir_all` may fail. Keep trying for up to 10 s, which a
-/// loaded machine can need, and still inside the CLI's 15 s wait on Ctrl-C.
+/// they're ended first, and the profile only counts as gone once it stays
+/// gone for a moment. Gives up after about 10 s, which a loaded machine can
+/// need, and still inside the CLI's 15 s wait on Ctrl-C.
 async fn remove_profile(profile: tempfile::TempDir) {
     let dir = profile.keep();
-    for _ in 0..100 {
+    for _ in 0..40 {
+        end_helpers(&dir);
         match std::fs::remove_dir_all(&dir) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {}
+            _ => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if !dir.exists() {
+                    return;
+                }
+                continue;
             }
-            _ => return,
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Kill whatever still runs with `profile` on its command line: Chrome's
+/// helpers, which a kill of the main process leaves behind. Linux only,
+/// since it reads `/proc`.
+#[cfg(target_os = "linux")]
+fn end_helpers(profile: &Path) {
+    let Some(needle) = profile.to_str() else {
+        return;
+    };
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    let me = std::process::id();
+    for entry in procs.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<i32>().ok())
+            .filter(|p| *p as u32 != me)
+        else {
+            continue;
+        };
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if String::from_utf8_lossy(&cmdline).contains(needle) {
+            if let Some(pid) = rustix::process::Pid::from_raw(pid) {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
         }
     }
 }
+
+#[cfg(not(target_os = "linux"))]
+fn end_helpers(_profile: &Path) {}
 
 /// One crawl's state.
 struct Crawl {

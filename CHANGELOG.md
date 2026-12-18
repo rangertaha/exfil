@@ -26,6 +26,10 @@ and this project adheres to
 
 ### Fixed
 
+- A Ctrl-C during a rendered crawl could still leave Chrome's temporary
+  profile behind when a Chrome helper process outlived the browser and
+  wrote to it. On Linux those helpers are now ended too, and the profile is
+  only taken as removed once it stays gone.
 - A baseline no longer loses a finding when you scan with `--show-secrets`
   or edit elsewhere on its line. Findings carry a `key`, the matched value
   masked, and baselines store that. Baselines written before still work.
