@@ -1647,8 +1647,80 @@ fn init_exits_non_zero_when_a_dataset_fails() {
     assert!(out(&o).contains("installed osv/npm"), "{}", out(&o));
 }
 
+/// A Cargo.lock records no licenses. After `licenses://deps.dev` looks them
+/// up, the next scan checks them, and the lookup isn't repeated.
 #[test]
-fn dataset_update_names_from_source_when_published_fails() {
+fn licenses_looked_up_on_deps_dev_are_checked_offline() {
+    let j = Journey::new("licenses-deps-dev");
+    let tree = j.base.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(
+        tree.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"gpl-thing\"\nversion = \"1.0.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+    let cfg = j.base.join("licenses.toml");
+    std::fs::write(&cfg, "[plugins.license]\ndeny = [\"GPL-*\"]\n").unwrap();
+    let tree = tree.to_str().unwrap();
+
+    // Before the lookup there's no license to judge.
+    let o = exfil_cfg(&j, &cfg, &["scan", tree]);
+    assert!(o.status.success(), "{}", err(&o));
+    let s = exfil_cfg(&j, &cfg, &["search", "rule=license-denied"]);
+    assert_eq!(finding_count(&out(&s)), 0, "{}", out(&s));
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = asked.clone();
+    std::thread::spawn(move || {
+        for req in server.incoming_requests() {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let resp = if req.url() == "/systems/cargo/packages/gpl-thing/versions/1.0.0" {
+                tiny_http::Response::from_string(r#"{"licenses":["GPL-3.0-only"]}"#)
+            } else {
+                tiny_http::Response::from_string("{}").with_status_code(404)
+            };
+            let _ = req.respond(resp);
+        }
+    });
+    let update = || {
+        Command::new(env!("CARGO_BIN_EXE_exfil"))
+            .args(["--store", j.store.to_str().unwrap(), "--config"])
+            .arg(&cfg)
+            .args(["dataset", "update", "licenses://deps.dev"])
+            .env("EXFIL_CATALOG_DIR", &j.catalog)
+            .env("EXFIL_DEPSDEV_URL", &base)
+            .output()
+            .expect("run exfil")
+    };
+    let o = update();
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(
+        out(&o).contains("looked up 1 package license(s) on deps.dev, found 1"),
+        "{}",
+        out(&o)
+    );
+
+    // The rescan reads the cache, no network.
+    let o = exfil_cfg(&j, &cfg, &["scan", tree]);
+    assert!(o.status.success(), "{}", err(&o));
+    let s = exfil_cfg(&j, &cfg, &["search", "rule=license-denied"]);
+    assert_eq!(finding_count(&out(&s)), 1, "{}", out(&s));
+
+    // Asked once only.
+    let o = update();
+    assert!(
+        out(&o).contains("looked up 0 package license(s)"),
+        "{}",
+        out(&o)
+    );
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_failed_dataset_update_exits_non_zero_and_names_from_source() {
     let j = Journey::new("update-unpublished");
     let o = exfil_published(
         &j,
@@ -1656,8 +1728,9 @@ fn dataset_update_names_from_source_when_published_fails() {
         "00",
         &["dataset", "update", "cisa://kev"],
     );
-    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
     assert!(err(&o).contains("--from-source"), "{}", err(&o));
+    assert!(err(&o).contains("1 of 1 update(s) failed"), "{}", err(&o));
 }
 
 #[test]

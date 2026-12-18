@@ -93,6 +93,26 @@ a `GPL-*` deny list, since you can take it under MIT. `AND` means both apply.
 A package with no recorded license isn't reported, since there's nothing to
 check. `exfil sbom` writes the same licenses into CycloneDX and SPDX.
 
+Cargo, Go, Python, Ruby, Maven and NuGet lockfiles don't record licenses.
+For those, look them up on [deps.dev](https://deps.dev):
+
+```sh
+exfil scan .                                  # records the packages it sees
+exfil dataset update licenses://deps.dev      # looks up the ones it hasn't
+exfil scan .                                  # checks them, offline
+```
+
+The update sends each package's name and version to deps.dev, and nothing
+else. Answers are kept in the catalog under `licenses/`, a package is only
+asked about once, and scans and `exfil sbom` read them without the network.
+To refresh with your other data, add it to the config:
+
+```toml
+[[update]]
+name = "licenses"
+ref = "licenses://deps.dev"
+```
+
 ## Published datasets (`[datasets]`)
 
 `exfil init` and `exfil dataset update` install exfil's published, signed

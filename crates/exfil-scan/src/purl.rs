@@ -161,4 +161,38 @@ mod tests {
             "pkg:apk/alpine/musl@1.2.4-r2"
         );
     }
+
+    #[test]
+    fn versions_keep_epoch_colons() {
+        assert_eq!(
+            os_package("deb", "debian", "curl", "1:7.88.1-10+deb12u5"),
+            "pkg:deb/debian/curl@1:7.88.1-10%2Bdeb12u5"
+        );
+        assert_eq!(
+            os_package("rpm", "redhat", "openssl", "1:3.0.7-27.el9"),
+            "pkg:rpm/redhat/openssl@3.0.7-27.el9?epoch=1"
+        );
+    }
+
+    #[test]
+    fn names_follow_each_ecosystems_rules() {
+        let p = |eco, name| library(eco, name, "1.0");
+        assert_eq!(
+            p(Ecosystem::PyPI, "Django_Rest"),
+            "pkg:pypi/django-rest@1.0"
+        );
+        assert_eq!(
+            p(Ecosystem::Maven, "org.apache:log4j-core"),
+            "pkg:maven/org.apache/log4j-core@1.0"
+        );
+        assert_eq!(
+            p(Ecosystem::Go, "github.com/a/b"),
+            "pkg:golang/github.com/a/b@1.0"
+        );
+        assert_eq!(
+            p(Ecosystem::Packagist, "Monolog/Monolog"),
+            "pkg:composer/monolog/monolog@1.0"
+        );
+        assert_eq!(library(Ecosystem::Npm, "left-pad", ""), "pkg:npm/left-pad");
+    }
 }

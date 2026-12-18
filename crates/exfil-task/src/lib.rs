@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{bail, Result};
-use exfil_core::{Match, Symbol, VirtualFile};
+use exfil_core::{Match, PackageRef, Symbol, VirtualFile};
 use serde::{Deserialize, Serialize};
 
 /// The kind of data an artifact carries. Tasks declare their input and output
@@ -25,6 +25,8 @@ pub enum ArtifactKind {
     Ast,
     /// Observables extracted from content (emails, domains, IPs, URLs, hashes).
     Indicators,
+    /// The packages a lockfile or OS package database lists.
+    Packages,
     /// Security findings (a terminal output; may have many producers).
     Matches,
 }
@@ -116,6 +118,8 @@ pub enum Artifact {
     Ast(Ast),
     /// Observables extracted from content.
     Indicators(Indicators),
+    /// Packages a lockfile or OS package database lists.
+    Packages(Vec<PackageRef>),
     /// Security findings.
     Matches(Vec<Match>),
 }
@@ -156,6 +160,7 @@ impl Artifact {
             Artifact::Files(_) => ArtifactKind::Files,
             Artifact::Ast(_) => ArtifactKind::Ast,
             Artifact::Indicators(_) => ArtifactKind::Indicators,
+            Artifact::Packages(_) => ArtifactKind::Packages,
             Artifact::Matches(_) => ArtifactKind::Matches,
         }
     }
@@ -244,6 +249,8 @@ pub struct FileArtifacts {
     pub ast: Option<Ast>,
     /// Observables extracted from this file, if an extractor produced any.
     pub indicators: Option<Indicators>,
+    /// The packages this file lists, when it's a lockfile or package database.
+    pub packages: Option<Vec<PackageRef>>,
     /// Tasks that failed on this file. Other tasks' results are kept.
     pub errors: Vec<anyhow::Error>,
     /// A container task left part of this file out, so its contents were
@@ -389,6 +396,11 @@ impl Pipeline {
                     // checkers.
                     out.indicators = Some(ind.clone());
                     available.insert(ArtifactKind::Indicators, Artifact::Indicators(ind));
+                }
+                Artifact::Packages(pkgs) => {
+                    // Persisted, and also an input for tasks that check packages.
+                    out.packages = Some(pkgs.clone());
+                    available.insert(ArtifactKind::Packages, Artifact::Packages(pkgs));
                 }
                 other => {
                     available.insert(other.kind(), other);

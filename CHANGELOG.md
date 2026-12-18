@@ -10,6 +10,11 @@ and this project adheres to
 
 ### Added
 
+- `exfil dataset update licenses://deps.dev` looks up licenses on deps.dev
+  for the packages scans recorded, so license checks and `exfil sbom` cover
+  Cargo, Go, Python, Ruby, Maven and NuGet lockfiles. Scans stay offline.
+- Scans record every package a lockfile or OS package database lists, not
+  only the vulnerable ones.
 - JSON report findings have a `category`, and findings about a package have
   `package` (name, version and purl) and `advisory` (id and fixed version),
   so you don't have to read them out of the snippet.
@@ -37,6 +42,11 @@ and this project adheres to
 
 ### Fixed
 
+- `exfil dataset update` exits with 1 when an update fails, instead of 0.
+- Lockfiles that ship inside installed packages (`node_modules/psl/yarn.lock`,
+  `npm/docs/package-lock.json`) are no longer read as the project's own. In a
+  Node.js image they made up most of the vulnerability findings, for packages
+  that weren't installed.
 - A Ctrl-C during a rendered crawl could still leave Chrome's temporary
   profile behind when a Chrome helper process outlived the browser and
   wrote to it. On Linux those helpers are now ended too, and the profile is

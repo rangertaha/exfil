@@ -11,6 +11,7 @@
 //! mpsc channel; the store writes are async.
 
 pub mod datasets;
+pub mod licenses;
 pub mod plan;
 pub mod run;
 pub mod sbom;
@@ -167,6 +168,8 @@ struct FileResult {
     ast: Option<exfil_task::Ast>,
     /// Observables extracted from the file (for `has_indicators`).
     indicators: Option<exfil_task::Indicators>,
+    /// The packages it lists, when it's a lockfile or package database.
+    packages: Option<Vec<exfil_core::PackageRef>>,
     /// `Some(container_hash)` when this file was expanded from an archive.
     contained_in: Option<String>,
     /// Whether this record replaces whatever an earlier scan stored for its
@@ -770,6 +773,7 @@ struct Pending {
     matches: Vec<exfil_core::Match>,
     ast: Option<(String, serde_json::Value)>,
     indicators: Option<serde_json::Value>,
+    packages: Option<serde_json::Value>,
     contained_in: Option<String>,
 }
 
@@ -787,6 +791,7 @@ async fn flush(p: &Persist<'_>, summary: &mut Summary) -> Result<()> {
             matches: &w.matches,
             ast: w.ast.as_ref().map(|(l, s)| (l.as_str(), s.clone())),
             indicators: w.indicators.clone(),
+            packages: w.packages.clone(),
             contained_in: w.contained_in.as_deref(),
             redacted: p.redacted,
             ruleset: p.ruleset,
@@ -853,6 +858,11 @@ async fn persist_file_result(
         .as_ref()
         .filter(|i| !i.is_empty())
         .map(|i| serde_json::to_value(i).unwrap_or_default());
+    let packages = fr
+        .packages
+        .as_ref()
+        .filter(|p| !p.is_empty())
+        .map(|p| serde_json::to_value(p).unwrap_or_default());
     // A file not fully examined is stored without its mtime, so the next
     // scan examines it again instead of treating it as unchanged.
     let mut meta = fr.meta.clone();
@@ -876,6 +886,7 @@ async fn persist_file_result(
             matches: fr.matches,
             ast,
             indicators,
+            packages,
             contained_in: fr.contained_in,
         });
         pending.len() >= WRITE_BATCH
@@ -1020,6 +1031,7 @@ pub async fn scan_remote(
             matches,
             ast: processed.ast,
             indicators: processed.indicators,
+            packages: processed.packages,
             contained_in: None,
             replaces_path: false,
         });
@@ -1163,6 +1175,7 @@ fn process_file(
         matches: processed.matches,
         ast: processed.ast,
         indicators: processed.indicators,
+        packages: processed.packages,
         contained_in: None,
         replaces_path: true,
     });
@@ -1203,6 +1216,7 @@ struct Processed {
     expanded: Vec<exfil_core::VirtualFile>,
     ast: Option<exfil_task::Ast>,
     indicators: Option<exfil_task::Indicators>,
+    packages: Option<Vec<exfil_core::PackageRef>>,
 }
 
 /// Run the pipeline over one file's bytes. Binary content (archives,
@@ -1232,6 +1246,7 @@ fn run_pipeline(path: &Path, content: Vec<u8>, pipeline: &Pipeline) -> Processed
             expanded: out.expanded,
             ast: out.ast,
             indicators: out.indicators,
+            packages: out.packages,
         },
         Err(_) => Processed {
             failed: true,
@@ -1313,6 +1328,7 @@ fn expand_into(
             matches: processed.matches,
             ast: processed.ast,
             indicators: processed.indicators,
+            packages: processed.packages,
             contained_in: Some(container_hash.to_string()),
             replaces_path: false,
         });

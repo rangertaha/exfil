@@ -791,13 +791,9 @@ mod tests {
         m.snippet = Snippet::verbatim(snippet);
         store
             .write_file(&exfil_store::FileWrite {
-                meta: &meta(hash, &path),
                 matches: &[m],
-                ast: None,
-                indicators: None,
-                contained_in: None,
                 redacted,
-                ruleset: "",
+                ..exfil_store::FileWrite::new(&meta(hash, &path))
             })
             .await
             .unwrap();

@@ -27,7 +27,7 @@ getrandom = "0.4"
 sha2 = "0.11"
 hex = "0.4"
 url = "2"
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "sync"] }
 
 [dev-dependencies]
 tokio = { workspace = true }

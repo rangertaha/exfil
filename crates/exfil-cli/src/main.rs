@@ -619,7 +619,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Config => cmd_config(cli.config.as_deref())?,
         Command::Sources => cmd_sources(),
         Command::Init { ubuntu, browser } => cmd_init(cfg, ubuntu, browser).await?,
-        Command::Dataset { action } => cmd_datasets(cfg, action).await?,
+        Command::Dataset { action } => cmd_datasets(&store_dir, cfg, action).await?,
         Command::Scan {
             target,
             ports,
@@ -1524,7 +1524,11 @@ async fn cmd_init(config: Option<&std::path::Path>, ubuntu: bool, browser: bool)
     Ok(())
 }
 
-async fn cmd_datasets(config: Option<&std::path::Path>, action: Option<DatasetCmd>) -> Result<()> {
+async fn cmd_datasets(
+    store_dir: &std::path::Path,
+    config: Option<&std::path::Path>,
+    action: Option<DatasetCmd>,
+) -> Result<()> {
     // Pruning touches only the layer cache; it needs no catalog.
     if let Some(DatasetCmd::Keygen { private_key_file }) = &action {
         return cmd_keygen(private_key_file);
@@ -1610,7 +1614,7 @@ async fn cmd_datasets(config: Option<&std::path::Path>, action: Option<DatasetCm
         DatasetCmd::Update {
             target,
             from_source,
-        } => cmd_datasets_update(config, &catalog, target, from_source).await?,
+        } => cmd_datasets_update(store_dir, config, &catalog, target, from_source).await?,
         DatasetCmd::Publish { out, date } => {
             let secret = std::env::var("EXFIL_SIGNING_KEY").unwrap_or_default();
             if secret.trim().is_empty() {
@@ -1643,13 +1647,6 @@ async fn cmd_datasets(config: Option<&std::path::Path>, action: Option<DatasetCm
     Ok(())
 }
 
-/// Re-fetch the configured `[[update]]` entries, or one target.
-///
-/// A target is matched against `[[update]]` entry names first and only then
-/// treated as a source reference.
-///
-/// A failed fetch is reported and the rest continue; the command still exits
-/// zero. A target that matches nothing is an error.
 /// What a snapshot holds, one line per dataset.
 fn print_snapshot(snap: &exfil_engine::snapshot::Snapshot) {
     println!(
@@ -1661,7 +1658,15 @@ fn print_snapshot(snap: &exfil_engine::snapshot::Snapshot) {
     }
 }
 
+/// Re-fetch the configured `[[update]]` entries, or one target.
+///
+/// A target is matched against `[[update]]` entry names first and only then
+/// treated as a source reference.
+///
+/// A failed fetch is reported and the rest continue, then the command fails
+/// if any did.
 async fn cmd_datasets_update(
+    store_dir: &std::path::Path,
     config: Option<&std::path::Path>,
     catalog: &exfil_store::Store,
     target: Option<String>,
@@ -1691,7 +1696,33 @@ async fn cmd_datasets_update(
     }
 
     let registry = exfil_source::Registry::new();
+    let total = entries.len();
+    let mut failed = 0;
     for (name, reference) in entries {
+        // Licenses for the packages earlier scans recorded, from deps.dev.
+        if reference == exfil_engine::licenses::REFERENCE {
+            let store = open_findings(store_dir, config).await?;
+            match exfil_engine::licenses::update(&store, &exfil_config::catalog_dir()?).await {
+                Ok(l) => {
+                    println!(
+                        "looked up {} package license(s) on deps.dev, found {}",
+                        l.asked, l.found
+                    );
+                    if l.failed > 0 {
+                        failed += 1;
+                        eprintln!(
+                            "{} license lookup(s) failed; they're tried again next time",
+                            l.failed
+                        );
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("failed to update {reference}: {e:#}");
+                }
+            }
+            continue;
+        }
         // OSV, CWE, KEV and EPSS: files and tables exfil builds itself, from
         // the published copies or (`--from-source`) their upstreams.
         if exfil_engine::datasets::is_builtin_dataset(&reference) {
@@ -1701,6 +1732,7 @@ async fn cmd_datasets_update(
                 if outcome.ok {
                     println!("{}", outcome.line);
                 } else {
+                    failed += 1;
                     eprintln!("{}", outcome.line);
                 }
             }
@@ -1732,8 +1764,15 @@ async fn cmd_datasets_update(
                 let n = catalog.upsert_dataset(&dataset).await?;
                 println!("updated {:?} ({} rules) from {reference}", dataset.name, n);
             }
-            Err(e) => eprintln!("failed to update {reference}: {e:#}"),
+            Err(e) => {
+                failed += 1;
+                eprintln!("failed to update {reference}: {e:#}");
+            }
         }
+    }
+    // A failed download mustn't look like success to a script or CI job.
+    if failed > 0 {
+        anyhow::bail!("{failed} of {total} update(s) failed");
     }
     Ok(())
 }
@@ -2279,7 +2318,7 @@ async fn cmd_watch(
         if update {
             let catalog = open_catalog(config).await?;
             // A failed update still leaves the old data, so keep scanning.
-            if let Err(e) = cmd_datasets_update(config, &catalog, None, false).await {
+            if let Err(e) = cmd_datasets_update(store_dir, config, &catalog, None, false).await {
                 eprintln!("update failed: {e:#}");
             }
         }
@@ -2404,7 +2443,7 @@ async fn cmd_sbom(
                 }
             }
             (
-                exfil_engine::sbom::components(&files),
+                exfil_engine::sbom::components(&files, &exfil_engine::setup::license_cache()),
                 fs.root().to_string(),
             )
         }
@@ -2556,6 +2595,7 @@ mod tests {
                     matches: &[hit(path)],
                     ast: None,
                     indicators: None,
+                    packages: None,
                     contained_in: None,
                     redacted: true,
                     ruleset: "",

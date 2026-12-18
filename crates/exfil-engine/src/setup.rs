@@ -6,6 +6,7 @@
 //! A config of `None` means the default user config, not no config.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Result;
 use exfil_store::Store;
@@ -97,10 +98,18 @@ pub async fn build_pipeline(
     let licenses = license_policy(config);
     if !licenses.is_empty() {
         pipeline = pipeline.with_task(Box::new(exfil_scan::ScanTask(
-            exfil_scan::license::LicenseScanner::new(licenses),
+            exfil_scan::license::LicenseScanner::new(licenses, Arc::new(license_cache())),
         )))?;
     }
     Ok(BuiltPipeline { pipeline, skipped })
+}
+
+/// Licenses looked up for packages whose lockfile records none. Empty until
+/// `exfil dataset update licenses://deps.dev` has run.
+pub fn license_cache() -> exfil_scan::license::Cache {
+    exfil_config::catalog_dir()
+        .map(|dir| exfil_scan::license::Cache::load(&dir))
+        .unwrap_or_default()
 }
 
 /// `[plugins.license] allow` and `deny` from config.
@@ -618,6 +627,13 @@ async fn fingerprint_entries(config: Option<&Path>, ignore_unfixed: bool) -> Vec
             licenses.allow.join(","),
             licenses.deny.join(",")
         ));
+        // Licenses looked up since the last scan change what an unchanged
+        // lockfile's findings should be.
+        if let Ok(dir) = exfil_config::catalog_dir() {
+            if let Ok(bytes) = std::fs::read(dir.join(exfil_scan::license::Cache::FILE)) {
+                entries.push(format!("license-cache:{}", blake3::hash(&bytes).to_hex()));
+            }
+        }
     }
     entries.push(format!(
         "vuln:ignore-unfixed={}",

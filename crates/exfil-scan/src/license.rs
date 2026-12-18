@@ -5,15 +5,18 @@
 //! Alpine's `lib/apk/db/installed`, `rpmdb.sqlite`, and Debian's
 //! machine-readable `usr/share/doc/<pkg>/copyright`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Result;
 use exfil_core::{Match, PackageRef, Severity, Snippet};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::vuln::os::{self, DbKind};
 use crate::vuln::Ecosystem;
-use crate::{purl, Scanner};
+use crate::{inventory, purl, Scanner};
 
 /// A license the policy denies.
 pub const RULE_DENIED: &str = "license-denied";
@@ -331,15 +334,97 @@ fn glob(pattern: &str, id: &str) -> bool {
     true
 }
 
+/// Licenses looked up for packages whose lockfile doesn't record one, by
+/// purl. `exfil dataset update licenses://deps.dev` fills it, and scans and
+/// the SBOM read it offline.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Cache {
+    /// purl to its license, or None when the source had none for it, so it
+    /// isn't asked again.
+    by_purl: BTreeMap<String, Option<String>>,
+}
+
+impl Cache {
+    /// Where the cache lives in the catalog directory.
+    pub const FILE: &'static str = "licenses/deps.dev.json";
+
+    /// The cache in `catalog_dir`, or an empty one when there's none yet.
+    pub fn load(catalog_dir: &Path) -> Self {
+        std::fs::read(catalog_dir.join(Self::FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// Write the cache to `catalog_dir`, replacing the old one whole.
+    pub fn save(&self, catalog_dir: &Path) -> Result<()> {
+        let path = catalog_dir.join(Self::FILE);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(self)?)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    /// The license looked up for `purl`.
+    pub fn get(&self, purl: &str) -> Option<&str> {
+        self.by_purl.get(purl)?.as_deref()
+    }
+
+    /// Whether `purl` was looked up already, found or not.
+    pub fn has(&self, purl: &str) -> bool {
+        self.by_purl.contains_key(purl)
+    }
+
+    /// Record what the lookup for `purl` found.
+    pub fn insert(&mut self, purl: String, license: Option<String>) {
+        self.by_purl.insert(purl, license);
+    }
+
+    /// How many packages have a license.
+    pub fn found(&self) -> usize {
+        self.by_purl.values().filter(|l| l.is_some()).count()
+    }
+}
+
 /// Reports packages whose license the policy rejects.
 pub struct LicenseScanner {
     policy: Policy,
+    cache: Arc<Cache>,
 }
 
 impl LicenseScanner {
-    /// A scanner enforcing `policy`.
-    pub fn new(policy: Policy) -> Self {
-        Self { policy }
+    /// A scanner enforcing `policy`, using `cache` for packages whose
+    /// lockfile records no license.
+    pub fn new(policy: Policy, cache: Arc<Cache>) -> Self {
+        Self { policy, cache }
+    }
+
+    /// The licensed packages in a file: from the lockfile or package
+    /// database itself, else from the cache, else from a Debian `copyright`
+    /// file.
+    fn licensed(&self, path: &str, content: &[u8]) -> Vec<Licensed> {
+        if !inventory::applies(path) {
+            return read(path, content);
+        }
+        inventory::read(path, content, None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|l| {
+                let license = l
+                    .license
+                    .or_else(|| self.cache.get(&l.package.purl).map(str::to_string))?;
+                Some(Licensed {
+                    name: l.package.name,
+                    version: l.package.version,
+                    license,
+                    line: l.line,
+                    purl: l.package.purl,
+                })
+            })
+            .collect()
     }
 }
 
@@ -349,7 +434,8 @@ impl Scanner for LicenseScanner {
     }
 
     fn applies(&self, path: &Path) -> bool {
-        applies(&path.to_string_lossy())
+        let path = path.to_string_lossy();
+        applies(&path) || inventory::applies(&path)
     }
 
     /// rpmdb.sqlite is binary.
@@ -359,7 +445,8 @@ impl Scanner for LicenseScanner {
 
     fn scan(&self, path: &Path, content: &[u8]) -> Result<Vec<Match>> {
         let shown = path.to_string_lossy().into_owned();
-        Ok(read(&shown, content)
+        Ok(self
+            .licensed(&shown, content)
             .into_iter()
             .filter_map(|p| {
                 let (rule, why) = self.policy.check(&p.license)?;
@@ -477,7 +564,7 @@ mod tests {
     #[test]
     fn apk_records_licenses() {
         let db = "P:busybox\nV:1.36.1-r15\nL:GPL-2.0-only\n\nP:musl\nV:1.2.4-r2\nL:MIT\n";
-        let s = LicenseScanner::new(policy(&[], &["GPL-*"]));
+        let s = LicenseScanner::new(policy(&[], &["GPL-*"]), Default::default());
         let m = s
             .scan(Path::new("lib/apk/db/installed"), db.as_bytes())
             .unwrap();

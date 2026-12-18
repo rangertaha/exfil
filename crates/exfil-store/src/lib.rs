@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use exfil_core::{CweEntry, Dataset, FileMeta, Match, Rule};
+use exfil_core::{CweEntry, Dataset, FileMeta, Match, PackageRef, Rule};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, EntityTrait,
@@ -124,11 +124,21 @@ fn sqlite_endpoint(path: &Path) -> String {
     format!("sqlite://{}", absolute(path).display())
 }
 
+/// Records a file carries, one of each, keyed by the file's hash: the edge
+/// from the file and the record's kind. A rescan replaces them, and gc
+/// sweeps them with their file.
+const ATTACHED: &[(&str, &str)] = &[
+    ("has_ast", "ast"),
+    ("has_indicators", "indicators"),
+    ("has_packages", "packages"),
+];
+
 /// Node kinds that export and browsing list.
 const RECORD_TABLES: &[&str] = &[
     "file",
     "ast",
     "indicators",
+    "packages",
     "source",
     "dataset",
     "rule",
@@ -336,6 +346,9 @@ pub struct FileWrite<'a> {
     /// Its extracted indicators, when there are any. None removes any stored
     /// before.
     pub indicators: Option<serde_json::Value>,
+    /// The packages it lists, when it's a lockfile or package database. None
+    /// removes any stored before.
+    pub packages: Option<serde_json::Value>,
     /// The record id of the archive it was expanded from.
     pub contained_in: Option<&'a str>,
     /// Whether snippets were redacted. Saved on each finding so MCP can hide
@@ -344,6 +357,24 @@ pub struct FileWrite<'a> {
     /// Fingerprint of the ruleset used, so a scan with different rules rereads
     /// the file. Empty if unknown.
     pub ruleset: &'a str,
+}
+
+impl<'a> FileWrite<'a> {
+    /// A write of `meta` with nothing attached: no findings, AST, indicators
+    /// or packages, not inside an archive, redacted, and no ruleset. Set the
+    /// fields that differ.
+    pub fn new(meta: &'a FileMeta) -> Self {
+        Self {
+            meta,
+            matches: &[],
+            ast: None,
+            indicators: None,
+            packages: None,
+            contained_in: None,
+            redacted: true,
+            ruleset: "",
+        }
+    }
 }
 
 /// One finding as stored: its record id, whether its snippet was redacted,
@@ -860,6 +891,21 @@ impl Store {
         Ok(())
     }
 
+    /// Every package scans recorded, one per purl, sorted by it.
+    pub async fn packages(&self) -> Result<Vec<PackageRef>> {
+        let mut by_purl = std::collections::BTreeMap::new();
+        for data in self
+            .sql_strings("SELECT data FROM record WHERE tb = 'packages'", &[])
+            .await?
+        {
+            let listed: Vec<PackageRef> = serde_json::from_str(&data).context("decode packages")?;
+            for p in listed {
+                by_purl.entry(p.purl.clone()).or_insert(p);
+            }
+        }
+        Ok(by_purl.into_values().collect())
+    }
+
     /// Add one finding to a file.
     pub async fn add_finding(&self, m: &Match, file_hash: &str) -> Result<()> {
         let tx = self.db.begin().await.context("begin")?;
@@ -918,6 +964,14 @@ impl Store {
                     }
                     None => {
                         del(&tx, "indicators", hash).await?;
+                    }
+                }
+                match &w.packages {
+                    Some(pkgs) => {
+                        attach(&tx, "has_packages", "packages", hash, to_json(pkgs)?).await?;
+                    }
+                    None => {
+                        del(&tx, "packages", hash).await?;
                     }
                 }
                 if let Some(container) = w.contained_in {
@@ -1076,12 +1130,14 @@ impl Store {
             vec![latest.into()],
         )
         .await?;
-        for sql in [
+        let attached_rels = ATTACHED
+            .iter()
+            .map(|(rel, _)| format!("'{rel}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut sweep = vec![
             format!("DELETE FROM edge WHERE rel = 'in_file' AND dst NOT IN {LIVE}"),
-            format!(
-                "DELETE FROM edge WHERE rel IN ('has_ast', 'has_indicators') \
-                 AND src NOT IN {LIVE}"
-            ),
+            format!("DELETE FROM edge WHERE rel IN ({attached_rels}) AND src NOT IN {LIVE}"),
             format!(
                 "DELETE FROM edge WHERE rel = 'contained_in' \
                  AND (src NOT IN {LIVE} OR dst NOT IN {LIVE})"
@@ -1092,15 +1148,17 @@ impl Store {
             "DELETE FROM record WHERE tb = 'event' AND NOT EXISTS \
              (SELECT 1 FROM edge WHERE rel = 'has_event' AND dst = 'event:' || record.key)"
                 .to_string(),
-            "DELETE FROM record WHERE tb = 'ast' AND NOT EXISTS \
-             (SELECT 1 FROM edge WHERE rel = 'has_ast' AND dst = 'ast:' || record.key)"
-                .to_string(),
-            "DELETE FROM record WHERE tb = 'indicators' AND NOT EXISTS \
-             (SELECT 1 FROM edge WHERE rel = 'has_indicators' \
-              AND dst = 'indicators:' || record.key)"
-                .to_string(),
-            format!("DELETE FROM record WHERE tb = 'file' AND 'file:' || key NOT IN {LIVE}"),
-        ] {
+        ];
+        for (rel, tb) in ATTACHED {
+            sweep.push(format!(
+                "DELETE FROM record WHERE tb = '{tb}' AND NOT EXISTS \
+                 (SELECT 1 FROM edge WHERE rel = '{rel}' AND dst = '{tb}:' || record.key)"
+            ));
+        }
+        sweep.push(format!(
+            "DELETE FROM record WHERE tb = 'file' AND 'file:' || key NOT IN {LIVE}"
+        ));
+        for sql in sweep {
             exec(&tx, &sql, vec![]).await.context("gc sweep")?;
         }
         tx.commit().await.context("commit gc")?;
@@ -1822,6 +1880,10 @@ pub fn node_label(kind: &str, data: &serde_json::Value) -> Option<String> {
         "file" => s("path").map(String::from),
         "rule" => s("name").map(String::from),
         "ast" => Some(format!("{} ast", s("lang").unwrap_or("?"))),
+        "packages" => Some(format!(
+            "packages ({})",
+            data.as_array().map_or(0, |a| a.len())
+        )),
         "indicators" => {
             let count = |k: &str| {
                 data.get(k)
@@ -2108,8 +2170,8 @@ mod tests {
             .await
             .unwrap();
         let ind = serde_json::json!({"urls": ["http://x"]});
+        let meta = sample_meta("inner", "a.zip!x.py");
         let w = FileWrite {
-            meta: &sample_meta("inner", "a.zip!x.py"),
             matches: &[
                 sample_match("a", "a.zip!x.py"),
                 sample_match("b", "a.zip!x.py"),
@@ -2117,8 +2179,7 @@ mod tests {
             ast: Some(("py", serde_json::json!([{"name": "f"}]))),
             indicators: Some(ind.clone()),
             contained_in: Some("outer"),
-            redacted: true,
-            ruleset: "",
+            ..FileWrite::new(&meta)
         };
         store.write_file(&w).await.unwrap();
         // Rewriting replaces rather than adds.
@@ -2141,7 +2202,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_rewrite_without_an_ast_or_indicators_drops_the_old_ones() {
+    async fn a_rewrite_without_attached_records_drops_the_old_ones() {
         let (store, dir) = filled_store("write-file-stale", 0, 0).await;
         let meta = sample_meta("h", "x.py");
         let mut w = FileWrite {
@@ -2149,15 +2210,20 @@ mod tests {
             matches: &[],
             ast: Some(("py", serde_json::json!([{"name": "f"}]))),
             indicators: Some(serde_json::json!({"urls": ["http://x"]})),
+            packages: Some(
+                serde_json::json!([{"name": "a", "version": "1", "purl": "pkg:npm/a@1"}]),
+            ),
             contained_in: None,
             redacted: true,
             ruleset: "",
         };
         store.write_file(&w).await.unwrap();
+        assert_eq!(store.packages().await.unwrap().len(), 1);
         w.ast = None;
         w.indicators = None;
+        w.packages = None;
         store.write_file(&w).await.unwrap();
-        for tb in ["ast", "indicators"] {
+        for (_, tb) in ATTACHED {
             let n = store
                 .sql_count("SELECT count(*) FROM record WHERE tb = ?", &[tb])
                 .await
@@ -2166,7 +2232,7 @@ mod tests {
         }
         let edges = store
             .sql_count(
-                "SELECT count(*) FROM edge WHERE rel IN ('has_ast', 'has_indicators')",
+                "SELECT count(*) FROM edge WHERE rel IN ('has_ast', 'has_indicators', 'has_packages')",
                 &[],
             )
             .await
@@ -2177,13 +2243,9 @@ mod tests {
 
     fn write(meta: &FileMeta, matches: &[Match], redacted: bool) -> FileWrite<'static> {
         FileWrite {
-            meta: Box::leak(Box::new(meta.clone())),
             matches: Box::leak(matches.to_vec().into_boxed_slice()),
-            ast: None,
-            indicators: None,
-            contained_in: None,
             redacted,
-            ruleset: "",
+            ..FileWrite::new(Box::leak(Box::new(meta.clone())))
         }
     }
 
@@ -2265,13 +2327,8 @@ mod tests {
         for m in &metas {
             store
                 .write_file(&FileWrite {
-                    meta: m,
-                    matches: &[],
-                    ast: None,
                     indicators: Some(ind.clone()),
-                    contained_in: None,
-                    redacted: true,
-                    ruleset: "",
+                    ..FileWrite::new(m)
                 })
                 .await
                 .unwrap();

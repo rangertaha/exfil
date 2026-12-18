@@ -31,6 +31,7 @@ pub mod dns;
 pub mod exif;
 pub mod expand;
 pub mod indicator;
+pub mod inventory;
 pub mod ioc;
 pub mod iso;
 pub mod leak;
@@ -143,6 +144,8 @@ pub fn default_pipeline() -> Result<Pipeline> {
         // Extract observables (emails, domains, IPs, URLs, hashes) for the graph
         // and for the checker plugins that consume them.
         Box::new(IndicatorExtractor),
+        // List each lockfile's and package database's packages for the store.
+        Box::new(inventory::InventoryTask),
         Box::new(DomainTyposquatScanner::default()),
         // The scheduler puts the extractor (Bytes -> Ast) before both
         // Ast -> Matches consumers.
@@ -191,6 +194,7 @@ pub fn pipeline_with_rules(
         Box::new(ScanTask(rego)),
         Box::new(ScanTask(LogScanner::new())),
         Box::new(IndicatorExtractor),
+        Box::new(inventory::InventoryTask),
         Box::new(DomainTyposquatScanner::default()),
         Box::new(netioc),
         Box::new(leak),

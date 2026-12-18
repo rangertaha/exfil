@@ -870,8 +870,9 @@ fn datasets_update_reads_the_configured_entries() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).contains("updated"), "{}", stdout(&out));
 
-    // A reference that resolves to nothing is reported, and the command still
-    // exits zero: one dead feed must not fail the whole update.
+    // A reference that resolves to nothing is reported and the command exits
+    // 1, but only after every other entry has been updated: one dead feed
+    // doesn't stop the rest.
     let out = exfil_catalog(
         &sb.store,
         &catalog,
@@ -883,7 +884,7 @@ fn datasets_update_reads_the_configured_entries() {
             "builtin://no-such-set",
         ],
     );
-    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert!(
         stderr(&out).contains("failed to update"),
         "{}",

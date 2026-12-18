@@ -297,8 +297,30 @@ pub(crate) static LOCKFILES: &[Kind] = &[
     },
 ];
 
+/// Directories that hold installed packages. A lockfile or manifest inside
+/// one came with a package (`node_modules/psl/yarn.lock`) and describes how
+/// its authors built it, not what's installed, so it isn't read as one.
+const INSTALLED: &[&str] = &[
+    "node_modules",
+    "bower_components",
+    "jspm_packages",
+    "site-packages",
+    "dist-packages",
+];
+
+/// Whether `path` is inside an installed package. Archive and image entries
+/// (`image.tar!usr/lib/node_modules/…`) count too.
+fn installed(path: &Path) -> bool {
+    path.to_string_lossy()
+        .split(['/', '\\', '!'])
+        .any(|part| INSTALLED.contains(&part))
+}
+
 /// The lockfile format `path` is, by its file name.
 pub(crate) fn kind_for(path: &Path) -> Option<&'static Kind> {
+    if installed(path) {
+        return None;
+    }
     let name = file_name(path);
     LOCKFILES.iter().find(|k| (k.matches)(name))
 }
@@ -466,6 +488,21 @@ mod tests {
         assert_eq!(
             (k.fix)("golang.org/x/net", "v0.17.0"),
             "go get golang.org/x/net@v0.17.0"
+        );
+    }
+    #[test]
+    fn lockfiles_that_came_with_an_installed_package_are_not_read() {
+        for path in [
+            "usr/local/lib/node_modules/npm/docs/package-lock.json",
+            "app/node_modules/psl/yarn.lock",
+            "image.tar!usr/lib/python3/dist-packages/x/requirements.txt",
+            "C:\\app\\node_modules\\a\\package-lock.json",
+        ] {
+            assert_eq!(detect(Path::new(path)), None, "{path}");
+        }
+        assert_eq!(
+            detect(Path::new("app/package-lock.json")),
+            Some(Ecosystem::Npm)
         );
     }
 }

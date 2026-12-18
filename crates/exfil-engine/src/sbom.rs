@@ -4,13 +4,13 @@
 //! the vulnerability scanner uses, so the SBOM lists exactly what exfil
 //! checks. Nothing is downloaded.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use exfil_scan::purl;
+use exfil_scan::vuln::lockfile;
 use exfil_scan::vuln::os::{self, DbKind};
-use exfil_scan::vuln::{lockfile, Ecosystem};
+use exfil_scan::{inventory, license, purl};
 
 /// The SBOM formats [`render`] writes.
 pub const FORMATS: [&str; 2] = ["cyclonedx", "spdx"];
@@ -63,7 +63,7 @@ pub fn collect(root: &Path) -> Result<Vec<Component>> {
             Err(_) => eprintln!("skipped {rel}: unreadable"),
         }
     }
-    Ok(components(&files))
+    Ok(components(&files, &crate::setup::license_cache()))
 }
 
 /// Whether [`components`] reads the file at `rel` (relative, `/`
@@ -82,45 +82,45 @@ pub const MAX_FILE: u64 = MAX_MANIFEST_BYTES;
 
 /// The packages in `files` (relative path to contents, as [`wants`] picks
 /// them), one per package URL, sorted by it.
-pub fn components(files: &BTreeMap<String, Vec<u8>>) -> Vec<Component> {
+pub fn components(files: &BTreeMap<String, Vec<u8>>, cache: &license::Cache) -> Vec<Component> {
     let mut found: BTreeMap<String, Component> = BTreeMap::new();
     let distro = ["etc/os-release", "usr/lib/os-release"]
         .iter()
         .find_map(|p| files.get(*p))
         .and_then(|b| distro_named(&String::from_utf8_lossy(b)));
     for (rel, bytes) in files {
-        let mut add = |c: Component| {
-            found.entry(c.purl.clone()).or_insert(c);
+        if !inventory::applies(rel) {
+            continue;
+        }
+        let listed = match inventory::read(rel, bytes, distro.as_deref()) {
+            Ok(listed) => listed,
+            Err(e) => {
+                eprintln!("skipped {rel}: {e:#}");
+                continue;
+            }
         };
-        if let Some(eco) = lockfile::detect(Path::new(rel)) {
-            let text = String::from_utf8_lossy(bytes);
-            let licenses: HashMap<(String, String), String> = exfil_scan::license::read(rel, bytes)
-                .into_iter()
-                .map(|l| ((l.name, l.version), l.license))
-                .collect();
-            match lockfile::parse(eco, Path::new(rel), &text) {
-                Ok(parsed) => {
-                    for p in parsed.packages {
-                        let mut c = library(eco, &p.name, &p.version, rel);
-                        c.license = licenses.get(&(p.name, p.version)).cloned();
-                        add(c);
-                    }
+        let db = os::db_kind(rel);
+        for l in listed {
+            let pkg = l.package;
+            let license = l
+                .license
+                .or_else(|| db.and_then(|k| debian_license(files, rel, k, &pkg.name)))
+                .or_else(|| cache.get(&pkg.purl).map(str::to_string));
+            // Maven names are `group:artifact`; the formats keep the group apart.
+            let (group, name) = match pkg.name.split_once(':') {
+                Some((g, a)) if pkg.purl.starts_with("pkg:maven/") => {
+                    (Some(g.to_string()), a.to_string())
                 }
-                Err(e) => eprintln!("skipped {rel}: {e:#}"),
-            }
-        } else if let Some(kind) = os::db_kind(rel) {
-            match os::parse(kind, bytes) {
-                Ok(pkgs) => {
-                    for p in pkgs {
-                        let mut c = os_package(kind, &distro, &p.name, &p.version, rel);
-                        c.license = p
-                            .license
-                            .or_else(|| debian_license(files, rel, kind, &p.name));
-                        add(c);
-                    }
-                }
-                Err(e) => eprintln!("skipped {rel}: {e:#}"),
-            }
+                _ => (None, pkg.name.clone()),
+            };
+            found.entry(pkg.purl.clone()).or_insert(Component {
+                purl: pkg.purl,
+                name,
+                group,
+                version: pkg.version,
+                path: rel.clone(),
+                license,
+            });
         }
     }
     found.into_values().collect()
@@ -316,46 +316,6 @@ fn stamp(name: &str, components: &[Component]) -> (String, String) {
     (exfil_source::published::rfc3339(now.as_secs()), id)
 }
 
-/// A registry package as a component.
-fn library(eco: Ecosystem, name: &str, version: &str, path: &str) -> Component {
-    let (group, short) = match eco {
-        Ecosystem::Maven => match name.split_once(':') {
-            Some((g, a)) => (Some(g.to_string()), a.to_string()),
-            None => (None, name.to_string()),
-        },
-        _ => (None, name.to_string()),
-    };
-    Component {
-        purl: purl::library(eco, name, version),
-        name: short,
-        group,
-        version: version.to_string(),
-        path: path.to_string(),
-        license: None,
-    }
-}
-
-/// An installed OS package as a component.
-fn os_package(
-    kind: DbKind,
-    distro: &Option<String>,
-    name: &str,
-    version: &str,
-    path: &str,
-) -> Component {
-    let ty = purl::db_type(kind);
-    let ns = distro.as_deref().unwrap_or(purl::default_distro(ty));
-    let purl = purl::os_package(ty, ns, name, version);
-    Component {
-        purl,
-        name: name.to_string(),
-        group: None,
-        version: version.to_string(),
-        path: path.to_string(),
-        license: None,
-    }
-}
-
 /// The purl namespace for the tree's distribution, from its `os-release`.
 fn distro_named(os_release: &str) -> Option<String> {
     let release = os::release::detect(os_release).ok()?;
@@ -512,35 +472,5 @@ mod tests {
             "pkg:deb/debian/curl@7.88.1-10"
         );
         assert!(render("xml", "app", &c).is_err());
-    }
-
-    #[test]
-    fn purl_versions_keep_epoch_colons() {
-        let c = os_package(DbKind::Dpkg, &None, "curl", "1:7.88.1-10+deb12u5", "x");
-        assert_eq!(c.purl, "pkg:deb/debian/curl@1:7.88.1-10%2Bdeb12u5");
-        let r = os_package(DbKind::RpmSqlite, &None, "openssl", "1:3.0.7-27.el9", "x");
-        assert_eq!(r.purl, "pkg:rpm/redhat/openssl@3.0.7-27.el9?epoch=1");
-        assert_eq!(r.version, "1:3.0.7-27.el9");
-    }
-
-    #[test]
-    fn purls_follow_each_ecosystems_rules() {
-        let p = |eco, name| library(eco, name, "1.0", "x").purl;
-        assert_eq!(
-            p(Ecosystem::PyPI, "Django_Rest"),
-            "pkg:pypi/django-rest@1.0"
-        );
-        assert_eq!(
-            p(Ecosystem::Maven, "org.apache:log4j-core"),
-            "pkg:maven/org.apache/log4j-core@1.0"
-        );
-        assert_eq!(
-            p(Ecosystem::Go, "github.com/a/b"),
-            "pkg:golang/github.com/a/b@1.0"
-        );
-        assert_eq!(
-            p(Ecosystem::Packagist, "Monolog/Monolog"),
-            "pkg:composer/monolog/monolog@1.0"
-        );
     }
 }

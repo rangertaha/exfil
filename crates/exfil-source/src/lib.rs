@@ -6,6 +6,7 @@
 //! }`), the format `datasets/*.json` and gitleaks exports use. The registry
 //! tries each source's [`handles`](Source::handles) in order; first match wins.
 
+pub mod depsdev;
 pub mod exploit;
 pub mod feed;
 pub mod http;
