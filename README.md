@@ -1,6 +1,9 @@
 # Exfil
 
-[![CI](https://github.com/Rangertaha/exfil/actions/workflows/ci.yml/badge.svg)](https://github.com/Rangertaha/exfil/actions/workflows/ci.yml)
+[![Release](https://github.com/rangertaha/exfil/actions/workflows/release.yml/badge.svg)](https://github.com/rangertaha/exfil/actions/workflows/release.yml)
+[![Latest release](https://img.shields.io/github/v/release/rangertaha/exfil?sort=semver)](https://github.com/rangertaha/exfil/releases/latest)
+[![crates.io](https://img.shields.io/crates/v/exfil-cli)](https://crates.io/crates/exfil-cli)
+[![Docs](https://img.shields.io/badge/docs-rangertaha.github.io%2Fexfil-blue)](https://rangertaha.github.io/exfil/)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 Exfil (EXamine Files, Infrastructure & Libraries) is an offline static analysis
