@@ -14,6 +14,7 @@
 - [What exfil Analyzes](guide/surfaces.md)
 - [Rules](guide/rules.md)
 - [Features](guide/features.md)
+- [Compared to Other Tools](guide/comparison.md)
 
 # Architecture
 

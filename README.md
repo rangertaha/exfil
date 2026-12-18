@@ -32,6 +32,8 @@ It scans:
 
 Docs: https://rangertaha.github.io/exfil/
 
+How it compares to Trivy, Snyk and others: [docs/src/guide/comparison.md](docs/src/guide/comparison.md)
+
 ## Requirements
 
 * [Rust](https://www.rust-lang.org/tools/install) to build from source
