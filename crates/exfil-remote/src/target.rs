@@ -49,6 +49,8 @@ pub enum Target {
     Search(crate::search::Cluster),
     /// A cloud storage bucket, read anonymously (`s3://`, `gs://`, `az://`).
     Bucket(crate::cloud::Bucket),
+    /// An FTP server (`ftp://`), anonymous unless the URL has a login.
+    Ftp(crate::ftp::Server),
     /// A git repository, every commit on every ref (`git+https://`,
     /// `git+ssh://`, `git+file://`).
     Git(crate::git::Repo),
@@ -169,6 +171,7 @@ impl Target {
             | Target::Package(_)
             | Target::Bucket(_)
             | Target::Search(_)
+            | Target::Ftp(_)
             | Target::Git(_) => Mode::Active,
         }
     }
@@ -183,7 +186,11 @@ impl Target {
         // exposure, so it's a probe, not a download.
         matches!(
             self,
-            Target::Tcp(_) | Target::Web { .. } | Target::Bucket(_) | Target::Search(_)
+            Target::Tcp(_)
+                | Target::Web { .. }
+                | Target::Bucket(_)
+                | Target::Search(_)
+                | Target::Ftp(_)
         )
     }
 
@@ -245,6 +252,7 @@ impl Target {
             | Target::SavedImage { .. }
             | Target::Package(_)
             | Target::Bucket(_)
+            | Target::Ftp(_)
             | Target::Git(_) => "file(s)",
             Target::Search(_) => "document(s)",
         }
@@ -320,6 +328,9 @@ pub fn parse(spec: Option<&str>, opts: &Options) -> Result<Target> {
     }
     if let Some(bucket) = crate::cloud::Bucket::parse(spec) {
         return Ok(Target::Bucket(bucket?));
+    }
+    if let Some(server) = crate::ftp::Server::parse(spec) {
+        return Ok(Target::Ftp(server?));
     }
     if let Some(repo) = crate::git::Repo::parse(spec) {
         return Ok(Target::Git(repo?));
@@ -619,6 +630,17 @@ pub async fn run(
             scope = Some(fs.root().to_string());
             summary
         }
+        Target::Ftp(server) => {
+            let fs = Box::pin(crate::ftp::FtpFs::open(server)).await?;
+            let summary = timed(
+                &mut scanning,
+                exfil_engine::scan_remote(&fs, "", pipeline, store, events),
+            )
+            .await?;
+            notes.push(fs.summary_line());
+            scope = Some(fs.root().to_string());
+            summary
+        }
         Target::Bucket(bucket) => {
             let fs = crate::cloud::BucketFs::open(bucket).await?;
             let summary = timed(
@@ -822,6 +844,13 @@ mod tests {
         assert!(matches!(b, Target::Bucket(_)));
         assert!(b.check_allowed("s3://logs", None).is_err());
         assert!(b.check_allowed("s3://logs", Some(Mode::Active)).is_ok());
+    }
+
+    #[test]
+    fn ftp_needs_the_active_flag() {
+        let t = parse(Some("ftp://files.example/pub"), &Options::default()).unwrap();
+        assert!(matches!(t, Target::Ftp(_)));
+        assert!(t.check_allowed("ftp://files.example/pub", None).is_err());
     }
 
     #[test]

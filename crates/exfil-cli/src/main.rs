@@ -1347,7 +1347,7 @@ fn summary_line(outcome: &target::Outcome) -> String {
             "scanned {} document(s): {} matches, {} unreadable ({mode})",
             s.files, s.matches, s.errors
         ),
-        Target::Package(_) | Target::Git(_) | Target::Bucket(_) => format!(
+        Target::Package(_) | Target::Git(_) | Target::Bucket(_) | Target::Ftp(_) => format!(
             "scanned {} file(s): {} matches, {} unreadable ({mode})",
             s.files, s.matches, s.errors
         ),

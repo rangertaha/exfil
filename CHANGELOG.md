@@ -139,6 +139,8 @@ and this project adheres to
   public bucket's objects (anonymously, so it shows what the world sees),
   and `es+http://HOST` / `es+https://HOST` read an Elasticsearch or
   OpenSearch cluster's documents with the scroll API. Both need `--active`.
+- `exfil scan ftp://HOST/PATH` reads the files on an FTP server, as
+  `anonymous` unless the URL has a login. Needs `--active`.
 - `exfil scan git+https://URL`, `git+ssh://URL` and `git+file://PATH` scan a
   git repository's history: every file at HEAD, and every other version any
   commit on a branch or tag held, at the commit that added it. Findings that

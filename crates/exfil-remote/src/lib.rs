@@ -10,6 +10,7 @@
 
 pub mod browser;
 pub mod cloud;
+pub mod ftp;
 pub mod git;
 pub mod image;
 pub mod netscan;

@@ -25,6 +25,8 @@ Every surface goes through the same scanners and into the same findings graph.
 - Cloud storage and search: `exfil scan s3://BUCKET` (or `gs://`, `az://`)
   reads a public bucket, and `es+https://HOST` an Elasticsearch or OpenSearch
   cluster's documents. Both need `--active`.
+- FTP: `exfil scan ftp://HOST/PATH` reads what an FTP server shares,
+  anonymously unless you put a login in the URL. Needs `--active`.
 - Published packages: `exfil scan npm://NAME` (or `pypi://`, `crates://`,
   `gem://`, `nuget://`, `maven://GROUP:ARTIFACT`, `go://MODULE`) downloads
   the package, checks its digest and scans it.
