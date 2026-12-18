@@ -134,6 +134,24 @@ also uploads a SARIF report to code scanning.
 The raw graph and the active ruleset aren't CLI commands. Agents get them as the
 `graph` and `rules` tools over [`exfil mcp`](#mcp).
 
+In the JSON report each finding has a `category`: `secret`, `vulnerability`,
+`supply-chain`, `license`, `misconfig`, `code`, `malware`, `ioc`, `pii`,
+`metadata`, `log`, `network`, `coverage` (something exfil couldn't check) or
+`other`. Findings about a package also have `package` (`name`, `version` and
+its `purl`, the same one the SBOM uses), and vulnerable or malicious ones an
+`advisory` (`id` and the `fixed` version):
+
+```json
+{
+  "rule": "vulnerable-dependency",
+  "category": "vulnerability",
+  "package": { "name": "lodash", "version": "4.17.15", "purl": "pkg:npm/lodash@4.17.15" },
+  "advisory": { "id": "GHSA-p6mc-m468-83gw", "fixed": "4.17.19" },
+  "cve": "CVE-2020-8203",
+  ...
+}
+```
+
 ## Ranked scanning
 
 exfil can learn which parts of a filesystem are worth looking at from the scans

@@ -293,53 +293,55 @@ pub trait Reporter {
 /// The rules reference in the docs.
 pub const RULES_DOC: &str = "https://rangertaha.github.io/exfil/guide/rules.html";
 
-/// Rule ids with their own section in the rules reference.
-const DOCUMENTED: &[&str] = &[
-    "aws-access-key-id",
-    "github-token",
-    "slack-token",
-    "private-key-block",
-    "generic-api-key",
-    "password-in-url",
-    "vulnerable-dependency",
-    "vulnerability-data-missing",
-    "dependency-check-incomplete",
-    "os-packages-not-checked",
-    "supply-chain-known-malware",
-    "supply-chain-typosquat",
-    "supply-chain-install-hook",
-    "supply-chain-insecure-source",
-    "license-denied",
-    "license-not-allowed",
-    "breach-email",
-    "exif-gps-location",
-    "exif-camera-owner",
-    "exif-device-serial",
-    "xmp-editing-software",
-    "xmp-document-id",
-    "typosquat-domain",
-    "brand-subdomain",
-    "dns-private-resolution",
-    "whois-newly-registered",
+/// Rule ids with their own section in the rules reference, and their
+/// category.
+const DOCUMENTED: &[(&str, &str)] = &[
+    ("aws-access-key-id", "secret"),
+    ("github-token", "secret"),
+    ("slack-token", "secret"),
+    ("private-key-block", "secret"),
+    ("generic-api-key", "secret"),
+    ("password-in-url", "secret"),
+    ("vulnerable-dependency", "vulnerability"),
+    ("vulnerability-data-missing", "coverage"),
+    ("dependency-check-incomplete", "coverage"),
+    ("os-packages-not-checked", "coverage"),
+    ("supply-chain-known-malware", "supply-chain"),
+    ("supply-chain-typosquat", "supply-chain"),
+    ("supply-chain-install-hook", "supply-chain"),
+    ("supply-chain-insecure-source", "supply-chain"),
+    ("license-denied", "license"),
+    ("license-not-allowed", "license"),
+    ("breach-email", "pii"),
+    ("exif-gps-location", "metadata"),
+    ("exif-camera-owner", "metadata"),
+    ("exif-device-serial", "metadata"),
+    ("xmp-editing-software", "metadata"),
+    ("xmp-document-id", "metadata"),
+    ("typosquat-domain", "network"),
+    ("brand-subdomain", "network"),
+    ("dns-private-resolution", "network"),
+    ("whois-newly-registered", "network"),
 ];
 
-/// Rule id prefixes documented together, and their section.
-const FAMILIES: &[(&str, &str)] = &[
-    ("ast-", "ast"),
-    ("taint-", "taint"),
-    ("pii-", "pii"),
-    ("log-", "logs"),
-    ("misconfig:", "misconfig"),
-    ("yara:", "yara"),
-    ("clamav:", "clamav"),
+/// Rule id prefixes documented together: the prefix, its section, and its
+/// category.
+const FAMILIES: &[(&str, &str, &str)] = &[
+    ("ast-", "ast", "code"),
+    ("taint-", "taint", "code"),
+    ("pii-", "pii", "pii"),
+    ("log-", "logs", "log"),
+    ("misconfig:", "misconfig", "misconfig"),
+    ("yara:", "yara", "malware"),
+    ("clamav:", "clamav", "malware"),
 ];
 
 /// The link to `rule`'s entry in the rules reference, when it has one.
 /// Rules from datasets you add are documented by their source instead.
 pub fn rule_doc(rule: &str) -> Option<String> {
-    let anchor = if DOCUMENTED.contains(&rule) {
-        rule
-    } else if let Some((_, section)) = FAMILIES.iter().find(|(p, _)| rule.starts_with(p)) {
+    let anchor = if let Some((id, _)) = DOCUMENTED.iter().find(|(id, _)| *id == rule) {
+        id
+    } else if let Some((_, section, _)) = FAMILIES.iter().find(|(p, _, _)| rule.starts_with(p)) {
         section
     } else if rule.ends_with("-ioc") {
         "ioc"
@@ -347,6 +349,35 @@ pub fn rule_doc(rule: &str) -> Option<String> {
         return None;
     };
     Some(format!("{RULES_DOC}#{anchor}"))
+}
+
+/// What kind of finding `m` is: `secret`, `vulnerability`, `supply-chain`,
+/// `license`, `misconfig`, `code`, `malware`, `ioc`, `pii`, `metadata`,
+/// `log`, `network`, `coverage` (something exfil couldn't check), or `other`.
+pub fn category(m: &Match) -> &'static str {
+    if let Some((_, c)) = DOCUMENTED.iter().find(|(id, _)| *id == m.rule) {
+        return c;
+    }
+    if let Some((_, _, c)) = FAMILIES.iter().find(|(p, _, _)| m.rule.starts_with(p)) {
+        return c;
+    }
+    if m.rule.ends_with("-ioc") {
+        return "ioc";
+    }
+    // Rules from datasets, like the gitleaks set, say what they find by CWE.
+    match m.cwe.as_deref() {
+        Some("CWE-798" | "CWE-259" | "CWE-321" | "CWE-522") => "secret",
+        _ => "other",
+    }
+}
+
+/// A finding as the JSON report writes it: its fields plus its category.
+fn finding_json(m: &Match) -> serde_json::Value {
+    let mut v = serde_json::to_value(m).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        o.insert("category".into(), category(m).into());
+    }
+    v
 }
 
 /// The JSON report's shape. Adding a field doesn't change it; renaming or
@@ -600,8 +631,14 @@ impl Reporter for JsonReporter {
                 "suppressed": a.suppressed.len(),
             },
             "provenance": a.provenance,
-            "findings": a.findings,
-            "suppressed": a.suppressed,
+            "findings": a.findings.iter().map(finding_json).collect::<Vec<_>>(),
+            "suppressed": a.suppressed.iter().map(|x| {
+                let mut v = serde_json::to_value(x).unwrap_or_default();
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("finding".into(), finding_json(&x.finding));
+                }
+                v
+            }).collect::<Vec<_>>(),
             "hotspots": a.hotspots(HOTSPOT_LIMIT)
                 .into_iter()
                 .map(|h| serde_json::json!({
@@ -986,11 +1023,7 @@ mod tests {
             col: 1,
             snippet: Snippet::verbatim("k = v | x"),
             severity: Some(sev),
-            cwe: None,
-            cve: None,
-            known_exploited: None,
-            epss: None,
-            key: None,
+            ..Default::default()
         }
     }
 
@@ -1143,9 +1176,28 @@ mod tests {
         );
         assert_eq!(
             keys(&v["findings"][0]),
-            ["col", "line", "path", "rule", "severity", "snippet"]
+            ["category", "col", "line", "path", "rule", "severity", "snippet"]
         );
         assert_eq!(keys(&v["provenance"]), ["datasets", "exfil"]);
+    }
+
+    #[test]
+    fn every_finding_has_a_category() {
+        let of = |rule: &str, cwe: Option<&str>| {
+            category(&Match {
+                rule: rule.into(),
+                cwe: cwe.map(Into::into),
+                ..Default::default()
+            })
+        };
+        assert_eq!(of("vulnerable-dependency", None), "vulnerability");
+        assert_eq!(of("misconfig:KSV-0017", None), "misconfig");
+        assert_eq!(of("taint-command-injection", None), "code");
+        assert_eq!(of("yara:Mimikatz", None), "malware");
+        assert_eq!(of("bad-domain-ioc", None), "ioc");
+        // A dataset rule, from the gitleaks set.
+        assert_eq!(of("1password-secret-key", Some("CWE-798")), "secret");
+        assert_eq!(of("my-own-rule", None), "other");
     }
 
     #[test]
@@ -1154,10 +1206,10 @@ mod tests {
         let has = |anchor: &str| {
             page.contains(&format!("### {anchor}\n")) || page.contains(&format!("{{#{anchor}}}"))
         };
-        for id in DOCUMENTED {
+        for (id, _) in DOCUMENTED {
             assert!(has(id), "no section for {id}");
         }
-        for (_, section) in FAMILIES {
+        for (_, section, _) in FAMILIES {
             assert!(has(section), "no section for {section}");
         }
         assert!(has("ioc"));
@@ -1426,11 +1478,7 @@ mod tests {
             col: 1,
             snippet: Snippet::verbatim("x"),
             severity: Some(sev),
-            cwe: None,
-            cve: None,
-            known_exploited: None,
-            epss: None,
-            key: None,
+            ..Default::default()
         };
         Analysis {
             findings: vec![
@@ -1470,11 +1518,7 @@ mod tests {
             col: 1,
             snippet: Snippet::verbatim("x"),
             severity: Some(sev),
-            cwe: None,
-            cve: None,
-            known_exploited: None,
-            epss: None,
-            key: None,
+            ..Default::default()
         };
         // Equal counts: the more severe directory must come first.
         let a = Analysis {
@@ -1584,11 +1628,7 @@ mod tests {
             col: 1,
             snippet: Snippet::verbatim("x"),
             severity: Some(Severity::High),
-            cwe: None,
-            cve: None,
-            known_exploited: None,
-            epss: None,
-            key: None,
+            ..Default::default()
         };
         let a = Analysis {
             findings: vec![
@@ -1694,10 +1734,7 @@ mod tests {
             snippet: Snippet::verbatim("tok=\u{1b}[0m\u{0}\u{7} `code` | \"q\" <x> & \u{2026}"),
             severity: Some(Severity::Critical),
             cwe: Some("CWE-798".into()),
-            cve: None,
-            known_exploited: None,
-            epss: None,
-            key: None,
+            ..Default::default()
         };
         let a = Analysis {
             findings: vec![hostile],

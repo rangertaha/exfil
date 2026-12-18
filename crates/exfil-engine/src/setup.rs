@@ -933,11 +933,7 @@ mod tests {
                     col: 1,
                     snippet: exfil_core::Snippet::describe(text),
                     severity: Some(exfil_core::Severity::Info),
-                    cwe: None,
-                    cve: None,
-                    known_exploited: None,
-                    epss: None,
-                    key: None,
+                    ..Default::default()
                 };
                 store.add_finding(&m, &hash).await.unwrap();
             }

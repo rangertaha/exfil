@@ -112,10 +112,7 @@ impl DomainTyposquatScanner {
                     snippet: Snippet::describe(what),
                     severity: Some(Severity::High),
                     cwe: Some("CWE-1007".into()),
-                    cve: None,
-                    known_exploited: None,
-                    epss: None,
-                    key: None,
+                    ..Default::default()
                 });
             }
         }

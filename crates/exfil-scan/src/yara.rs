@@ -174,10 +174,7 @@ impl Scanner for YaraScanner {
                 snippet: Snippet::describe(format!("YARA rule {:?} matched", rule.identifier())),
                 severity,
                 cwe,
-                cve: None,
-                known_exploited: None,
-                epss: None,
-                key: None,
+                ..Default::default()
             });
         }
         Ok(matches)

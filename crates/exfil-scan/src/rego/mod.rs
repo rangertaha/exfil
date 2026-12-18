@@ -289,10 +289,7 @@ impl RegoScanner {
                         snippet: Snippet::describe(msg),
                         severity: Some(check.severity),
                         cwe: Some("CWE-16".into()),
-                        cve: None,
-                        known_exploited: None,
-                        epss: None,
-                        key: None,
+                        ..Default::default()
                     };
                     if !out.iter().any(|o| {
                         o.rule == m.rule

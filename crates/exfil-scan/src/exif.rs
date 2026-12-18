@@ -66,10 +66,7 @@ impl Scanner for ExifScanner {
             snippet,
             severity: Some(severity),
             cwe: Some(cwe.into()),
-            cve: None,
-            known_exploited: None,
-            epss: None,
-            key: None,
+            ..Default::default()
         };
         let mut found = Found::default();
         // No EXIF, or not really an image: nothing to report, not an error.

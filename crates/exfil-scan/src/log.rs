@@ -128,10 +128,7 @@ impl Scanner for LogScanner {
                         snippet: Snippet::in_line(line, col, m.as_str()),
                         severity: Some(p.severity),
                         cwe: Some(p.cwe.into()),
-                        cve: None,
-                        known_exploited: None,
-                        epss: None,
-                        key: None,
+                        ..Default::default()
                     });
                 }
             }

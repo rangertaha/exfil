@@ -392,12 +392,7 @@ mod tests {
             line: 2,
             col: 5,
             snippet: Snippet::verbatim("hit"),
-            severity: None,
-            cwe: None,
-            cve: None,
-            known_exploited: None,
-            epss: None,
-            key: None,
+            ..Default::default()
         }
     }
 
@@ -469,7 +464,7 @@ mod tests {
             ScanEvent::Total(4),
             ScanEvent::FileDone,
             ScanEvent::FileDone,
-            ScanEvent::Match(m("r")),
+            ScanEvent::Match(Box::new(m("r"))),
         ] {
             s.apply(&ev);
         }
@@ -491,9 +486,9 @@ mod tests {
     fn render_plain_writes_only_matches() {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(ScanEvent::Total(2)).unwrap();
-        tx.send(ScanEvent::Match(m("aws"))).unwrap();
+        tx.send(ScanEvent::Match(Box::new(m("aws")))).unwrap();
         tx.send(ScanEvent::FileDone).unwrap();
-        tx.send(ScanEvent::Match(m("gh"))).unwrap();
+        tx.send(ScanEvent::Match(Box::new(m("gh")))).unwrap();
         drop(tx);
         let mut buf = Vec::new();
         render_plain(rx, &mut buf, None);
@@ -508,7 +503,7 @@ mod tests {
         let mut hit = m("aws-access-key-id");
         hit.path = "/deeply/nested/tree/of/directories/somewhere/config.yaml".into();
         hit.snippet = Snippet::verbatim("export AWS_ACCESS_KEY_ID=AKIA0123456789ABCDEF");
-        tx.send(ScanEvent::Match(hit)).unwrap();
+        tx.send(ScanEvent::Match(Box::new(hit))).unwrap();
         drop(tx);
         let mut buf = Vec::new();
         render_plain(rx, &mut buf, Some(fit::MAX_WIDTH));
@@ -528,7 +523,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         for ev in [
             ScanEvent::Total(2),
-            ScanEvent::Match(m("aws")),
+            ScanEvent::Match(Box::new(m("aws"))),
             ScanEvent::FileDone,
             ScanEvent::FileDone,
         ] {
@@ -554,7 +549,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let handle = spawn(rx);
         tx.send(ScanEvent::Total(1)).unwrap();
-        tx.send(ScanEvent::Match(m("aws"))).unwrap();
+        tx.send(ScanEvent::Match(Box::new(m("aws")))).unwrap();
         tx.send(ScanEvent::FileDone).unwrap();
         drop(tx);
         handle.join().expect("renderer thread joins");

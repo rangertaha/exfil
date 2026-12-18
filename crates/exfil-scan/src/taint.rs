@@ -151,10 +151,7 @@ impl TaintScanner {
                     snippet: Snippet::describe(format!("{how} {} ({})", c.callee, sink.what)),
                     severity: Some(Severity::Critical),
                     cwe: Some(sink.cwe.into()),
-                    cve: None,
-                    known_exploited: None,
-                    epss: None,
-                    key: None,
+                    ..Default::default()
                 });
             }
         }

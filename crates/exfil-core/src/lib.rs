@@ -98,7 +98,7 @@ pub struct CweEntry {
 }
 
 /// One hit: a rule matching at a location in a file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Match {
     /// Name of the [`Rule`] that matched.
     pub rule: String,
@@ -133,6 +133,34 @@ pub struct Match {
     /// snippet is what tells findings apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// The package the finding is about: a vulnerable, malicious or
+    /// unlicensed dependency or OS package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<PackageRef>,
+    /// The advisory a vulnerable or malicious package matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory: Option<AdvisoryRef>,
+}
+
+/// A package, as a finding names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageRef {
+    /// Its name in its ecosystem (`lodash`, `org.yaml:snakeyaml`, `libssl3`).
+    pub name: String,
+    /// The version installed or locked; empty when the source doesn't say.
+    pub version: String,
+    /// Its package URL (`pkg:npm/lodash@4.17.15`), the same one the SBOM uses.
+    pub purl: String,
+}
+
+/// An advisory, as a finding names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdvisoryRef {
+    /// The OSV id (`GHSA-…`, `DSA-…`, `MAL-…`). [`Match::cve`] has the CVE.
+    pub id: String,
+    /// The first version that fixes it, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed: Option<String>,
 }
 
 /// A CVE's entry in CISA's Known Exploited Vulnerabilities catalog.

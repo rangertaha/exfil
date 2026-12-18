@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use exfil_scan::purl;
 use exfil_scan::vuln::os::{self, DbKind};
 use exfil_scan::vuln::{lockfile, Ecosystem};
 
@@ -276,7 +277,7 @@ fn spdx(name: &str, components: &[Component]) -> serde_json::Value {
         "dataLicense": "CC0-1.0",
         "SPDXID": "SPDXRef-DOCUMENT",
         "name": name,
-        "documentNamespace": format!("https://spdx.org/spdxdocs/exfil/{}-{id}", pct(name)),
+        "documentNamespace": format!("https://spdx.org/spdxdocs/exfil/{}-{id}", purl::encode(name)),
         "creationInfo": {
             "created": now,
             "creators": [ format!("Tool: exfil-{}", env!("CARGO_PKG_VERSION")) ],
@@ -324,27 +325,8 @@ fn library(eco: Ecosystem, name: &str, version: &str, path: &str) -> Component {
         },
         _ => (None, name.to_string()),
     };
-    let purl = match eco {
-        Ecosystem::Npm => format!("pkg:npm/{}", npm_name(name)),
-        // PyPI names compare case- and separator-insensitively; purl wants
-        // them lowercase with dashes.
-        Ecosystem::PyPI => format!("pkg:pypi/{}", pct(&name.to_lowercase().replace('_', "-"))),
-        Ecosystem::CratesIo => format!("pkg:cargo/{}", pct(name)),
-        Ecosystem::Go => format!("pkg:golang/{}", segments(name)),
-        Ecosystem::RubyGems => format!("pkg:gem/{}", pct(name)),
-        Ecosystem::Packagist => format!("pkg:composer/{}", segments(&name.to_lowercase())),
-        Ecosystem::NuGet => format!("pkg:nuget/{}", pct(name)),
-        Ecosystem::Pub => format!("pkg:pub/{}", pct(name)),
-        Ecosystem::Hex => format!("pkg:hex/{}", pct(name)),
-        Ecosystem::Maven => match &group {
-            Some(g) => format!("pkg:maven/{}/{}", pct(g), pct(&short)),
-            None => format!("pkg:maven/{}", pct(name)),
-        },
-        // OS packages come through os_package.
-        _ => format!("pkg:generic/{}", pct(name)),
-    };
     Component {
-        purl: format!("{purl}@{}", pct_version(version)),
+        purl: purl::library(eco, name, version),
         name: short,
         group,
         version: version.to_string(),
@@ -361,24 +343,9 @@ fn os_package(
     version: &str,
     path: &str,
 ) -> Component {
-    let (ty, default) = match kind {
-        DbKind::Dpkg | DbKind::DpkgStatusD => ("deb", "debian"),
-        DbKind::Apk => ("apk", "alpine"),
-        DbKind::RpmSqlite | DbKind::RpmBdb | DbKind::RpmNdb => ("rpm", "redhat"),
-    };
-    let ns = distro.as_deref().unwrap_or(default);
-    // The purl spec puts an RPM epoch in an `epoch` qualifier, not the
-    // version (`pkg:rpm/fedora/curl@7.50.3-1.fc25?epoch=1`).
-    let purl = match version.split_once(':') {
-        Some((epoch, rest)) if ty == "rpm" && epoch.bytes().all(|b| b.is_ascii_digit()) => {
-            format!(
-                "pkg:rpm/{ns}/{}@{}?epoch={epoch}",
-                pct(name),
-                pct_version(rest)
-            )
-        }
-        _ => format!("pkg:{ty}/{ns}/{}@{}", pct(name), pct_version(version)),
-    };
+    let ty = purl::db_type(kind);
+    let ns = distro.as_deref().unwrap_or(purl::default_distro(ty));
+    let purl = purl::os_package(ty, ns, name, version);
     Component {
         purl,
         name: name.to_string(),
@@ -392,50 +359,7 @@ fn os_package(
 /// The purl namespace for the tree's distribution, from its `os-release`.
 fn distro_named(os_release: &str) -> Option<String> {
     let release = os::release::detect(os_release).ok()?;
-    Some(
-        match release.eco {
-            Ecosystem::Debian => "debian",
-            Ecosystem::Ubuntu => "ubuntu",
-            Ecosystem::Alpine => "alpine",
-            Ecosystem::RockyLinux => "rocky",
-            Ecosystem::AlmaLinux => "almalinux",
-            Ecosystem::RedHat => "redhat",
-            _ => return None,
-        }
-        .to_string(),
-    )
-}
-
-/// `@scope/name` keeps its scope as the namespace, with the `@` encoded.
-fn npm_name(name: &str) -> String {
-    match name.strip_prefix('@').and_then(|n| n.split_once('/')) {
-        Some((scope, rest)) => format!("%40{}/{}", pct(scope), pct(rest)),
-        None => pct(name),
-    }
-}
-
-/// Encode each `/`-separated segment on its own.
-fn segments(name: &str) -> String {
-    name.split('/').map(pct).collect::<Vec<_>>().join("/")
-}
-
-/// Percent-encode everything but the characters purl leaves alone.
-/// [`pct`] for a purl version, where the spec leaves `:` as it is (a dpkg
-/// epoch, `1:7.88.1-10`).
-fn pct_version(s: &str) -> String {
-    pct(s).replace("%3A", ":")
-}
-
-fn pct(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+    purl::distro(release.eco).map(str::to_string)
 }
 
 fn relative(path: &Path, root: &Path) -> String {

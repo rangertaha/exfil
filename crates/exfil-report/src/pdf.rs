@@ -233,11 +233,7 @@ mod tests {
             col: 1,
             snippet: Snippet::verbatim("AWS_SECRET=…"),
             severity: Some(sev),
-            cwe: None,
-            cve: None,
-            known_exploited: None,
-            epss: None,
-            key: None,
+            ..Default::default()
         }
     }
 
@@ -315,11 +311,7 @@ mod dump {
                 } else {
                     Severity::Medium
                 }),
-                cwe: None,
-                cve: None,
-                known_exploited: None,
-                epss: None,
-                key: None,
+                ..Default::default()
             })
             .collect();
         let a = Analysis {

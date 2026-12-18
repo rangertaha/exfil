@@ -93,11 +93,7 @@ mod tests {
             col: 1,
             snippet: Snippet::describe(snippet),
             severity: Some(Severity::High),
-            cwe: None,
-            cve: None,
-            known_exploited: None,
-            epss: None,
-            key: None,
+            ..Default::default()
         }
     }
 

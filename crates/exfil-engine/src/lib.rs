@@ -251,7 +251,7 @@ pub enum ScanEvent {
     /// Total number of regular files the walk will visit (sent once, first).
     Total(u64),
     /// A match was found (streamed as it happens).
-    Match(Match),
+    Match(Box<Match>),
     /// One file finished processing (a progress tick).
     FileDone,
 }
@@ -400,7 +400,7 @@ async fn scan_streaming(
                 if let WalkOutcome::Scanned(results) = &outcome {
                     for res in results {
                         for m in &res.matches {
-                            let _ = ev.send(ScanEvent::Match(m.clone()));
+                            let _ = ev.send(ScanEvent::Match(Box::new(m.clone())));
                         }
                     }
                 }
@@ -680,7 +680,7 @@ async fn scan_ranked(
                         if let WalkOutcome::Scanned(results) = &outcome {
                             for res in results {
                                 for m in &res.matches {
-                                    let _ = ev.send(ScanEvent::Match(m.clone()));
+                                    let _ = ev.send(ScanEvent::Match(Box::new(m.clone())));
                                 }
                             }
                         }
@@ -1043,7 +1043,7 @@ pub async fn scan_remote(
         for fr in results {
             if let Some(ev) = &events {
                 for m in &fr.matches {
-                    let _ = ev.send(ScanEvent::Match(m.clone()));
+                    let _ = ev.send(ScanEvent::Match(Box::new(m.clone())));
                 }
             }
             persist_file_result(&persist, fr, &mut summary, &mut hashes).await?;
@@ -2251,11 +2251,8 @@ mod tests {
                 col: 1,
                 snippet: exfil_core::Snippet::describe("x 1.0 — CVE-1"),
                 severity: Some(exfil_core::Severity::High),
-                cwe: None,
                 cve: Some("CVE-1".into()),
-                known_exploited: None,
-                epss: None,
-                key: None,
+                ..Default::default()
             },
         )];
         scan_remote(&fs, "", &pipeline, &store, None).await.unwrap();

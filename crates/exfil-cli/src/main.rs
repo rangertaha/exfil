@@ -2543,11 +2543,7 @@ mod tests {
             col: 1,
             snippet: exfil_core::Snippet::verbatim("x"),
             severity: Some(exfil_core::Severity::Critical),
-            cwe: None,
-            cve: None,
-            known_exploited: None,
-            epss: None,
-            key: None,
+            ..Default::default()
         };
         for (hash, path, run) in [
             ("t", "/tree/a.env", "tree-run"),

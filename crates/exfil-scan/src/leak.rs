@@ -68,10 +68,7 @@ impl LeakScanner {
                     snippet: Snippet::mask_value("email in breach corpus", email),
                     severity: Some(Severity::High),
                     cwe: Some("CWE-359".into()),
-                    cve: None,
-                    known_exploited: None,
-                    epss: None,
-                    key: None,
+                    ..Default::default()
                 });
             }
         }

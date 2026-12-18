@@ -8,11 +8,12 @@
 use std::path::Path;
 
 use anyhow::Result;
-use exfil_core::{Match, Severity, Snippet};
+use exfil_core::{Match, PackageRef, Severity, Snippet};
 use serde_json::Value;
 
 use crate::vuln::os::{self, DbKind};
-use crate::Scanner;
+use crate::vuln::Ecosystem;
+use crate::{purl, Scanner};
 
 /// A license the policy denies.
 pub const RULE_DENIED: &str = "license-denied";
@@ -30,6 +31,8 @@ pub struct Licensed {
     pub license: String,
     /// 1-based line, or 0 for a binary database.
     pub line: u32,
+    /// Its package URL.
+    pub purl: String,
 }
 
 /// Whether `path` is a file [`read`] understands.
@@ -60,6 +63,7 @@ pub fn read(path: &str, content: &[u8]) -> Vec<Licensed> {
                 version: String::new(),
                 license,
                 line: 1,
+                purl: purl::os_package("deb", "debian", pkg, ""),
             })
             .into_iter()
             .collect();
@@ -69,8 +73,10 @@ pub fn read(path: &str, content: &[u8]) -> Vec<Licensed> {
             .unwrap_or_default()
             .into_iter()
             .filter_map(|p| {
+                let ty = purl::db_type(kind);
                 Some(Licensed {
                     license: p.license?,
+                    purl: purl::os_package(ty, purl::default_distro(ty), &p.name, &p.version),
                     name: p.name,
                     version: p.version,
                     line: p.line,
@@ -111,15 +117,16 @@ fn npm_lock(text: &str) -> Vec<Licensed> {
             },
             _ => continue,
         };
+        let version = pkg
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         out.push(Licensed {
             name: name.to_string(),
-            version: pkg
-                .get("version")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+            version: version.to_string(),
             license,
             line: line_of(text, &format!("\"{key}\"")),
+            purl: purl::library(Ecosystem::Npm, name, version),
         });
     }
     out
@@ -151,13 +158,14 @@ fn composer_lock(text: &str) -> Vec<Licensed> {
             if ids.is_empty() {
                 continue;
             }
+            let version = pkg
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             out.push(Licensed {
+                purl: purl::library(Ecosystem::Packagist, name, version),
                 name: name.to_string(),
-                version: pkg
-                    .get("version")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
+                version: version.to_string(),
                 license: if ids.len() == 1 {
                     ids[0].to_string()
                 } else {
@@ -371,11 +379,12 @@ impl Scanner for LicenseScanner {
                     } else {
                         Severity::Medium
                     }),
-                    cwe: None,
-                    cve: None,
-                    known_exploited: None,
-                    epss: None,
-                    key: None,
+                    package: Some(PackageRef {
+                        name: p.name.clone(),
+                        version: p.version.clone(),
+                        purl: p.purl.clone(),
+                    }),
+                    ..Default::default()
                 })
             })
             .collect())

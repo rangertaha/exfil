@@ -173,10 +173,7 @@ impl Scanner for HashIocScanner {
                     )),
                     severity: meta.severity.or(Some(Severity::Critical)),
                     cwe: meta.cwe.clone().or_else(|| Some("CWE-506".into())),
-                    cve: None,
-                    known_exploited: None,
-                    epss: None,
-                    key: None,
+                    ..Default::default()
                 });
             }
         }
@@ -199,10 +196,7 @@ impl Scanner for HashIocScanner {
                         // Similar isn't identical: a notch below an exact hit.
                         severity: meta.severity.or(Some(Severity::High)),
                         cwe: meta.cwe.clone().or_else(|| Some("CWE-506".into())),
-                        cve: None,
-                        known_exploited: None,
-                        epss: None,
-                        key: None,
+                        ..Default::default()
                     });
                 }
             }

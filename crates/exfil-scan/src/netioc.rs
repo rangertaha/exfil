@@ -107,10 +107,7 @@ impl NetworkIocScanner {
                 snippet: Snippet::describe(format!("known-bad {kind}: {value}")),
                 severity: Some(meta.severity),
                 cwe: Some(meta.cwe.clone()),
-                cve: None,
-                known_exploited: None,
-                epss: None,
-                key: None,
+                ..Default::default()
             });
         };
         for d in &ind.domains {

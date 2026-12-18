@@ -720,10 +720,7 @@ impl FileTask for DangerousCallScanner {
                     snippet: Snippet::describe(format!("call to {} ({})", sym.name, sink.what)),
                     severity: Some(sink.severity),
                     cwe: Some(sink.cwe.into()),
-                    cve: None,
-                    known_exploited: None,
-                    epss: None,
-                    key: None,
+                    ..Default::default()
                 });
             }
         }

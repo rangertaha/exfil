@@ -14,12 +14,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
-use exfil_core::{EpssScore, KnownExploited, Match, Severity, Snippet};
+use exfil_core::{AdvisoryRef, EpssScore, KnownExploited, Match, Severity, Snippet};
 
 use super::os::{self, DbKind, OsPackage, OsRelease};
 use super::threat::{threat_dir, ThreatIntel};
 use super::{lockfile, os_key, range, read_index, Advisory, Ecosystem, Index, Package};
-use crate::Scanner;
+use crate::{purl, Scanner};
 
 /// Rule for a dependency version an advisory affects.
 pub const RULE_VULNERABLE: &str = "vulnerable-dependency";
@@ -330,11 +330,7 @@ impl VulnScanner {
                 eco.update_ref()
             )),
             severity: Some(Severity::Info),
-            cwe: None,
-            cve: None,
-            known_exploited: None,
-            epss: None,
-            key: None,
+            ..Default::default()
         }
     }
 
@@ -347,16 +343,12 @@ impl VulnScanner {
             col: 1,
             snippet: Snippet::describe(text),
             severity: Some(Severity::Info),
-            cwe: None,
-            cve: None,
-            known_exploited: None,
-            epss: None,
-            key: None,
+            ..Default::default()
         }
     }
 
     /// The finding for a known-malicious package.
-    fn malware(path: &Path, pkg: &Package, adv: &Advisory) -> Match {
+    fn malware(path: &Path, eco: Ecosystem, pkg: &Package, adv: &Advisory) -> Match {
         let link = format!("https://osv.dev/vulnerability/{}", adv.id);
         Match {
             rule: RULE_MALWARE.into(),
@@ -370,9 +362,12 @@ impl VulnScanner {
             severity: Some(Severity::Critical),
             cwe: Some("CWE-506".into()),
             cve: Some(adv.id.clone()),
-            known_exploited: None,
-            epss: None,
-            key: None,
+            package: Some(purl::package(eco, &pkg.name, &pkg.version)),
+            advisory: Some(AdvisoryRef {
+                id: adv.id.clone(),
+                fixed: None,
+            }),
+            ..Default::default()
         }
     }
 
@@ -406,9 +401,17 @@ impl VulnScanner {
         }
     }
 
+    /// The advisory a group is reported under, and its fix.
+    fn advisory(g: &Group<'_>) -> AdvisoryRef {
+        AdvisoryRef {
+            id: g.advisories[0].id.clone(),
+            fixed: g.fix.clone(),
+        }
+    }
+
     /// The finding for one vulnerability (a group of advisories sharing a
     /// CVE) affecting one lockfile package.
-    fn finding(&self, path: &Path, pkg: &Package, g: &Group<'_>) -> Match {
+    fn finding(&self, path: &Path, eco: Ecosystem, pkg: &Package, g: &Group<'_>) -> Match {
         let link = format!("https://osv.dev/vulnerability/{}", g.advisories[0].id);
         let remedy = match &g.fix {
             Some(v) => format!(
@@ -439,7 +442,9 @@ impl VulnScanner {
             cve: Some(g.cve.clone().unwrap_or_else(|| g.advisories[0].id.clone())),
             known_exploited: kev,
             epss,
-            key: None,
+            package: Some(purl::package(eco, &pkg.name, &pkg.version)),
+            advisory: Some(Self::advisory(g)),
+            ..Default::default()
         }
     }
 }
@@ -498,11 +503,7 @@ impl VulnScanner {
                 "OS packages not checked for vulnerabilities: {why}"
             )),
             severity: Some(Severity::Info),
-            cwe: None,
-            cve: None,
-            known_exploited: None,
-            epss: None,
-            key: None,
+            ..Default::default()
         }
     }
 
@@ -622,7 +623,9 @@ impl VulnScanner {
             cve: Some(g.cve.clone().unwrap_or_else(|| g.advisories[0].id.clone())),
             known_exploited: kev,
             epss,
-            key: None,
+            package: Some(purl::package(eco, &pkg.name, &pkg.version)),
+            advisory: Some(Self::advisory(g)),
+            ..Default::default()
         }
     }
 }
@@ -696,7 +699,7 @@ impl Scanner for VulnScanner {
                     continue;
                 }
                 if adv.id.starts_with("MAL-") {
-                    out.push(Self::malware(path, pkg, adv));
+                    out.push(Self::malware(path, eco, pkg, adv));
                 } else {
                     hits.push((adv, range::fixed_in(eco, adv, &pkg.version)));
                 }
@@ -705,7 +708,7 @@ impl Scanner for VulnScanner {
                 if self.ignore_unfixed && g.fix.is_none() {
                     continue;
                 }
-                out.push(self.finding(path, pkg, &g));
+                out.push(self.finding(path, eco, pkg, &g));
             }
         }
         Ok(out)
@@ -954,6 +957,14 @@ mod tests {
              — fix: upgrade to 4.17.19 (npm install lodash@4.17.19) \
              — https://osv.dev/vulnerability/GHSA-p6mc-m468-83gw"
         );
+        let pkg = m[0].package.as_ref().unwrap();
+        assert_eq!(
+            (pkg.name.as_str(), pkg.version.as_str(), pkg.purl.as_str()),
+            ("lodash", "4.17.15", "pkg:npm/lodash@4.17.15")
+        );
+        let adv = m[0].advisory.as_ref().unwrap();
+        assert_eq!(adv.id, "GHSA-p6mc-m468-83gw");
+        assert_eq!(adv.fixed.as_deref(), Some("4.17.19"));
     }
 
     #[test]
@@ -1214,6 +1225,14 @@ mod tests {
         assert_eq!(m.len(), 1, "{m:?}");
         assert_eq!(m[0].severity, Some(Severity::High));
         assert_eq!(m[0].path, DB);
+        assert_eq!(
+            m[0].package.as_ref().unwrap().purl,
+            "pkg:deb/debian/libssl3@3.0.11-1~deb12u1"
+        );
+        assert_eq!(
+            m[0].advisory.as_ref().unwrap().fixed.as_deref(),
+            Some("3.0.11-1~deb12u2")
+        );
         assert!(m[0].snippet.contains(
             "libssl3 3.0.11-1~deb12u1 (source openssl) — DSA-5532-1, DEBIAN-CVE-2023-5363 (CVE-2023-5363)"
         ), "{}", m[0].snippet);

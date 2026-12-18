@@ -170,11 +170,7 @@ mod tests {
                 "password = \"https://user:hunter2@example.com/some/long/path\"",
             ),
             severity: Some(Severity::Critical),
-            cwe: None,
-            cve: None,
-            known_exploited: None,
-            epss: None,
-            key: None,
+            ..Default::default()
         }
     }
 

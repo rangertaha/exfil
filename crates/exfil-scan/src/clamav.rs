@@ -148,10 +148,7 @@ impl crate::Scanner for ClamavScanner {
             snippet: Snippet::describe(format!("ClamAV signature {name:?} matched ({what})")),
             severity: Some(Severity::Critical),
             cwe: Some("CWE-506".into()),
-            cve: None,
-            known_exploited: None,
-            epss: None,
-            key: None,
+            ..Default::default()
         };
 
         // Hash signatures (size-gated).

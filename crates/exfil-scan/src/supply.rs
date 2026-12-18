@@ -164,10 +164,7 @@ impl SupplyChainScanner {
             snippet: Snippet::describe(description),
             severity: Some(ind.severity),
             cwe: Some(ind.cwe.to_string()),
-            cve: None,
-            known_exploited: None,
-            epss: None,
-            key: None,
+            ..Default::default()
         }
     }
 

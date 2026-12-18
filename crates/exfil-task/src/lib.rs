@@ -458,12 +458,7 @@ mod tests {
                     line: 1,
                     col: 1,
                     snippet: Snippet::default(),
-                    severity: None,
-                    cwe: None,
-                    cve: None,
-                    known_exploited: None,
-                    epss: None,
-                    key: None,
+                    ..Default::default()
                 }])),
                 _ => Ok(Artifact::Bytes(vec![])),
             }
@@ -709,12 +704,7 @@ mod tests {
                         line: 1,
                         col: 1,
                         snippet: Snippet::default(),
-                        severity: None,
-                        cwe: None,
-                        cve: None,
-                        known_exploited: None,
-                        epss: None,
-                        key: None,
+                        ..Default::default()
                     }])
                 },
                 applies: true,
@@ -730,12 +720,7 @@ mod tests {
                         line: 1,
                         col: 1,
                         snippet: Snippet::default(),
-                        severity: None,
-                        cwe: None,
-                        cve: None,
-                        known_exploited: None,
-                        epss: None,
-                        key: None,
+                        ..Default::default()
                     }])
                 },
                 applies: true,

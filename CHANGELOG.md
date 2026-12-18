@@ -10,6 +10,9 @@ and this project adheres to
 
 ### Added
 
+- JSON report findings have a `category`, and findings about a package have
+  `package` (name, version and purl) and `advisory` (id and fixed version),
+  so you don't have to read them out of the snippet.
 - A container image, `ghcr.io/rangertaha/exfil`, for linux/amd64 and
   linux/arm64, signed with cosign and with build provenance. Releases also
   have `.deb` and `.rpm` packages for x86_64 and ARM64.
