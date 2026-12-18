@@ -1,0 +1,10 @@
+# What the benchmark scans. Repos are pinned to a commit and fetched as source
+# tarballs, images are pinned to a digest and saved with `docker save`.
+#
+# kind   name             source
+repo     nodegoat         OWASP/NodeGoat@c5cb68a7084e4ae7dcc60e6a98768720a81841e8
+repo     pygoat           adeyosemanputra/pygoat@2aa4cc14f251e4a780e94e200aed6b36a5b15c21
+repo     webgoat          WebGoat/WebGoat@c69994f6c9733eb98aa46d00a1fd6d42de1d6380
+repo     kubernetes-goat  madhuakula/kubernetes-goat@723a0db478f050d173d23b4ce5044b65bce0bdd0
+image    python-3.9.0     python@sha256:de8d4a338fb815509de2046cea4ff48959c84aabc1b65cb41c5e2da1ac599b04
+image    node-14.0.0      node@sha256:628ae0898c092799f09af3f15775b9d5f2feeafc1bb2485e68d577f3ea8f267e

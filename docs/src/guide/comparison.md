@@ -3,8 +3,8 @@
 How exfil lines up against the scanners people usually reach for. The other
 tools change often, so check their own docs before relying on a detail here.
 This page was last checked in December 2026. It's a list of features, not a
-measurement. Speed and accuracy numbers are tracked in
-[#38](https://github.com/rangertaha/exfil/issues/38).
+measurement. For speed and findings on the same targets, see
+[Benchmarks](benchmarks.md).
 
 `Y` has it, `P` has part of it, `N` doesn't.
 
@@ -34,6 +34,9 @@ Where exfil falls short:
   SUSE, Amazon Linux or Wolfi yet. Unfixed Red Hat CVEs
   ([#42](https://github.com/rangertaha/exfil/issues/42)) and Debian `TEMP-`
   entries ([#43](https://github.com/rangertaha/exfil/issues/43)) are missing.
+- Installed packages: exfil reads lockfiles and OS package databases, not the
+  metadata of packages installed in `node_modules` or Python's
+  `site-packages`, so it misses those in an image.
 - Misconfigurations: a few built-in checks per format. Trivy's own Dockerfile
   and Kubernetes checks load and run unchanged, but its Terraform and
   CloudFormation checks need its Go cloud model

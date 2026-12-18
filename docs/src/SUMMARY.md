@@ -15,6 +15,7 @@
 - [Rules](guide/rules.md)
 - [Features](guide/features.md)
 - [Compared to Other Tools](guide/comparison.md)
+- [Benchmarks](guide/benchmarks.md)
 
 # Architecture
 
