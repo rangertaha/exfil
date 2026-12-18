@@ -10,6 +10,9 @@ and this project adheres to
 
 ### Added
 
+- A container image, `ghcr.io/rangertaha/exfil`, for linux/amd64 and
+  linux/arm64, signed with cosign and with build provenance. Releases also
+  have `.deb` and `.rpm` packages for x86_64 and ARM64.
 - Each release moves a `v0` tag, so you can use the GitHub Action as
   `rangertaha/exfil@v0` instead of `@main`.
 - Releases are signed with cosign (keyless) and carry SLSA build provenance

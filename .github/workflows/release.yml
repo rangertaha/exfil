@@ -78,9 +78,11 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             package: tar czf ../../../exfil-x86_64-unknown-linux-gnu.tar.gz exfil man completions
+            linux: true
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             package: tar czf ../../../exfil-aarch64-unknown-linux-gnu.tar.gz exfil man completions
+            linux: true
           - os: macos-latest
             target: aarch64-apple-darwin
             package: tar czf ../../../exfil-aarch64-apple-darwin.tar.gz exfil man completions
@@ -114,10 +116,22 @@ jobs:
         working-directory: target/${{ matrix.target }}/release
         run: ${{ matrix.package }}
 
+      - uses: taiki-e/install-action@v2
+        if: matrix.linux
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+      - name: deb and rpm
+        if: matrix.linux
+        shell: bash
+        run: |
+          strip "target/${{ matrix.target }}/release/exfil"
+          cargo deb -p exfil-cli --no-build --no-strip --target ${{ matrix.target }} -o .
+          cargo generate-rpm -p crates/exfil-cli --target ${{ matrix.target }} -o .
+
       - name: Checksum
         shell: bash
         run: |
-          for f in exfil-*.tar.gz exfil-*.zip; do
+          for f in exfil-*.tar.gz exfil-*.zip exfil_*.deb exfil-*.rpm; do
             [ -f "$f" ] || continue
             if command -v sha256sum >/dev/null; then sha256sum "$f"; else shasum -a 256 "$f"; fi > "$f.sha256"
           done
@@ -128,7 +142,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: exfil-${{ matrix.target }}
-          path: exfil-*
+          path: |
+            exfil-*
+            exfil_*
 
   # The SBOM for the binaries, from exfil's own `sbom` command. It reads
   # Cargo.lock on its own, so the lockfiles in the test fixtures stay out.
@@ -183,6 +199,8 @@ jobs:
           subject-path: |
             dist/exfil-*.tar.gz
             dist/exfil-*.zip
+            dist/exfil_*.deb
+            dist/exfil-*.rpm
       - name: Keep the provenance with the release
         run: cp "${{ steps.provenance.outputs.bundle-path }}" dist/exfil.provenance.sigstore.json
       - uses: sigstore/cosign-installer@v4
@@ -190,7 +208,7 @@ jobs:
         shell: bash
         run: |
           cd dist
-          for f in exfil-*.tar.gz exfil-*.zip exfil.*.json; do
+          for f in exfil-*.tar.gz exfil-*.zip exfil_*.deb exfil-*.rpm exfil.*.json; do
             case "$f" in *.sigstore.json) continue ;; esac
             cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
           done
@@ -198,6 +216,95 @@ jobs:
         with:
           generate_release_notes: true
           files: dist/*
+
+  # The container image for linux/amd64 and linux/arm64, from the same
+  # binaries as the archives. A run by hand builds it without pushing. Docker
+  # Hub gets it too when the DOCKERHUB_IMAGE variable and the DOCKERHUB_USERNAME
+  # and DOCKERHUB_TOKEN secrets are set.
+  image:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      PUSH: ${{ startsWith(github.ref, 'refs/tags/') }}
+      DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: exfil-*-unknown-linux-gnu
+          merge-multiple: true
+          path: archives
+      - name: Unpack the Linux binaries
+        shell: bash
+        run: |
+          for arch in amd64:x86_64 arm64:aarch64; do
+            mkdir -p "dist/linux-${arch%%:*}"
+            tar xzf "archives/exfil-${arch#*:}-unknown-linux-gnu.tar.gz" -C "dist/linux-${arch%%:*}" exfil
+          done
+      - name: Image names
+        id: names
+        shell: bash
+        run: |
+          # Registries want the name in lower case.
+          echo "ghcr=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          {
+            echo 'images<<EOF'
+            echo "ghcr.io/${GITHUB_REPOSITORY,,}"
+            if [ -n "$DOCKERHUB_IMAGE" ]; then echo "docker.io/${DOCKERHUB_IMAGE}"; fi
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/metadata-action@v6
+        id: meta
+        with:
+          images: ${{ steps.names.outputs.images }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        if: env.PUSH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@v4
+        if: env.PUSH == 'true' && env.DOCKERHUB_IMAGE != ''
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        id: build
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+      - uses: actions/attest-build-provenance@v4
+        if: env.PUSH == 'true'
+        with:
+          subject-name: ${{ steps.names.outputs.ghcr }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - uses: sigstore/cosign-installer@v4
+        if: env.PUSH == 'true'
+      - name: Sign
+        if: env.PUSH == 'true'
+        shell: bash
+        env:
+          IMAGES: ${{ steps.names.outputs.images }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          while read -r image; do
+            cosign sign --yes "${image}@${DIGEST}"
+          done <<< "$IMAGES"
 
   # Workflows that use the Action at `@v0` get each 0.x release without
   # editing anything. Pre-releases like `0.1.0-rc1` leave it alone.
