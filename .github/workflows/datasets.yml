@@ -5,10 +5,8 @@ name: Datasets
 # manifest, as the rolling `datasets` release that `exfil init` installs from.
 #
 # Needs the repository secret DATASETS_SIGNING_KEY: the private key from
-# `exfil dataset keygen`, whose public key is built into exfil.
+# `exfil dataset keygen`, whose public key is built into exfil. Run by hand.
 on:
-  schedule:
-    - cron: "0 3 * * *"
   workflow_dispatch:
 
 permissions:
