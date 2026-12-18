@@ -18,8 +18,8 @@ inputs:
     description: Upload the SARIF report to GitHub code scanning. Needs `security-events write`.
     default: "true"
   version:
-    description: The exfil release to use, like `0.0.1`, or `latest`.
-    default: latest
+    description: The exfil release to use, like `0.0.1`, or `latest`. Empty uses the release this action came from, so `@v0` never gets a 1.x binary.
+    default: ""
   args:
     description: Extra arguments for `exfil scan`.
     default: ""
@@ -50,10 +50,19 @@ runs:
           *) echo "::error::no exfil build for ${RUNNER_OS} ${RUNNER_ARCH}"; exit 1 ;;
         esac
         asset="exfil-${target}.${ext}"
+        releases=https://github.com/rangertaha/exfil/releases
+        if [ -z "$VERSION" ]; then
+          # The action's own checkout has the Cargo.toml it was released with.
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "${GITHUB_ACTION_PATH}/Cargo.toml" | head -1)"
+          if ! curl -fsIL --retry 3 -o /dev/null "${releases}/download/${VERSION}/${asset}"; then
+            echo "::notice::exfil ${VERSION} isn't released, using the latest release"
+            VERSION=latest
+          fi
+        fi
         if [ "$VERSION" = latest ]; then
-          base=https://github.com/rangertaha/exfil/releases/latest/download
+          base="${releases}/latest/download"
         else
-          base="https://github.com/rangertaha/exfil/releases/download/${VERSION}"
+          base="${releases}/download/${VERSION}"
         fi
         dir="${RUNNER_TEMP}/exfil-bin"
         mkdir -p "$dir"

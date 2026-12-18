@@ -43,6 +43,8 @@ and this project adheres to
 ### Fixed
 
 - `exfil dataset update` exits with 1 when an update fails, instead of 0.
+- The GitHub Action installs the exfil release it came from, not the latest
+  one, so a workflow on `@v0` won't get a 1.x binary when 1.0 comes out.
 - Lockfiles that ship inside installed packages (`node_modules/psl/yarn.lock`,
   `npm/docs/package-lock.json`) are no longer read as the project's own. In a
   Node.js image they made up most of the vulnerability findings, for packages

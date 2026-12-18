@@ -65,20 +65,19 @@ Inputs, all optional:
 | `fail-on` | empty | Fail on findings at or above this severity. Empty never fails |
 | `sarif` | `exfil.sarif` | Where to write the SARIF report. Empty skips it |
 | `upload` | `true` | Upload the SARIF report to code scanning |
-| `version` | `latest` | Which exfil release to install |
+| `version` | the action's release | Which exfil release to install, or `latest` |
 | `args` | empty | Extra arguments for `exfil scan` |
 
 The SARIF upload runs before the gate, so findings show up in code scanning
 even when the job fails. The outputs are `exit-code` and `sarif`.
 
 `@v0` moves to each new 0.x release, so you get fixes and new rules without
-editing the workflow. To stay on one release, pin the release tag and the
-binary together:
+editing the workflow. It installs the binary of the release it points at, so
+a 1.0 release never reaches a workflow on `@v0`. To stay on one release, pin
+its tag:
 
 ```yaml
       - uses: rangertaha/exfil@0.0.3
-        with:
-          version: 0.0.3
 ```
 
 `@main` runs whatever was last pushed, so don't use it in a pipeline you rely
