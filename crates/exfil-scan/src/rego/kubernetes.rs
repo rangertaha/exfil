@@ -10,6 +10,8 @@ pub struct Manifest {
     pub line: u32,
     /// The document, as the check's `input`.
     pub value: Value,
+    /// The document's source.
+    pub text: String,
 }
 
 /// The Kubernetes documents in `text`. A document that does not parse (a
@@ -25,7 +27,11 @@ pub fn manifests(text: &str) -> Vec<Manifest> {
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.is_empty())
             };
-            (named("apiVersion") && named("kind")).then_some(Manifest { line, value })
+            (named("apiVersion") && named("kind")).then_some(Manifest {
+                line,
+                value,
+                text: doc,
+            })
         })
         .collect()
 }

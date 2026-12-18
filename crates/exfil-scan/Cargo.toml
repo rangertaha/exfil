@@ -53,6 +53,7 @@ tempfile = "3"
 semver = "1"
 pep440_rs = "0.7.3"
 cvss = "3.0.0"
+saphyr-parser = "0.4.1"
 
 [lints]
 workspace = true

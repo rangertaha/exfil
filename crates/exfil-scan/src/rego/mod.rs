@@ -24,6 +24,7 @@ pub mod cloudformation;
 pub mod dockerfile;
 pub mod helm;
 pub mod kubernetes;
+mod lines;
 pub mod terraform;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -641,22 +642,22 @@ impl Scanner for RegoScanner {
                 if self.helm.is_none()
                     || !(helm::is_template(path) || helm::is_packaged_template(path))
                 {
-                    inputs.extend(
-                        kubernetes::manifests(text)
-                            .into_iter()
-                            .map(|m| (Input::Kubernetes, shown.clone(), m.line, m.value)),
-                    );
+                    inputs.extend(kubernetes::manifests(text).into_iter().map(|mut m| {
+                        lines::stamp(&mut m.value, &m.text, m.line);
+                        (Input::Kubernetes, shown.clone(), m.line, m.value)
+                    }));
                 }
                 // The same file may also be a CloudFormation template.
-                inputs.extend(
-                    cloudformation::input(text)
-                        .map(|v| (Input::CloudFormation, shown.clone(), 1, v)),
-                );
+                inputs.extend(cloudformation::input(text).map(|mut v| {
+                    lines::stamp(&mut v, text, 1);
+                    (Input::CloudFormation, shown.clone(), 1, v)
+                }));
             }
             FileKind::Json => {
-                inputs.extend(
-                    cloudformation::input(text).map(|v| (Input::CloudFormation, shown, 1, v)),
-                );
+                inputs.extend(cloudformation::input(text).map(|mut v| {
+                    lines::stamp(&mut v, text, 1);
+                    (Input::CloudFormation, shown, 1, v)
+                }));
             }
         }
         let mut out = Vec::new();
@@ -783,7 +784,17 @@ mod tests {
             .iter()
             .find(|m| m.rule == "misconfig:KSV-0009")
             .unwrap();
-        assert_eq!(host.line, 13, "the Deployment's document starts on line 13");
+        // The Deployment starts on line 13; its pod spec, where hostNetwork
+        // is set, on line 20.
+        assert_eq!(host.line, 20);
+    }
+
+    #[test]
+    fn a_finding_is_reported_at_the_container_it_is_about() {
+        let pod = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\nspec:\n  containers:\n  - name: ok\n    image: nginx:1.27\n    securityContext:\n      allowPrivilegeEscalation: false\n  - name: bad\n    image: nginx:1.27\n    securityContext:\n      privileged: true\n      allowPrivilegeEscalation: false\n";
+        let found = scan(&builtin(), "pod.yaml", pod);
+        assert_eq!(rules(&found), ["misconfig:KSV-0017"]);
+        assert_eq!(found[0].line, 11, "the second container starts on line 11");
     }
 
     #[test]

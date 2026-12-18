@@ -167,6 +167,10 @@ and this project adheres to
 
 ### Changed
 
+- Misconfiguration findings in Kubernetes manifests and CloudFormation
+  templates point at the object they're about, such as the container that
+  runs privileged, instead of the top of the document. Trivy's checks get the
+  same `__defsec_metadata` lines they get from Trivy.
 - Scans write results to the store 256 files per transaction instead of
   one, which cuts store time by about a fifth.
 - The MCP tests no longer read or write the user's real catalog.
