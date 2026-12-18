@@ -1,0 +1,4 @@
+# The rules that must fire on each committed corpus file. A file that isn't
+# listed here must stay quiet: anything that fires on it is a false positive.
+"images/located.jpg" = ["exif-gps-location", "exif-camera-owner", "exif-device-serial"]
+"images/edited.svg" = ["xmp-editing-software", "xmp-document-id"]

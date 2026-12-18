@@ -69,6 +69,10 @@ at startup. A new one should:
 ## Reporting bugs and vulnerabilities
 
 - Bugs: open a GitHub issue with steps to reproduce.
+- False positives: attach the smallest file that still fires, with anything
+  private taken out. A fix comes with that file in
+  [`crates/exfil-cli/tests/corpus/false-positives/`](crates/exfil-cli/tests/corpus/README.md),
+  so it stays fixed.
 - Security vulnerabilities: don't open a public issue, follow
   [`SECURITY.md`](SECURITY.md).
 

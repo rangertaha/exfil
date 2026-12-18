@@ -6,8 +6,11 @@
 //! [`KNOWN_FALSE_POSITIVES`] with the reason it isn't fixed yet. A listed one
 //! that stops firing fails too, so the list stays true.
 //!
-//! The files are written at test time instead of committed, because
-//! realistic secrets in the repository would trip secret scanning on push.
+//! Secrets are written at test time instead of committed, because realistic
+//! ones in the repository would trip secret scanning on push. Everything else
+//! is committed under `tests/corpus`, with the rules each file must set off in
+//! its `expect.toml`, so a reported false positive is one file to add (see
+//! its README). A small OCI image is built here and scanned too.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -202,7 +205,109 @@ fn corpus() -> Vec<Case> {
     ]
 }
 
-/// A fixture OSV index: lodash below 4.17.19 is affected.
+/// The committed corpus: every file under `tests/corpus` but its README and
+/// `expect.toml`, by path relative to it, and what `expect.toml` says each
+/// must set off.
+struct Committed {
+    /// Path relative to `tests/corpus`, and contents.
+    files: Vec<(String, Vec<u8>)>,
+    /// `(path, rule)` pairs that must fire.
+    expect: Vec<(String, String)>,
+}
+
+fn committed() -> Committed {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let mut files = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel != "README.md" && rel != "expect.toml" {
+                files.push((rel, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let table: toml::Table =
+        toml::from_str(&std::fs::read_to_string(root.join("expect.toml")).unwrap()).unwrap();
+    let expect = table
+        .iter()
+        .flat_map(|(path, rules)| {
+            assert!(
+                files.iter().any(|(f, _)| f == path),
+                "expect.toml names {path}, which isn't in the corpus"
+            );
+            rules
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(move |r| (path.clone(), r.as_str().unwrap().to_string()))
+        })
+        .collect();
+    Committed { files, expect }
+}
+
+/// An image layer: Debian 12 with a vulnerable OpenSSL, and a lockfile that
+/// came with an installed npm package, which mustn't be read as the image's.
+fn layer() -> Vec<u8> {
+    let files: [(&str, &[u8]); 3] = [
+        ("etc/os-release", b"ID=debian\nVERSION_ID=\"12\"\nPRETTY_NAME=\"Debian 12\"\n"),
+        (
+            "var/lib/dpkg/status",
+            b"Package: libssl3\nStatus: install ok installed\nSource: openssl (3.0.11-1~deb12u1)\nVersion: 3.0.11-1~deb12u1\n",
+        ),
+        (
+            "usr/lib/node_modules/psl/package-lock.json",
+            br#"{"lockfileVersion":3,"packages":{"":{"name":"psl"},"node_modules/lodash":{"version":"4.17.15"}}}"#,
+        ),
+    ];
+    let mut b = tar::Builder::new(Vec::new());
+    for (path, body) in files {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(body.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append_data(&mut h, path, body).unwrap();
+    }
+    b.into_inner().unwrap()
+}
+
+/// An OCI layout holding [`layer`], in `dir`.
+fn oci_image(dir: &Path) {
+    use sha2::{Digest, Sha256};
+    let blobs = dir.join("blobs/sha256");
+    std::fs::create_dir_all(&blobs).unwrap();
+    let put = |bytes: &[u8]| {
+        let hex = hex::encode(Sha256::digest(bytes));
+        std::fs::write(blobs.join(&hex), bytes).unwrap();
+        serde_json::json!({"digest": format!("sha256:{hex}"), "size": bytes.len()})
+    };
+    let config =
+        serde_json::to_vec(&serde_json::json!({"os": "linux", "architecture": "amd64"})).unwrap();
+    let mut manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": put(&config),
+        "layers": [put(&layer())],
+    });
+    manifest["layers"][0]["mediaType"] = "application/vnd.oci.image.layer.v1.tar".into();
+    let mut entry = put(&serde_json::to_vec(&manifest).unwrap());
+    entry["mediaType"] = "application/vnd.oci.image.manifest.v1+json".into();
+    let index = serde_json::json!({"schemaVersion": 2, "manifests": [entry]});
+    std::fs::write(dir.join("index.json"), serde_json::to_vec(&index).unwrap()).unwrap();
+    std::fs::write(dir.join("oci-layout"), br#"{"imageLayoutVersion":"1.0.0"}"#).unwrap();
+}
+
+/// A fixture OSV index: lodash below 4.17.19 is affected, and Debian 12's
+/// OpenSSL below 3.0.11-1~deb12u2.
 fn write_osv(dir: &Path) {
     use exfil_scan::vuln::{
         write_index, Advisory, Ecosystem, Event, Index, IndexMeta, Range, RangeKind,
@@ -238,6 +343,34 @@ fn write_osv(dir: &Path) {
         advisories: 1,
     };
     write_index(dir, &index, &meta).unwrap();
+    let debian = Index {
+        ecosystem: Ecosystem::Debian,
+        by_package: std::collections::HashMap::from([(
+            exfil_scan::vuln::os_key("12", "openssl"),
+            vec![Advisory {
+                id: "DSA-5532-1".into(),
+                aliases: vec!["CVE-2023-5363".into()],
+                summary: String::new(),
+                severity: Some(exfil_core::Severity::High),
+                cvss: None,
+                cwe: vec![],
+                ranges: vec![Range {
+                    kind: RangeKind::Ecosystem,
+                    events: vec![
+                        Event::Introduced("0".into()),
+                        Event::Fixed("3.0.11-1~deb12u2".into()),
+                    ],
+                }],
+                versions: vec![],
+            }],
+        )]),
+    };
+    let meta = IndexMeta {
+        ecosystem: "Debian".into(),
+        downloaded_unix: meta.downloaded_unix,
+        advisories: 1,
+    };
+    write_index(dir, &debian, &meta).unwrap();
 }
 
 #[test]
@@ -255,6 +388,17 @@ fn the_corpus_scores_as_expected() {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, &c.content).unwrap();
     }
+    let Committed {
+        files,
+        expect: committed_expect,
+    } = committed();
+    for (rel, body) in &files {
+        let p = tree.join("corpus").join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, body).unwrap();
+    }
+    let image = base.join("image");
+    oci_image(&image);
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_exfil"))
             .arg("--store")
@@ -270,26 +414,54 @@ fn the_corpus_scores_as_expected() {
         "{}",
         String::from_utf8_lossy(&scan.stderr)
     );
+    let scan = run(&["scan", &format!("oci://{}", image.display())]);
+    assert!(
+        scan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&scan.stderr)
+    );
     let report = run(&["report", "--format", "json"]);
     let v: serde_json::Value = serde_json::from_slice(&report.stdout).expect("json report");
 
     // What fired, as (path relative to the tree, rule). A finding inside an
-    // archive counts against the archive.
+    // archive counts against the archive, and one in the image is
+    // `image!<path in the image>`.
     let root = tree.to_string_lossy().into_owned();
     let got: BTreeSet<(String, String)> = v["findings"]
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|f| {
-            let path = f["path"].as_str()?;
-            let rel = path.strip_prefix(&root)?.trim_start_matches(['/', '\\']);
-            let rel = rel.split('!').next().unwrap_or(rel).replace('\\', "/");
-            Some((rel, f["rule"].as_str()?.to_string()))
+        .map(|f| {
+            let path = f["path"].as_str().unwrap();
+            let rule = f["rule"].as_str().unwrap().to_string();
+            let rel = match path.strip_prefix(&root) {
+                Some(rel) => {
+                    let rel = rel.trim_start_matches(['/', '\\']);
+                    rel.split('!').next().unwrap_or(rel).replace('\\', "/")
+                }
+                None => format!(
+                    "image!{}",
+                    path.rsplit('!')
+                        .next()
+                        .unwrap_or(path)
+                        .trim_start_matches('/')
+                ),
+            };
+            (rel, rule)
         })
         .collect();
     let want: BTreeSet<(String, String)> = cases
         .iter()
         .flat_map(|c| c.expect.iter().map(|r| (c.path.to_string(), r.to_string())))
+        .chain(
+            committed_expect
+                .into_iter()
+                .map(|(p, r)| (format!("corpus/{p}"), r)),
+        )
+        .chain([(
+            "image!var/lib/dpkg/status".to_string(),
+            "vulnerable-dependency".to_string(),
+        )])
         .collect();
     let known: BTreeSet<(String, String)> = KNOWN_FALSE_POSITIVES
         .iter()

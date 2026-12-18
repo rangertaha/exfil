@@ -42,6 +42,7 @@ sha2 = "0.11"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tiny_http = "0.12"
 flate2 = "1"
+tar = "0.4"
 hex = "0.4"
 
 [lints]
