@@ -73,6 +73,8 @@ pub const PLUGIN_SCHEMA: exfil_config::PluginSchema = exfil_config::PluginSchema
 /// The largest page body a crawl keeps. A page over it is skipped, not read
 /// whole into memory.
 const MAX_PAGE_BYTES: u64 = 8 << 20;
+/// Bytes of pages one crawl keeps in all, the same as a rendered crawl.
+const MAX_TOTAL_BYTES: usize = 256 << 20;
 
 /// Default cap on pages fetched in one crawl.
 const DEFAULT_MAX_PAGES: usize = 64;
@@ -128,8 +130,19 @@ pub fn set_login(login: Login) {
     *LOGIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(login).filter(|l| !l.is_empty());
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// A test's login, for that test's task only, so tests that crawl don't
+    /// see each other's.
+    pub(crate) static TEST_LOGIN: Option<Login>;
+}
+
 /// The credentials set with [`set_login`], if any.
 pub(crate) fn login() -> Option<Login> {
+    #[cfg(test)]
+    if let Ok(login) = TEST_LOGIN.try_with(Clone::clone) {
+        return login;
+    }
     LOGIN.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
@@ -177,14 +190,15 @@ pub(crate) async fn sitemap_pages(
     client: &reqwest::Client,
     base: &str,
     origin: &str,
+    creds: Option<&str>,
+    limit: usize,
 ) -> Vec<String> {
     if !SITEMAPS.load(Ordering::SeqCst) {
         return Vec::new();
     }
     let mut maps = vec![format!("{base}/sitemap.xml")];
     pace().await;
-    if let Ok(Some((_, robots))) = fetch(client, &format!("{base}/robots.txt"), Some(origin)).await
-    {
+    if let Ok(Some((_, robots))) = fetch(client, &format!("{base}/robots.txt"), creds).await {
         for line in robots.lines() {
             let line = line.trim();
             if let Some((key, value)) = line.split_once(':') {
@@ -198,14 +212,15 @@ pub(crate) async fn sitemap_pages(
         }
     }
     let mut pages = Vec::new();
+    let mut listed = std::collections::HashSet::new();
     let mut read = 0;
     while let Some(map) = maps.pop() {
-        if read >= MAX_SITEMAPS {
+        if read >= MAX_SITEMAPS || pages.len() >= limit {
             break;
         }
         read += 1;
         pace().await;
-        let Ok(Some((_, xml))) = fetch(client, &map, Some(origin)).await else {
+        let Ok(Some((_, xml))) = fetch(client, &map, creds).await else {
             continue;
         };
         let index = xml.contains("<sitemapindex");
@@ -215,7 +230,7 @@ pub(crate) async fn sitemap_pages(
             }
             if index {
                 maps.push(loc);
-            } else if !pages.contains(&loc) {
+            } else if pages.len() < limit && listed.insert(loc.clone()) {
                 pages.push(loc);
             }
         }
@@ -243,12 +258,11 @@ impl WebFs {
     /// Crawl `seed` breadth-first (same host), following links up to `max_pages`
     /// pages and `max_depth` link hops, caching each page body.
     pub async fn crawl(seed: &str, max_pages: usize, max_depth: usize) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .user_agent("exfil-crawler")
-            .build()
-            .context("build HTTP client")?;
         let mut origin = host_of(seed).context("seed URL has no host")?;
+        // The login goes to the seed's own origin only, even when the seed
+        // redirects elsewhere and the crawl follows it there.
+        let mut creds = site_base(seed);
+        let client = client(Duration::from_secs(10), creds.clone())?;
         let cap = if max_pages == 0 {
             DEFAULT_MAX_PAGES
         } else {
@@ -262,12 +276,13 @@ impl WebFs {
         seen.insert(seed.to_string());
 
         let mut sitemaps_read = false;
+        let mut total = 0usize;
         while let Some((url, depth)) = queue.pop_front() {
             if pages.len() >= cap {
                 break;
             }
             pace().await;
-            let Ok(Some((url, body))) = fetch(&client, &url, Some(&origin)).await else {
+            let Ok(Some((url, body))) = fetch(&client, &url, creds.as_deref()).await else {
                 continue; // skip unreachable and oversized pages
             };
             // A seed that redirects (http -> https, apex -> www) names the site
@@ -277,6 +292,10 @@ impl WebFs {
             if depth == 0 && pages.is_empty() {
                 if let Some(h) = landed.clone() {
                     origin = h;
+                }
+                // An http seed that moved to https keeps its login there.
+                if is_upgrade(creds.as_deref(), site_base(&url).as_deref()) {
+                    creds = site_base(&url);
                 }
             } else if landed.as_deref() != Some(origin.as_str()) {
                 continue;
@@ -301,12 +320,20 @@ impl WebFs {
             if !sitemaps_read && max_depth > 0 {
                 sitemaps_read = true;
                 if let Some(base) = site_base(&url) {
-                    for page in sitemap_pages(&client, &base, &origin).await {
+                    let room = cap.saturating_sub(pages.len());
+                    for page in sitemap_pages(&client, &base, &origin, creds.as_deref(), room).await
+                    {
                         if seen.insert(page.clone()) {
                             queue.push_back((page, 1));
                         }
                     }
                 }
+            }
+            // Kept in memory until the scan reads them, so the crawl stops
+            // at a total, however many pages it may still visit.
+            total += body.len();
+            if total > MAX_TOTAL_BYTES {
+                break;
             }
             pages.insert(url, body.into_bytes());
         }
@@ -336,18 +363,20 @@ impl RemoteFs for WebFs {
     }
 }
 
-/// Fetch a URL, following redirects: the URL it landed on and its body as
+/// GET `url`, following redirects: the URL it landed on and its body as
 /// text. `Ok(None)` when the body is over [`MAX_PAGE_BYTES`].
-/// GET `url`. A request to `origin` carries the [`login`] credentials;
-/// reqwest drops them if a redirect leaves the host.
-async fn fetch(
+///
+/// The [`login`] credentials go only to `creds`, the seed's exact origin
+/// (`scheme://host[:port]`), never to another host, scheme or port, and the
+/// client from [`client`] won't follow a redirect that would carry them off.
+pub(crate) async fn fetch(
     client: &reqwest::Client,
     url: &str,
-    origin: Option<&str>,
+    creds: Option<&str>,
 ) -> Result<Option<(String, String)>> {
     let mut req = client.get(url);
-    if let (Some(login), Some(origin)) = (login(), origin) {
-        if host_of(url).as_deref() == Some(origin) {
+    if let (Some(login), Some(creds)) = (login(), creds) {
+        if site_base(url).as_deref() == Some(creds) {
             for (name, value) in &login.headers {
                 req = req.header(name.as_str(), value.as_str());
             }
@@ -374,6 +403,43 @@ async fn fetch(
         }
     }
     Ok(Some((landed, String::from_utf8_lossy(&body).into_owned())))
+}
+
+/// An HTTP client for crawling. With a login set, a request to the seed's
+/// origin `creds` doesn't follow a redirect to any other origin: reqwest
+/// strips only a few standard headers on a cross-host redirect, so an
+/// `X-Api-Key` would go along. http to https on the same host is allowed.
+pub(crate) fn client(timeout: Duration, creds: Option<String>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .user_agent("exfil-crawler");
+    if login().is_some() {
+        builder = builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            let from = attempt
+                .previous()
+                .first()
+                .and_then(|u| site_base(u.as_str()));
+            let to = site_base(attempt.url().as_str());
+            let carried = from.is_some() && from == creds;
+            if carried && to != creds && !is_upgrade(from.as_deref(), to.as_deref()) {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }));
+    }
+    builder.build().context("build HTTP client")
+}
+
+/// `http://h` to `https://h`, the same site over TLS.
+fn is_upgrade(from: Option<&str>, to: Option<&str>) -> bool {
+    match (from.and_then(|f| f.strip_prefix("http://")), to) {
+        (Some(host), Some(to)) => to == format!("https://{host}"),
+        _ => false,
+    }
 }
 
 /// `scheme://host[:port]` of a URL.
@@ -722,11 +788,65 @@ mod tests {
                 let _ = req.respond(tiny_http::Response::from_string(body));
             }
         });
-        set_login(Login::parse(&["session=abc".into()], &["X-Api-Key: k1".into()]).unwrap());
-        let fs = WebFs::crawl(&format!("{base}/"), 5, 2).await;
-        set_login(Login::default());
-        let fs = fs.unwrap();
+        let login = Login::parse(&["session=abc".into()], &["X-Api-Key: k1".into()]).unwrap();
+        let fs = TEST_LOGIN
+            .scope(Some(login), WebFs::crawl(&format!("{base}/"), 5, 2))
+            .await
+            .unwrap();
         let page = fs.read(&format!("{base}/account")).await.unwrap();
         assert_eq!(String::from_utf8_lossy(&page), "<html>signed in</html>");
+    }
+
+    /// The login goes to the seed's own origin and nowhere else: not to the
+    /// same host on another port by a link, nor to it by a redirect.
+    #[tokio::test]
+    async fn credentials_stay_with_the_seed_s_origin() {
+        let other = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let other_base = format!("http://{}", other.server_addr().to_ip().unwrap());
+        let leaked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw = leaked.clone();
+        std::thread::spawn(move || {
+            for req in other.incoming_requests() {
+                if req.headers().iter().any(|h| {
+                    let n = h.field.as_str().as_str().to_ascii_lowercase();
+                    n == "cookie" || n == "x-api-key"
+                }) {
+                    saw.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let _ = req.respond(tiny_http::Response::from_string("other"));
+            }
+        });
+        let seed = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let seed_base = format!("http://{}", seed.server_addr().to_ip().unwrap());
+        let to_other = other_base.clone();
+        std::thread::spawn(move || {
+            for req in seed.incoming_requests() {
+                let resp = match req.url() {
+                    "/" => tiny_http::Response::from_string(format!(
+                        "<a href=\"{to_other}/linked\">x</a> <a href=\"/hop\">y</a>"
+                    )),
+                    "/hop" => tiny_http::Response::from_string("")
+                        .with_status_code(302)
+                        .with_header(
+                            tiny_http::Header::from_bytes(
+                                &b"Location"[..],
+                                format!("{to_other}/redirected").as_bytes(),
+                            )
+                            .unwrap(),
+                        ),
+                    _ => tiny_http::Response::from_string(""),
+                };
+                let _ = req.respond(resp);
+            }
+        });
+        let login = Login::parse(&["session=abc".into()], &["X-Api-Key: k1".into()]).unwrap();
+        TEST_LOGIN
+            .scope(Some(login), WebFs::crawl(&format!("{seed_base}/"), 10, 2))
+            .await
+            .unwrap();
+        assert!(
+            !leaked.load(std::sync::atomic::Ordering::SeqCst),
+            "credentials reached {other_base}"
+        );
     }
 }

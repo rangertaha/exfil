@@ -57,6 +57,16 @@ fn is_source(callee: &str) -> bool {
         || callee.contains("params")
 }
 
+/// Whether `ident`, a bare name in `lang`, is untrusted input on its own:
+/// Ruby's `params` and `gets` parse as identifiers, not calls. By language,
+/// since `params` elsewhere is usually an ordinary parameter.
+fn is_source_ident(lang: &str, ident: &str) -> bool {
+    match lang {
+        "ruby" => matches!(ident, "params" | "gets" | "ARGV" | "ENV"),
+        _ => false,
+    }
+}
+
 /// A taint sink: the rule and classification if untrusted data reaches it.
 struct TaintSink {
     rule: &'static str,
@@ -122,7 +132,8 @@ impl TaintScanner {
         // references a tainted variable.
         let mut tainted: HashSet<&str> = HashSet::new();
         for a in &ast.assigns {
-            let from_source = a.rhs_calls.iter().any(|c| is_source(c));
+            let from_source = a.rhs_calls.iter().any(|c| is_source(c))
+                || a.rhs_idents.iter().any(|i| is_source_ident(&ast.lang, i));
             let from_tainted = a.rhs_idents.iter().any(|i| tainted.contains(i.as_str()));
             if from_source || from_tainted {
                 tainted.insert(a.target.as_str());
@@ -136,7 +147,8 @@ impl TaintScanner {
                 continue;
             };
             let via_var = c.arg_idents.iter().any(|i| tainted.contains(i.as_str()));
-            let direct = c.arg_calls.iter().any(|x| is_source(x));
+            let direct = c.arg_calls.iter().any(|x| is_source(x))
+                || c.arg_idents.iter().any(|i| is_source_ident(&ast.lang, i));
             if via_var || direct {
                 let how = if direct {
                     "untrusted input passed directly"
@@ -216,6 +228,23 @@ mod tests {
         let m = taint("m.py", "a = request.args.get('x')\nb = a\neval(b)\n");
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].rule, "taint-code-injection");
+    }
+
+    #[test]
+    fn ruby_params_and_gets_are_sources() {
+        for src in [
+            "c = params[:cmd]\nsystem(c)\n",
+            "c = gets.chomp\nsystem(c)\n",
+        ] {
+            let m = taint("s.rb", src);
+            assert_eq!(m.len(), 1, "{src}: {m:?}");
+        }
+        // Elsewhere `params` is an ordinary name.
+        let m = taint(
+            "s.js",
+            "function f(params) { child_process.exec(params); }\n",
+        );
+        assert!(m.is_empty(), "{m:?}");
     }
 
     #[test]

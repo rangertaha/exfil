@@ -220,6 +220,23 @@ fn offset_in(outer: &str, inner: &str) -> Option<usize> {
 #[serde(transparent)]
 pub struct Snippet(String);
 
+/// `line[from..to]` onto `out`, with the parts inside `mask` (sorted byte
+/// ranges, at character boundaries) redacted: what's cut at the window's
+/// edge is masked too.
+fn push_masked(out: &mut String, line: &str, from: usize, to: usize, mask: &[(usize, usize)]) {
+    let mut at = from;
+    for &(start, end) in mask {
+        let (start, end) = (start.max(at), end.min(to));
+        if start >= end {
+            continue;
+        }
+        out.push_str(&line[at..start]);
+        out.push_str(&redact(&line[start..end]));
+        at = end;
+    }
+    out.push_str(&line[at..to]);
+}
+
 impl Snippet {
     /// Prose the scanner wrote about what it found, e.g. `call to eval (code
     /// injection)`. Carries no unreviewed file content, so it passes through.
@@ -233,11 +250,32 @@ impl Snippet {
     /// `col` is the 1-based character column the match starts at, as
     /// [`Match::col`] records it.
     pub fn around(line: &str, col: u32, matched: &str, policy: SnippetPolicy) -> Self {
-        let shown = match policy {
-            SnippetPolicy::ShowSecrets => matched.to_string(),
-            SnippetPolicy::Redact => redact(matched),
+        Self::around_among(line, col, matched, &[], policy)
+    }
+
+    /// [`around`](Self::around) for a match that shares its line with
+    /// `others` (slices of `line`, other rules' matches). Those are masked
+    /// too where the window shows them, so a finding for one key doesn't
+    /// print the next key on the line in full.
+    pub fn around_among(
+        line: &str,
+        col: u32,
+        matched: &str,
+        others: &[&str],
+        policy: SnippetPolicy,
+    ) -> Self {
+        let (shown, mask) = match policy {
+            SnippetPolicy::ShowSecrets => (matched.to_string(), Vec::new()),
+            SnippetPolicy::Redact => {
+                let mut mask: Vec<(usize, usize)> = others
+                    .iter()
+                    .filter_map(|o| offset_in(line, o).map(|at| (at, at + o.len())))
+                    .collect();
+                mask.sort_unstable();
+                (redact(matched), mask)
+            }
         };
-        Self::render(line, col, matched, shown)
+        Self::render(line, col, matched, shown, &mask)
     }
 
     /// A located match whose matched text is a keyword, not a value (e.g. a log
@@ -246,7 +284,30 @@ impl Snippet {
     /// Windowed like [`around`](Self::around) but never masked: there is nothing
     /// secret in it, and masking it would hide what was found.
     pub fn in_line(line: &str, col: u32, matched: &str) -> Self {
-        Self::render(line, col, matched, matched.to_string())
+        Self::render(line, col, matched, matched.to_string(), &[])
+    }
+
+    /// [`in_line`](Self::in_line), with `mask` (slices of `line`, such as a
+    /// password on the same log line) redacted where the window shows them.
+    pub fn in_line_among(line: &str, col: u32, matched: &str, mask: &[&str]) -> Self {
+        let mut spans: Vec<(usize, usize)> = mask
+            .iter()
+            .filter_map(|m| offset_in(line, m).map(|at| (at, at + m.len())))
+            .collect();
+        spans.sort_unstable();
+        Self::render(line, col, matched, matched.to_string(), &spans)
+    }
+
+    /// Text from the scanned file that isn't a located match, such as an
+    /// install hook's script, held to [`MAX_SNIPPET_CHARS`]. Mask any
+    /// secrets in it first.
+    pub fn quote(text: impl Into<String>) -> Self {
+        let text = text.into();
+        if text.chars().count() <= MAX_SNIPPET_CHARS {
+            return Self(text);
+        }
+        let kept: String = text.chars().take(MAX_SNIPPET_CHARS).collect();
+        Self(format!("{kept}…"))
     }
 
     /// Rebuild `line` with `shown` in place of the match, windowed around it.
@@ -255,7 +316,7 @@ impl Snippet {
     /// a match a megabyte into a minified line costs its context, not the
     /// line. When `matched` is a slice of `line` (as scanners pass it) its
     /// place is read off the slice; otherwise it is found by `col`.
-    fn render(line: &str, col: u32, matched: &str, shown: String) -> Self {
+    fn render(line: &str, col: u32, matched: &str, shown: String, mask: &[(usize, usize)]) -> Self {
         let shown_len = shown.chars().count();
         let (start, end) = match offset_in(line, matched) {
             Some(at) => (at, at + matched.len()),
@@ -291,9 +352,9 @@ impl Snippet {
         if from > 0 {
             out.push('…');
         }
-        out.push_str(&line[from..start]);
+        push_masked(&mut out, line, from, start, mask);
         out.push_str(&shown);
-        out.push_str(&line[end..to]);
+        push_masked(&mut out, line, end, to, mask);
         if to < line.len() {
             out.push('…');
         }
@@ -359,7 +420,7 @@ impl std::fmt::Display for Snippet {
 /// Enough to tell findings apart and match a credential you are rotating, not
 /// enough to use it. 16+ chars keep four at each end, shorter ones keep one,
 /// and 8 or fewer become all bullets.
-fn redact(value: &str) -> String {
+pub fn redact(value: &str) -> String {
     let chars: Vec<char> = value.chars().collect();
     if chars.len() <= 8 {
         return "•".repeat(chars.len().max(1));
@@ -593,14 +654,14 @@ mod tests {
                     let col = line[..start].chars().count() as u32 + 1;
                     let shown = "#".repeat(matched.chars().count().min(9));
                     assert_eq!(
-                        Snippet::render(line, col, matched, shown.clone()).0,
+                        Snippet::render(line, col, matched, shown.clone(), &[]).0,
                         render_reference(line, col, matched, shown.clone()).0,
                         "slice at {start}+{len}"
                     );
                     // A match that is not a slice of the line goes by `col`.
                     let owned = matched.to_string();
                     assert_eq!(
-                        Snippet::render(line, col, &owned, shown.clone()).0,
+                        Snippet::render(line, col, &owned, shown.clone(), &[]).0,
                         render_reference(line, col, &owned, shown).0,
                     );
                 }

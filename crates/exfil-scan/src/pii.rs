@@ -170,7 +170,11 @@ fn in_url_credentials(hit: &crate::text::Hit) -> bool {
         .char_indices()
         .rfind(|&(_, c)| c.is_whitespace() || "\"'`<>(".contains(c))
         .map_or(before, |(i, c)| &before[i + c.len_utf8()..]);
-    token.contains("://")
+    // Only userinfo, straight after `://`: an address in a path or query
+    // (`?email=alice@corp.com`) is still an address.
+    token
+        .rsplit_once("://")
+        .is_some_and(|(_, rest)| !rest.contains(['/', '?', '#']))
 }
 
 /// Mask a card-like value PCI-style (last four digits), or `None` when `raw`
@@ -228,7 +232,9 @@ fn card_window(raw: &str) -> Option<(usize, usize)> {
 
 fn luhn_valid(raw: &str) -> bool {
     let ds: Vec<u32> = raw.chars().filter_map(|c| c.to_digit(10)).collect();
-    if ds.len() < 13 || ds.len() > 19 {
+    // No card number starts with 0, and all-zero is a placeholder that
+    // passes the checksum.
+    if ds.len() < 13 || ds.len() > 19 || ds[0] == 0 {
         return false;
     }
     let mut sum = 0u32;
@@ -319,6 +325,16 @@ mod tests {
 
     /// A card is found with a CVV, expiry or reference number next to it, at
     /// the card's own column.
+    #[test]
+    fn an_address_in_a_url_s_query_is_still_an_address_and_zeros_aren_t_a_card() {
+        let m = scan("https://x.com/unsub?email=alice@corp.com\n");
+        assert!(m.iter().any(|m| m.rule == "pii-email"), "{m:?}");
+        let m = scan("postgres://admin:hunter2@db.internal/app\n");
+        assert!(!m.iter().any(|m| m.rule == "pii-email"), "{m:?}");
+        assert!(!luhn_valid("0000 0000 0000 0000"));
+        assert!(luhn_valid("4111 1111 1111 1111"));
+    }
+
     #[test]
     fn a_card_next_to_other_digits_is_found() {
         for (src, col) in [

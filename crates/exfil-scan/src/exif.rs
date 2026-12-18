@@ -131,7 +131,7 @@ impl Scanner for ExifScanner {
                 RULE_SOFTWARE,
                 Severity::Info,
                 "CWE-200",
-                Snippet::describe(format!("made with {tool}")),
+                Snippet::quote(format!("made with {tool}")),
             ));
         }
         if let Some(id) = found.document_id {

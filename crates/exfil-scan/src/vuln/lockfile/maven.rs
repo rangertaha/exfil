@@ -26,7 +26,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 
 use super::xml;
-use super::Parsed;
+use super::{Parsed, Unresolved};
 use crate::vuln::Ecosystem;
 
 const ECO: Ecosystem = Ecosystem::Maven;
@@ -48,7 +48,7 @@ fn push_maven(out: &mut Parsed, name: &str, version: &str, line: u32) {
         || version.starts_with(['[', '('])
         || dynamic(version)
     {
-        out.unparsed.push(format!("{name}@{version}"));
+        out.unparsed.push(Unresolved::new(name, version, line));
     } else {
         out.push(ECO, name, version, line);
     }
@@ -184,7 +184,8 @@ pub(super) fn pom_xml(content: &str) -> Parsed {
                 Some(v) => (v.clone(), d.line),
                 None => {
                     // Managed by a parent POM this file doesn't include.
-                    out.unparsed.push(format!("{name}@(managed)"));
+                    out.unparsed
+                        .push(Unresolved::new(&name, "(managed)", d.line));
                     continue;
                 }
             },
@@ -372,7 +373,9 @@ pub(super) fn version_catalog(content: &str) -> Result<Parsed> {
         match version {
             Some(v) => push_maven(&mut out, &module, &v, line),
             // Versioned by a platform or BOM elsewhere.
-            None => out.unparsed.push(format!("{module}@(managed)")),
+            None => out
+                .unparsed
+                .push(Unresolved::new(&module, "(managed)", line)),
         }
     }
     Ok(out)

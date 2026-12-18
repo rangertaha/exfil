@@ -1134,26 +1134,35 @@ pub async fn check_whois(
     let domains = store.indicator_domains().await?;
     let today = exfil_scan::whois::today_epoch_days();
     let mut flagged = Vec::new();
+    // One lookup per registrable domain, however many files name it or its
+    // subdomains. None is a lookup that failed.
+    let mut replies: std::collections::HashMap<String, Option<String>> = Default::default();
     for (hash, list) in domains {
         for domain in list {
-            let d = domain.clone();
-            let finding = tokio::task::spawn_blocking(move || {
-                let whois = exfil_scan::whois::lookup(&d).ok()?;
-                exfil_scan::whois::check(&whois, &d, today, recent_days, "whois")
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some(m) = finding {
+            let key = exfil_scan::domain::registrable(&domain).unwrap_or_else(|| domain.clone());
+            if !replies.contains_key(&key) {
+                let d = key.clone();
+                let reply = tokio::task::spawn_blocking(move || exfil_scan::whois::lookup(&d).ok())
+                    .await
+                    .ok()
+                    .flatten();
+                replies.insert(key.clone(), reply);
+            }
+            let Some(Some(whois)) = replies.get(&key) else {
+                continue;
+            };
+            if let Some(m) = exfil_scan::whois::check(whois, &domain, today, recent_days, "whois") {
                 store.add_finding(&m, &hash).await?;
                 flagged.push(domain);
             }
         }
     }
-    Ok(FlaggedResult {
-        message: format!("{} newly-registered domain(s)", flagged.len()),
-        flagged,
-    })
+    let failed = replies.values().filter(|r| r.is_none()).count();
+    let mut message = format!("{} newly-registered domain(s)", flagged.len());
+    if failed > 0 {
+        message.push_str(&format!("; {failed} lookup(s) failed and weren't checked"));
+    }
+    Ok(FlaggedResult { message, flagged })
 }
 
 // ── Store maintenance ────────────────────────────────────────────────────────

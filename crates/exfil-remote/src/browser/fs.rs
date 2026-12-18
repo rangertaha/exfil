@@ -165,13 +165,11 @@ impl BrowserFs {
         limits: Limits,
     ) -> Result<BrowserFs> {
         let origin = host_of(seed).context("seed URL has no host")?;
+        // The login goes to the seed's own origin only.
+        let creds = crate::web::site_base(seed);
         // Built before Chrome starts: past that point an early return would
         // skip ending Chrome and removing its profile.
-        let client = reqwest::Client::builder()
-            .timeout(limits.page_timeout)
-            .user_agent("exfil-crawler")
-            .build()
-            .context("build HTTP client")?;
+        let client = crate::web::client(limits.page_timeout, creds.clone())?;
         // Counted from here, not from the first page: a Ctrl-C while Chrome
         // is still starting must wait for it, and its profile, to go too.
         let running = super::Running::start();
@@ -235,6 +233,7 @@ impl BrowserFs {
 
         let mut crawl = Crawl {
             origin,
+            creds,
             limits,
             client,
             cap: Capture::default(),
@@ -446,6 +445,8 @@ fn end_helpers(_profile: &Path) {}
 struct Crawl {
     /// The host navigation stays on.
     origin: String,
+    /// The seed's own origin, the only one the login goes to.
+    creds: Option<String>,
     limits: Limits,
     /// For what Chrome will not hand over: source maps, non-HTML pages.
     client: reqwest::Client,
@@ -503,7 +504,14 @@ impl Crawl {
             // link deep.
             if visited == 1 && max_depth > 0 && final_host == self.origin {
                 if let Some(base) = crate::web::site_base(&final_url) {
-                    let listed = crate::web::sitemap_pages(&self.client, &base, &self.origin).await;
+                    let listed = crate::web::sitemap_pages(
+                        &self.client,
+                        &base,
+                        &self.origin,
+                        self.creds.as_deref(),
+                        max_pages,
+                    )
+                    .await;
                     for page in listed {
                         if seen.insert(page.clone()) {
                             queue.push_back((page, 1));

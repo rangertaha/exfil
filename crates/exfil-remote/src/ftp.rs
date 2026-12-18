@@ -70,11 +70,13 @@ impl Server {
                 ("anonymous".to_string(), "anonymous@".to_string())
             } else {
                 (
-                    decode(url.username()),
-                    url.password().map(decode).unwrap_or_default(),
+                    exfil_source::http::percent_decode(url.username()),
+                    url.password()
+                        .map(exfil_source::http::percent_decode)
+                        .unwrap_or_default(),
                 )
             };
-            let path = decode(url.path());
+            let path = exfil_source::http::percent_decode(url.path());
             let path = path.trim_end_matches('/');
             Ok(Server {
                 host,
@@ -647,28 +649,6 @@ fn pasv_port(text: &str) -> Option<u16> {
         [_, _, _, _, hi, lo] if hi < 256 && lo < 256 => Some(hi * 256 + lo),
         _ => None,
     }
-}
-
-/// Undo a URL's percent-encoding.
-fn decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if let Some(b) = s
-                .get(i + 1..i + 3)
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-            {
-                out.push(b);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]

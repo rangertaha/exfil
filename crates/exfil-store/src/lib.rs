@@ -1914,11 +1914,11 @@ pub fn node_label(kind: &str, data: &serde_json::Value) -> Option<String> {
 
 /// blake3 of name and pattern, so a rule in two datasets is stored once.
 fn rule_id(rule: &Rule) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(rule.name.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(rule.pattern.as_bytes());
-    hasher.finalize().to_hex().to_string()
+    // The whole rule, not just its name and pattern: two datasets with the
+    // same pattern at different severities keep a record each, instead of
+    // the last one written changing the other's findings.
+    let data = serde_json::to_vec(rule).unwrap_or_default();
+    blake3::hash(&data).to_hex().to_string()
 }
 
 /// What the stat cache knows about a stored file. Same size and mtime means
@@ -2585,6 +2585,43 @@ mod tests {
             cwe: Some("CWE-798".into()),
             cve: None,
         }
+    }
+
+    #[tokio::test]
+    async fn one_dataset_s_severity_doesn_t_change_another_s_rule() {
+        let dir = std::env::temp_dir().join(format!("exfil-catalog-sev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir, DB_CATALOG).await.unwrap();
+        let corp = rule("aws-key", r"AKIA[0-9A-Z]{16}");
+        let low = Rule {
+            severity: Some(exfil_core::Severity::Low),
+            ..corp.clone()
+        };
+        for (name, r) in [("corp", corp), ("community", low)] {
+            store
+                .upsert_dataset(&Dataset {
+                    name: name.into(),
+                    rules: vec![r],
+                })
+                .await
+                .unwrap();
+        }
+        let mut sev: Vec<_> = store
+            .all_rules()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.severity)
+            .collect();
+        sev.sort_by_key(|s| format!("{s:?}"));
+        assert_eq!(
+            sev,
+            [
+                Some(exfil_core::Severity::High),
+                Some(exfil_core::Severity::Low)
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

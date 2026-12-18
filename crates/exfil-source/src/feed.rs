@@ -111,8 +111,8 @@ async fn fetch_taxii(name: &str, endpoint: &str) -> Result<Dataset> {
         let mut req = client
             .get(parsed.clone())
             .header(reqwest::header::ACCEPT, ACCEPT_TAXII);
-        if !parsed.username().is_empty() {
-            req = req.basic_auth(parsed.username(), parsed.password());
+        if let Some((user, pass)) = crate::http::userinfo(&parsed) {
+            req = req.basic_auth(user, pass);
         }
         let resp = req
             .send()
@@ -250,8 +250,25 @@ fn stix_iocs(v: &serde_json::Value, feed: &str) -> Vec<Rule> {
         None => vec![v],
     };
     let mut rules = Vec::new();
+    let now = crate::published::rfc3339(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    );
     for obj in objects {
         if obj.get("type").and_then(|t| t.as_str()) != Some("indicator") {
+            continue;
+        }
+        // Withdrawn by its producer, or past its end: no longer a sign of
+        // anything. STIX times are UTC, so the date and time compare as text.
+        let revoked = obj.get("revoked").and_then(|r| r.as_bool()) == Some(true);
+        let expired = obj
+            .get("valid_until")
+            .and_then(|t| t.as_str())
+            .and_then(|t| t.get(..19))
+            .is_some_and(|t| now.get(..19).is_some_and(|n| t < n));
+        if revoked || expired {
             continue;
         }
         if let Some(pattern) = obj.get("pattern").and_then(|p| p.as_str()) {
@@ -278,6 +295,8 @@ fn stix_pattern_iocs(pattern: &str, feed: &str) -> Vec<Rule> {
     for cap in net.captures_iter(pattern) {
         let scheme = match &cap[1] {
             "domain-name" => "domain",
+            // A network (`198.51.100.0/24`) can't match one address exactly.
+            "ipv4-addr" | "ipv6-addr" if cap[2].contains('/') => continue,
             "ipv4-addr" | "ipv6-addr" => "ip",
             "url" => "url",
             _ => continue,
@@ -309,8 +328,12 @@ fn misp_iocs(v: &serde_json::Value, feed: &str, rules: &mut Vec<Rule>) {
                 map.get("type").and_then(|x| x.as_str()),
                 map.get("value").and_then(|x| x.as_str()),
             ) {
-                if let Some(scheme) = misp_scheme(ty) {
-                    rules.push(ioc_rule(feed, format!("{scheme}:{value}")));
+                // A composite (`filename|sha256`, `ip-dst|port`) pairs each
+                // part of the type with the same part of the value.
+                for (ty, value) in ty.split('|').zip(value.split('|')) {
+                    if let Some(scheme) = misp_scheme(ty) {
+                        rules.push(ioc_rule(feed, format!("{scheme}:{value}")));
+                    }
                 }
             }
             for child in map.values() {
@@ -331,7 +354,9 @@ fn misp_scheme(ty: &str) -> Option<&'static str> {
     match ty {
         "domain" | "hostname" => Some("domain"),
         "ip-src" | "ip-dst" | "ip" => Some("ip"),
-        "url" | "uri" | "link" => Some("url"),
+        // Not `link`, a reference to a report about the event, nor `uri`, a
+        // bare path: neither is an address the threat used.
+        "url" => Some("url"),
         "md5" => Some("md5"),
         "sha1" => Some("sha1"),
         "sha256" => Some("sha256"),
@@ -524,117 +549,23 @@ fn iocs_from_indicators(ind: &exfil_task::Indicators, feed: &str) -> Vec<Rule> {
     rules
 }
 
-/// Parse a YARA source file into one rule per `rule <name> { … }` block. Each
-/// becomes a `Rule` whose pattern is `yara:<block source>`; the scan pipeline
-/// collects those and compiles them into the YARA scanner.
+/// A YARA source file as one rule, whole: its `import`s, comments and rules
+/// together, the way signature-base's files are kept. Split into blocks, a
+/// rule would lose the `import "pe"` it needs, and a comment mentioning a
+/// rule could be taken for one. The YARA scanner names each finding after
+/// the rule that matched.
 fn parse_yara(source: &str, feed: &str) -> Vec<Rule> {
-    split_yara_rules(source)
-        .into_iter()
-        .map(|(name, block)| Rule {
-            name: format!("yara:{name}"),
-            pattern: format!("yara:{block}"),
-            description: format!("YARA rule from feed {feed}"),
-            severity: Some(Severity::High),
-            cwe: None,
-            cve: None,
-        })
-        .collect()
-}
-
-/// Split YARA source into `(rule_name, block_source)` pairs by matching braces,
-/// skipping braces inside strings and `//` / `/* */` comments. Not a full
-/// YARA parser.
-fn split_yara_rules(source: &str) -> Vec<(String, String)> {
-    let chars: Vec<char> = source.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let Some(kw) = find_keyword(&chars, i, "rule") else {
-            break;
-        };
-        let mut j = kw + 4;
-        while j < chars.len() && chars[j].is_whitespace() {
-            j += 1;
-        }
-        let name_start = j;
-        while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
-            j += 1;
-        }
-        let name: String = chars[name_start..j].iter().collect();
-        // Find the opening brace, then its balanced close (string/comment aware).
-        while j < chars.len() && chars[j] != '{' {
-            j += 1;
-        }
-        if j >= chars.len() {
-            break;
-        }
-        let end = match_braces(&chars, j);
-        let block: String = chars[kw..end].iter().collect();
-        if !name.is_empty() {
-            out.push((name, block.trim().to_string()));
-        }
-        i = end;
+    if !source.contains("rule") {
+        return Vec::new();
     }
-    out
-}
-
-/// Whether `word` starts at index `at` in `chars` on a word boundary.
-fn find_keyword(chars: &[char], from: usize, word: &str) -> Option<usize> {
-    let w: Vec<char> = word.chars().collect();
-    let mut i = from;
-    while i + w.len() <= chars.len() {
-        let before_ok = i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_');
-        let after = i + w.len();
-        let after_ok =
-            after >= chars.len() || !(chars[after].is_alphanumeric() || chars[after] == '_');
-        if before_ok && after_ok && chars[i..after] == w[..] {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Given the index of `{`, return the index just past its matching `}`, tracking
-/// nesting while ignoring braces in strings and comments.
-fn match_braces(chars: &[char], open: usize) -> usize {
-    let mut depth = 0usize;
-    let mut i = open;
-    while i < chars.len() {
-        match chars[i] {
-            '"' => {
-                i += 1;
-                while i < chars.len() && chars[i] != '"' {
-                    if chars[i] == '\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-            }
-            '/' if i + 1 < chars.len() && chars[i + 1] == '/' => {
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-            }
-            '/' if i + 1 < chars.len() && chars[i + 1] == '*' => {
-                i += 2;
-                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                    i += 1;
-                }
-                i += 1;
-            }
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return i + 1;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    chars.len()
+    vec![Rule {
+        name: format!("yara:{feed}"),
+        pattern: format!("yara:{source}"),
+        description: format!("YARA rules from feed {feed}"),
+        severity: Some(Severity::High),
+        cwe: None,
+        cve: None,
+    }]
 }
 
 /// Parse header-driven CSV/TSV rules. The first non-empty line is a header;
@@ -645,8 +576,8 @@ fn parse_delimited(text: &str, delim: char, feed: &str) -> Result<Vec<Rule>> {
     let header = lines
         .next()
         .with_context(|| format!("{feed}: empty feed"))?;
-    let cols: Vec<String> = header
-        .split(delim)
+    let cols: Vec<String> = split_fields(header, delim)
+        .iter()
         .map(|c| c.trim().to_ascii_lowercase())
         .collect();
     let idx = |key: &str| cols.iter().position(|c| c == key);
@@ -657,7 +588,14 @@ fn parse_delimited(text: &str, delim: char, feed: &str) -> Result<Vec<Rule>> {
 
     let mut rules = Vec::new();
     for line in lines {
-        let fields: Vec<&str> = line.split(delim).collect();
+        let mut fields = split_fields(line, delim);
+        // More fields than columns: the extra delimiters were in the pattern
+        // (`[0-9a-z]{10,48}`), the one column that holds free text.
+        if fields.len() > cols.len() {
+            let extra = fields.len() - cols.len();
+            let joined = fields[pi..=pi + extra].join(&delim.to_string());
+            fields.splice(pi..=pi + extra, [joined]);
+        }
         let get = |i: Option<usize>| {
             i.and_then(|i| fields.get(i))
                 .map(|s| s.trim().to_string())
@@ -676,6 +614,32 @@ fn parse_delimited(text: &str, delim: char, feed: &str) -> Result<Vec<Rule>> {
         });
     }
     Ok(rules)
+}
+
+/// One CSV/TSV line's fields: a field in double quotes may hold the
+/// delimiter, and `""` inside it is a quote (RFC 4180).
+fn split_fields(line: &str, delim: char) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                field.push('"');
+                chars.next();
+            }
+            '"' if quoted => quoted = false,
+            '"' if field.trim().is_empty() => {
+                field.clear();
+                quoted = true;
+            }
+            c if c == delim && !quoted => fields.push(std::mem::take(&mut field)),
+            c => field.push(c),
+        }
+    }
+    fields.push(field);
+    fields
 }
 
 /// Whether `s` is a TLSH digest as feeds print it: `T1` and 70 hex digits.
@@ -738,19 +702,38 @@ pub fn decompress(name: &str, bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     }
 }
 
+/// What one feed may unpack to, across all its members. The download itself
+/// is capped, but a few megabytes of gzip can inflate to gigabytes.
+const MAX_UNPACKED: u64 = 1 << 30;
+
+/// Read all of `r`, taking what it holds from `left`, or fail once it would
+/// go past it.
+fn read_budgeted(r: impl Read, left: &mut u64, what: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    r.take(*left + 1)
+        .read_to_end(&mut out)
+        .with_context(|| format!("read {what}"))?;
+    let n = out.len() as u64;
+    anyhow::ensure!(
+        n <= *left,
+        "{what} unpacks to more than {} MiB",
+        MAX_UNPACKED >> 20
+    );
+    *left -= n;
+    Ok(out)
+}
+
 /// gunzip a single stream.
 fn gunzip(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    flate2::read::GzDecoder::new(bytes)
-        .read_to_end(&mut out)
-        .context("gunzip")?;
-    Ok(out)
+    let mut left = MAX_UNPACKED;
+    read_budgeted(flate2::read::GzDecoder::new(bytes), &mut left, "gzip")
 }
 
 /// Read every regular file from a tar archive.
 fn untar(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     let mut archive = tar::Archive::new(bytes);
     let mut members = Vec::new();
+    let mut left = MAX_UNPACKED;
     for entry in archive.entries().context("read tar")? {
         let mut entry = entry.context("tar entry")?;
         if !entry.header().entry_type().is_file() {
@@ -760,8 +743,7 @@ fn untar(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
             .path()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data).context("read tar entry")?;
+        let data = read_budgeted(&mut entry, &mut left, "tar")?;
         members.push((path, data));
     }
     Ok(members)
@@ -771,6 +753,7 @@ fn untar(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
 fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).context("open zip")?;
     let mut members = Vec::new();
+    let mut left = MAX_UNPACKED;
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).context("zip entry")?;
         if !file.is_file() {
@@ -779,8 +762,7 @@ fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
         let Ok(name) = file.name().map(|n| n.to_string()) else {
             continue;
         };
-        let mut data = Vec::new();
-        file.read_to_end(&mut data).context("read zip entry")?;
+        let data = read_budgeted(&mut file, &mut left, "zip")?;
         members.push((name, data));
     }
     Ok(members)
@@ -828,6 +810,60 @@ fn filename_of(url: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revoked_expired_and_network_indicators_are_left_out() {
+        let bundle = r#"{"objects":[
+          {"type":"indicator","pattern":"[domain-name:value = 'live.example']"},
+          {"type":"indicator","revoked":true,"pattern":"[domain-name:value = 'revoked.example']"},
+          {"type":"indicator","valid_until":"2016-01-01T00:00:00.000Z","pattern":"[domain-name:value = 'old.example']"},
+          {"type":"indicator","pattern":"[ipv4-addr:value = '198.51.100.0/24']"}]}"#;
+        let rules = stix_iocs(&serde_json::from_str(bundle).unwrap(), "s");
+        let patterns: Vec<&str> = rules.iter().map(|r| r.pattern.as_str()).collect();
+        assert_eq!(patterns, ["domain:live.example"]);
+    }
+
+    #[test]
+    fn misp_composites_split_and_report_links_are_left_out() {
+        let misp = r#"{"Event":{"Attribute":[
+          {"type":"filename|sha256","value":"evil.exe|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+          {"type":"ip-dst|port","value":"203.0.113.7|443"},
+          {"type":"link","value":"https://vt.example/report/1"},
+          {"type":"uri","value":"/admin.php"}]}}"#;
+        let mut rules = Vec::new();
+        misp_iocs(&serde_json::from_str(misp).unwrap(), "m", &mut rules);
+        let patterns: Vec<&str> = rules.iter().map(|r| r.pattern.as_str()).collect();
+        assert_eq!(
+            patterns,
+            [
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ip:203.0.113.7"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pattern_with_the_delimiter_in_it_stays_whole() {
+        let csv =
+            "name,pattern,severity\nslack,xox[baprs]-[0-9a-z]{10,48},high\nq,\"a,\"\"b\"\"\",low\n";
+        let rules = parse_delimited(csv, ',', "t").unwrap();
+        assert_eq!(rules[0].pattern, "xox[baprs]-[0-9a-z]{10,48}");
+        assert_eq!(rules[0].severity, Some(Severity::High));
+        assert_eq!(rules[1].pattern, "a,\"b\"");
+        assert_eq!(rules[1].severity, Some(Severity::Low));
+    }
+
+    #[test]
+    fn unpacking_stops_at_the_budget() {
+        let mut left = 10;
+        assert!(read_budgeted(&[0u8; 20][..], &mut left, "x").is_err());
+        let mut left = 10;
+        assert_eq!(
+            read_budgeted(&[0u8; 10][..], &mut left, "x").unwrap().len(),
+            10
+        );
+        assert_eq!(left, 0);
+    }
 
     #[test]
     fn format_detection_by_extension() {
@@ -927,31 +963,24 @@ mod tests {
     }
 
     #[test]
-    fn yara_splits_into_per_rule_blocks() {
+    fn a_yara_file_is_kept_whole_with_its_imports() {
         let yara = r#"
-        // a comment with a brace } inside
+        import "pe"
+        // This rule detects Emotet loaders
         rule Detect_Evil {
             strings: $a = "EVIL} not a close"
-            condition: $a
+            condition: $a and pe.is_pe
         }
         rule Detect_Two {
             condition: true
         }
         "#;
         let rules = parse("mal", FeedFormat::Yara, yara.as_bytes()).unwrap();
-        assert_eq!(
-            rules.len(),
-            2,
-            "two rules split despite braces in strings/comments"
-        );
-        assert_eq!(rules[0].name, "yara:Detect_Evil");
-        assert!(
-            rules[0].pattern.starts_with("yara:rule Detect_Evil"),
-            "{}",
-            rules[0].pattern
-        );
-        assert!(rules[0].pattern.contains("EVIL} not a close"));
-        assert_eq!(rules[1].name, "yara:Detect_Two");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].name, "yara:mal");
+        for part in ["import \"pe\"", "rule Detect_Evil", "rule Detect_Two"] {
+            assert!(rules[0].pattern.contains(part), "{}", rules[0].pattern);
+        }
     }
 
     #[test]

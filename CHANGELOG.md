@@ -85,6 +85,33 @@ and this project adheres to
 - An MCP tool that hits a bug returns an error for that call instead of
   ending the server, and `npm://é` and other names starting with a
   multibyte character are refused instead of crashing.
+- ClamAV SHA-1 hash lines (`hash:size:name:flevel`) are hash signatures. One
+  with a functionality level was read as a one-byte body signature that
+  matched almost every file. `.ndb` signatures keep to their file type and
+  absolute offset, and ones exfil can't place are skipped.
+- Typosquats are checked per registry, with names compared the way the
+  registry compares them, so `Django` in `requirements.txt` and npm's
+  `request` aren't flagged.
+- Domain typosquat and WHOIS checks use the public suffix list, so
+  `www.google.co.uk` is Google's and a subdomain's registration date is its
+  domain's. WHOIS over MCP looks each domain up once and says how many
+  lookups failed.
+- Private, link-local and IPv4-mapped IPv6 addresses, and `100.64.0.0/10`,
+  count as internal in the DNS check.
+- An email address in a URL's path or query is reported. An all-zero card
+  number isn't.
+- Ruby's `params` and `gets` are taint sources.
+- YARA feeds are kept whole per file, so a rule keeps its `import`s and a
+  comment mentioning a rule isn't taken for one. CSV feeds read quoted fields,
+  and a pattern with the delimiter in it stays whole. MISP composite
+  attributes are split, and `link` and `uri` are left out. Revoked and expired
+  STIX indicators are skipped.
+- Two datasets with the same rule at different severities each keep their
+  own.
+- Elasticsearch and TAXII logins in the URL are percent-decoded before they're
+  sent.
+- A plain crawl stops at 256 MiB of pages, and `--driver` crawls keep to
+  `[plugins.web] delay-ms`.
 - The license cache is saved every 200 lookups. FTP downloads stop after 10
   minutes, and a reply line that's too long or late drops the session
   instead of leaving it out of step.
@@ -104,6 +131,15 @@ and this project adheres to
 
 ### Security
 
+- `[plugins.web]` cookies and headers go only to the crawl's starting origin
+  (scheme, host and port), never to another host after a redirect, to the
+  same host over http or another port, or to a host a redirect sends them
+  to.
+- A finding's snippet masks the other secrets on its line, an install hook's
+  script and a log line have tokens and passwords masked, and quoted text is
+  held to the snippet length.
+- Feed downloads are capped on what they unpack to, not just what they
+  download, so a small gzip can't inflate to gigabytes.
 - Scanning a git repository no longer runs programs its config names, such
   as a `gpg.program` with `log.showSignature`. Every repository is read from
   a fresh clone, which has a config of its own.

@@ -49,8 +49,12 @@ pub fn referral_server(iana_response: &str) -> Option<String> {
     field(iana_response, "whois:")
 }
 
-/// Do the two-step lookup (IANA referral -> authoritative server) for `domain`.
+/// Do the two-step lookup (IANA referral -> authoritative server) for the
+/// registrable domain `domain` belongs to: registries know `example.com`,
+/// not `cdn.example.com`.
 pub fn lookup(domain: &str) -> anyhow::Result<String> {
+    let owned = crate::domain::registrable(domain);
+    let domain = owned.as_deref().unwrap_or(domain);
     let tld = domain.rsplit('.').next().unwrap_or(domain);
     let iana = query("whois.iana.org", tld)?;
     match referral_server(&iana) {

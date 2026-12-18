@@ -18,6 +18,7 @@ use std::path::Path;
 use anyhow::Result;
 use exfil_core::{Match, Severity, Snippet};
 
+use crate::vuln::Ecosystem;
 use crate::Scanner;
 
 /// Packages that are malware outright. Temporarily hijacked packages (like
@@ -39,14 +40,14 @@ const KNOWN_MALWARE: &[&str] = &[
     "pymafka",
 ];
 
-/// Very popular packages worth guarding against one-character typosquats.
+/// Very popular npm packages worth guarding against one-character
+/// typosquats.
 ///
 /// Shorter names than [`nearmiss::MIN_PROTECTED_LEN`] have no effect, so
 /// `vue` and `syn` are left out.
 ///
 /// [`nearmiss::MIN_PROTECTED_LEN`]: crate::nearmiss::MIN_PROTECTED_LEN
-const POPULAR: &[&str] = &[
-    // npm
+const POPULAR_NPM: &[&str] = &[
     "lodash",
     "express",
     "react",
@@ -60,7 +61,10 @@ const POPULAR: &[&str] = &[
     "next",
     "eslint",
     "prettier",
-    // PyPI
+];
+
+/// PyPI's part of the popular list, in PEP 503 normal form.
+const POPULAR_PYPI: &[&str] = &[
     "requests",
     "urllib3",
     "numpy",
@@ -71,15 +75,21 @@ const POPULAR: &[&str] = &[
     "setuptools",
     "cryptography",
     "pillow",
-    // crates.io
-    "serde",
-    "tokio",
-    "anyhow",
-    "regex",
-    "clap",
-    "libc",
-    "rand",
 ];
+
+/// crates.io's part of the popular list.
+const POPULAR_CRATES: &[&str] = &["serde", "tokio", "anyhow", "regex", "clap", "libc", "rand"];
+
+/// The popular packages of `eco`. A name is only a typosquat of a package
+/// in its own registry: npm's `request` isn't PyPI's `requests`.
+fn popular(eco: Ecosystem) -> &'static [&'static str] {
+    match eco {
+        Ecosystem::Npm => POPULAR_NPM,
+        Ecosystem::PyPI => POPULAR_PYPI,
+        Ecosystem::CratesIo => POPULAR_CRATES,
+        _ => &[],
+    }
+}
 
 /// Install-hook fragments that suggest a downloader: network-to-shell pipes,
 /// base64 decoding, eval.
@@ -95,17 +105,24 @@ const NOT_TYPOSQUATS: &[&str] = &[
     "preact", // one edit from `react`
     "nuxt",   // one edit from `next`
     "nest",   // one edit from `next`
+    "boto",   // PyPI, one edit from `boto3`
+    "libm",   // crates.io, one edit from `libc`
 ];
 
-/// If `name` looks like a typosquat, return the popular package it imitates.
+/// If `name`, a dependency in `eco`, looks like a typosquat, the popular
+/// package it imitates.
 ///
-/// The name must not be popular itself or a known legitimate neighbour, and
-/// must pass the [`nearmiss`](crate::nearmiss) test.
-fn typosquat_of(name: &str) -> Option<&'static str> {
-    if POPULAR.contains(&name) || NOT_TYPOSQUATS.contains(&name) {
+/// The name is compared the way its registry compares names (`Django` is
+/// `django` on PyPI), must not be popular itself or a known legitimate
+/// neighbour, and must pass the [`nearmiss`](crate::nearmiss) test.
+fn typosquat_of(eco: Ecosystem, name: &str) -> Option<&'static str> {
+    let name = eco.normalize(name);
+    let name = name.as_str();
+    let popular = popular(eco);
+    if popular.contains(&name) || NOT_TYPOSQUATS.contains(&name) {
         return None;
     }
-    POPULAR
+    popular
         .iter()
         .find(|p| crate::nearmiss::impersonates(name, p))
         .copied()
@@ -161,7 +178,8 @@ impl SupplyChainScanner {
             path: path.to_string_lossy().into_owned(),
             line: line_of(content, anchor),
             col: 1,
-            snippet: Snippet::describe(description),
+            // Manifest text, so held to a snippet's length.
+            snippet: Snippet::quote(description),
             severity: Some(ind.severity),
             cwe: Some(ind.cwe.to_string()),
             ..Default::default()
@@ -169,7 +187,14 @@ impl SupplyChainScanner {
     }
 
     /// Checks shared by every ecosystem: known malware and typosquats.
-    fn check_deps(&self, path: &Path, content: &str, deps: &[String], out: &mut Vec<Match>) {
+    fn check_deps(
+        &self,
+        eco: Ecosystem,
+        path: &Path,
+        content: &str,
+        deps: &[String],
+        out: &mut Vec<Match>,
+    ) {
         for dep in deps {
             if KNOWN_MALWARE.contains(&dep.as_str()) {
                 out.push(self.finding(
@@ -179,7 +204,7 @@ impl SupplyChainScanner {
                     &KNOWN_MALWARE_IND,
                     format!("dependency {dep:?} is a known malicious package"),
                 ));
-            } else if let Some(target) = typosquat_of(dep) {
+            } else if let Some(target) = typosquat_of(eco, dep) {
                 out.push(self.finding(
                     path,
                     content,
@@ -217,7 +242,7 @@ impl SupplyChainScanner {
                 deps.extend(map.keys().cloned());
             }
         }
-        self.check_deps(path, content, &deps, out);
+        self.check_deps(Ecosystem::Npm, path, content, &deps, out);
 
         // Install hooks run arbitrary code on `npm install`.
         if let Some(scripts) = json.get("scripts").and_then(|v| v.as_object()) {
@@ -226,6 +251,8 @@ impl SupplyChainScanner {
                     continue;
                 };
                 let red_flag = HOOK_RED_FLAGS.iter().any(|f| script.contains(f));
+                // A token in the script mustn't reach the finding.
+                let script = crate::mask::mask(script);
                 let (sev, why) = if red_flag {
                     (
                         Severity::Critical,
@@ -262,7 +289,7 @@ impl SupplyChainScanner {
             })
             .filter(|n| !n.is_empty())
             .collect();
-        self.check_deps(path, content, &deps, out);
+        self.check_deps(Ecosystem::PyPI, path, content, &deps, out);
     }
 
     /// crates.io: keys of the `[dependencies]`-family tables in `Cargo.toml`.
@@ -276,7 +303,7 @@ impl SupplyChainScanner {
                 deps.extend(map.keys().cloned());
             }
         }
-        self.check_deps(path, content, &deps, out);
+        self.check_deps(Ecosystem::CratesIo, path, content, &deps, out);
     }
 }
 
@@ -394,16 +421,32 @@ mod tests {
     #[test]
     fn mainstream_packages_are_not_typosquats_of_each_other() {
         for name in ["preact", "nuxt", "nest"] {
-            assert_eq!(typosquat_of(name), None, "{name} is a real package");
+            assert_eq!(
+                typosquat_of(Ecosystem::Npm, name),
+                None,
+                "{name} is a real package"
+            );
         }
         // The length floor: `vue` doesn't flag `vuex`.
-        assert_eq!(typosquat_of("vuex"), None);
-        assert_eq!(typosquat_of("sync"), None);
+        assert_eq!(typosquat_of(Ecosystem::Npm, "vuex"), None);
+        assert_eq!(typosquat_of(Ecosystem::Npm, "sync"), None);
 
         // Real squats still fire, including homoglyphs.
-        assert_eq!(typosquat_of("lodahs"), Some("lodash"));
-        assert_eq!(typosquat_of("l0dash"), Some("lodash"));
-        assert_eq!(typosquat_of("reqeusts"), Some("requests"));
+        assert_eq!(typosquat_of(Ecosystem::Npm, "lodahs"), Some("lodash"));
+        assert_eq!(typosquat_of(Ecosystem::Npm, "l0dash"), Some("lodash"));
+        assert_eq!(typosquat_of(Ecosystem::PyPI, "reqeusts"), Some("requests"));
+    }
+
+    #[test]
+    fn a_name_is_compared_the_way_its_registry_compares_it() {
+        // PyPI folds case: `Django` is django itself.
+        for name in ["Django", "Flask", "Pillow", "NumPy"] {
+            assert_eq!(typosquat_of(Ecosystem::PyPI, name), None, "{name}");
+        }
+        // Only against its own registry's popular packages.
+        assert_eq!(typosquat_of(Ecosystem::Npm, "request"), None);
+        assert_eq!(typosquat_of(Ecosystem::PyPI, "boto"), None);
+        assert_eq!(typosquat_of(Ecosystem::CratesIo, "libm"), None);
     }
 
     #[test]
@@ -440,9 +483,13 @@ mod tests {
         assert_eq!(crate::nearmiss::distance("lodas", "lodash"), 1); // deletion
         assert_eq!(crate::nearmiss::distance("reqeusts", "requests"), 1); // transposition
         assert_eq!(crate::nearmiss::distance("banana", "lodash"), 5);
-        assert_eq!(typosquat_of("serde"), None, "popular names never flag");
-        assert_eq!(typosquat_of("serd"), Some("serde"));
-        assert_eq!(typosquat_of("tokoi"), Some("tokio"));
+        assert_eq!(
+            typosquat_of(Ecosystem::CratesIo, "serde"),
+            None,
+            "popular names never flag"
+        );
+        assert_eq!(typosquat_of(Ecosystem::CratesIo, "serd"), Some("serde"));
+        assert_eq!(typosquat_of(Ecosystem::CratesIo, "tokoi"), Some("tokio"));
     }
     /// Regression: `archive.zip!package.json` was skipped because
     /// `Path::file_name` returns the whole string.

@@ -231,7 +231,15 @@ pub fn index_from_zip<R: Read + Seek>(reader: R, eco: Ecosystem) -> Result<(Inde
             continue;
         }
         buf.clear();
-        file.read_to_end(&mut buf).context("read OSV document")?;
+        // An advisory is kilobytes; one that inflates past this is skipped.
+        const MAX_DOCUMENT: u64 = 16 << 20;
+        (&mut file)
+            .take(MAX_DOCUMENT + 1)
+            .read_to_end(&mut buf)
+            .context("read OSV document")?;
+        if buf.len() as u64 > MAX_DOCUMENT {
+            continue;
+        }
         let Ok(entries) = parse_advisory(&buf, eco) else {
             continue;
         };

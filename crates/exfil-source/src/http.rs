@@ -41,6 +41,41 @@ fn builder() -> reqwest::ClientBuilder {
         .user_agent(concat!("exfil/", env!("CARGO_PKG_VERSION")))
 }
 
+/// The login in a URL, decoded: the URL keeps userinfo percent-encoded
+/// (`p%40ss`), and the server wants what it stands for (`p@ss`). None when
+/// the URL has no user.
+pub fn userinfo(url: &reqwest::Url) -> Option<(String, Option<String>)> {
+    if url.username().is_empty() {
+        return None;
+    }
+    Some((
+        percent_decode(url.username()),
+        url.password().map(percent_decode),
+    ))
+}
+
+/// `%XX` escapes decoded; anything else, a bad escape included, kept as is.
+pub fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(b) = s
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// GET `url` and fail on a non-success status.
 pub async fn get(client: &reqwest::Client, url: &str) -> Result<reqwest::Response> {
     client
@@ -89,6 +124,17 @@ pub async fn stream_capped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_url_login_is_decoded() {
+        let u = reqwest::Url::parse("https://elastic:p%40ss%5E@h:9200/").unwrap();
+        assert_eq!(
+            userinfo(&u),
+            Some(("elastic".to_string(), Some("p@ss^".to_string())))
+        );
+        assert_eq!(userinfo(&reqwest::Url::parse("https://h/").unwrap()), None);
+        assert_eq!(percent_decode("100%"), "100%");
+    }
 
     /// Serve `body` once on a local port, with or without a Content-Length.
     fn serve(body: Vec<u8>, length: bool) -> String {

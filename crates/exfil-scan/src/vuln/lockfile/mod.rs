@@ -33,9 +33,58 @@ pub struct Parsed {
     pub packages: Vec<Package>,
     /// Entries skipped because they are not registry versions.
     pub skipped: usize,
-    /// Registry entries whose version could not be read (`name@version`):
-    /// these were meant to be checked and were not.
-    pub unparsed: Vec<String>,
+    /// Registry entries whose version the file doesn't pin, or that can't
+    /// be read: meant to be checked, and not checked yet.
+    pub unparsed: Vec<Unresolved>,
+}
+
+/// A dependency a file names without a version exfil can check, such as a
+/// NuGet floating version (`1.0.*`) or a Maven range.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Unresolved {
+    /// The package name.
+    pub name: String,
+    /// What the file says for its version.
+    pub spec: String,
+    /// 1-based line, or 0 when the file doesn't say.
+    pub line: u32,
+}
+
+impl Unresolved {
+    pub(crate) fn new(name: &str, spec: &str, line: u32) -> Self {
+        Self {
+            name: name.to_string(),
+            spec: spec.to_string(),
+            line,
+        }
+    }
+}
+
+impl std::fmt::Display for Unresolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}@{}", self.name, self.spec)
+    }
+}
+
+impl Unresolved {
+    /// Whether `s` is this as `name@spec`.
+    fn is(&self, s: &str) -> bool {
+        s.strip_prefix(self.name.as_str())
+            .and_then(|rest| rest.strip_prefix('@'))
+            == Some(self.spec.as_str())
+    }
+}
+
+impl PartialEq<String> for Unresolved {
+    fn eq(&self, other: &String) -> bool {
+        self.is(other)
+    }
+}
+
+impl PartialEq<&str> for Unresolved {
+    fn eq(&self, other: &&str) -> bool {
+        self.is(other)
+    }
 }
 
 impl Parsed {
@@ -51,7 +100,7 @@ impl Parsed {
                 line,
             });
         } else {
-            self.unparsed.push(format!("{name}@{version}"));
+            self.unparsed.push(Unresolved::new(name, version, line));
         }
     }
 }

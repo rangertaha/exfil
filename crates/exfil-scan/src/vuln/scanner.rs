@@ -675,7 +675,7 @@ impl Scanner for VulnScanner {
                 .unparsed
                 .iter()
                 .take(5)
-                .cloned()
+                .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
             if n > 5 {

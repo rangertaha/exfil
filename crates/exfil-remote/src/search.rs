@@ -45,12 +45,8 @@ impl Cluster {
             }
             let host = url.host_str().context("no host")?;
             let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-            let login = (!url.username().is_empty()).then(|| {
-                (
-                    url.username().to_string(),
-                    url.password().unwrap_or_default().to_string(),
-                )
-            });
+            let login = exfil_source::http::userinfo(&url)
+                .map(|(user, pass)| (user, pass.unwrap_or_default()));
             let index = url.path().trim_matches('/').to_string();
             if index.contains('/') {
                 bail!("{spec}: one index or pattern, after the host");

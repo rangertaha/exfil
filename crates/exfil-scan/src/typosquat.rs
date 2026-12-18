@@ -69,12 +69,15 @@ impl DomainTyposquatScanner {
     /// Classify one domain against the brand list, if it looks like an
     /// impersonation. Returns `(rule, description)`.
     fn classify(&self, domain: &str) -> Option<(&'static str, String)> {
-        let labels: Vec<&str> = domain.split('.').collect();
-        if labels.len() < 2 {
-            return None;
-        }
-        let reg_label = labels[labels.len() - 2];
-        let sub_labels = &labels[..labels.len() - 2];
+        // By the public suffix list, so `www.google.co.uk` is Google's.
+        let registrable = crate::domain::registrable(domain)?;
+        let reg_label = registrable.split('.').next()?;
+        let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+        let subdomain = lower
+            .strip_suffix(registrable.as_str())
+            .unwrap_or("")
+            .trim_end_matches('.');
+        let sub_labels: Vec<&str> = subdomain.split('.').filter(|l| !l.is_empty()).collect();
 
         for brand in &self.brands {
             // Exact registrable brand (or a legitimate subdomain of it) is fine.
@@ -176,6 +179,12 @@ mod tests {
         let m = run(&["g00gle.com"]); // 00 → oo, edit distance 2 but homoglyph 0
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].rule, "typosquat-domain");
+    }
+
+    #[test]
+    fn a_brand_under_a_two_part_suffix_is_the_brand() {
+        assert!(run(&["www.google.co.uk", "amazon.co.uk", "apple.com.cn"]).is_empty());
+        assert_eq!(run(&["g00gle.co.uk"]).len(), 1);
     }
 
     #[test]

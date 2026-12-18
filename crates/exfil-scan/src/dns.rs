@@ -30,8 +30,23 @@ pub fn is_reserved(ip: &IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_documentation()
+                // 100.64.0.0/10, shared address space (carrier-grade NAT).
+                || (v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64)
         }
-        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || v6.is_multicast(),
+        IpAddr::V6(v6) => {
+            // `::ffff:10.0.0.1` is an IPv4 address and is judged as one.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_reserved(&IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // fc00::/7, unique local (private).
+                || first & 0xfe00 == 0xfc00
+                // fe80::/10, link-local.
+                || first & 0xffc0 == 0xfe80
+        }
     }
 }
 
@@ -65,6 +80,27 @@ pub fn check_domain(domain: &str, path: &str) -> Option<Match> {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn private_and_link_local_v6_and_shared_v4_are_reserved() {
+        for ip in [
+            "fd12::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+            "100.64.0.1",
+            "100.127.255.255",
+        ] {
+            assert!(is_reserved(&ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "2606:4700::1111",
+            "100.128.0.1",
+            "8.8.8.8",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(!is_reserved(&ip.parse().unwrap()), "{ip}");
+        }
+    }
 
     #[test]
     fn classifies_reserved_addresses() {

@@ -84,9 +84,18 @@ fn unzip_single(zip_bytes: &[u8]) -> Result<Vec<u8>> {
     if archive.is_empty() {
         anyhow::bail!("empty zip archive");
     }
-    let mut file = archive.by_index(0).context("read first zip entry")?;
-    let mut out = Vec::with_capacity(file.size() as usize);
-    file.read_to_end(&mut out).context("extract zip entry")?;
+    let file = archive.by_index(0).context("read first zip entry")?;
+    // The size in the zip's header is only a claim, so it neither sizes the
+    // buffer nor bounds the read.
+    const MAX_XML: u64 = 256 << 20;
+    let mut out = Vec::new();
+    file.take(MAX_XML + 1)
+        .read_to_end(&mut out)
+        .context("extract zip entry")?;
+    anyhow::ensure!(
+        out.len() as u64 <= MAX_XML,
+        "CWE catalog unpacks past 256 MiB"
+    );
     Ok(out)
 }
 

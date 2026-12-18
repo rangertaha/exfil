@@ -75,10 +75,15 @@ impl WebDriverFs {
         queue.push_back((seed.to_string(), 0));
         seen.insert(seed.to_string());
 
+        if crate::web::login().is_some() {
+            eprintln!("[plugins.web] cookies and headers aren't sent with --driver");
+        }
         while let Some((url, depth)) = queue.pop_front() {
             if pages.len() >= cap {
                 break;
             }
+            // `[plugins.web] delay-ms` applies here too.
+            crate::web::pace().await;
             if client.goto(&url).await.is_err() {
                 continue; // skip pages the browser can't load
             }

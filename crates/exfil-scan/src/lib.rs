@@ -28,6 +28,7 @@ pub mod cim;
 pub mod clamav;
 pub mod container;
 pub mod dns;
+pub mod domain;
 pub mod exif;
 pub mod expand;
 pub mod indicator;
@@ -37,6 +38,7 @@ pub mod iso;
 pub mod leak;
 pub mod license;
 pub mod log;
+pub mod mask;
 pub mod nearmiss;
 pub mod netioc;
 pub mod pii;
@@ -335,32 +337,16 @@ impl Scanner for RegexScanner {
         let path_str = path.to_string_lossy().into_owned();
         let mut matches = Vec::new();
 
-        let mut push = |c: &Compiled, hit: crate::text::Hit<'_>| {
-            if is_documented_example(hit.text) {
-                return;
-            }
-            matches.push(Match {
-                rule: c.rule.name.clone(),
-                path: path_str.clone(),
-                line: hit.line,
-                col: hit.col,
-                snippet: exfil_core::Snippet::around(hit.line_text, hit.col, hit.text, self.policy),
-                severity: c.rule.severity,
-                cwe: c.rule.cwe.clone(),
-                cve: c.rule.cve.clone(),
-                key: Some(exfil_core::Snippet::key(identity(&text, &hit))),
-                ..Default::default()
-            });
-        };
+        // Every hit first, so each finding's snippet can mask the others on
+        // its line.
+        let mut hits: Vec<(&Compiled, crate::text::Hit<'_>)> = Vec::new();
         match &self.set {
             // One set search per line picks the rules that can match.
             Some(set) => {
                 for (idx, line_text) in text.lines().enumerate() {
                     for i in set.matches(line_text).iter() {
                         let c = &self.rules[i];
-                        for hit in crate::text::line_hits(idx, line_text, &c.re) {
-                            push(c, hit);
-                        }
+                        hits.extend(crate::text::line_hits(idx, line_text, &c.re).map(|h| (c, h)));
                     }
                 }
             }
@@ -368,11 +354,42 @@ impl Scanner for RegexScanner {
                 for c in &self.rules {
                     // Every hit, not just the first per line: minified files
                     // are one long line.
-                    for hit in crate::text::hits(&text, &c.re) {
-                        push(c, hit);
-                    }
+                    hits.extend(crate::text::hits(&text, &c.re).map(|h| (c, h)));
                 }
             }
+        }
+        let mut on_line: std::collections::HashMap<u32, Vec<&str>> =
+            std::collections::HashMap::new();
+        for (_, hit) in &hits {
+            on_line.entry(hit.line).or_default().push(hit.text);
+        }
+        for (c, hit) in &hits {
+            if is_documented_example(hit.text) {
+                continue;
+            }
+            let others: Vec<&str> = on_line[&hit.line]
+                .iter()
+                .copied()
+                .filter(|o| !std::ptr::eq(*o, hit.text))
+                .collect();
+            matches.push(Match {
+                rule: c.rule.name.clone(),
+                path: path_str.clone(),
+                line: hit.line,
+                col: hit.col,
+                snippet: exfil_core::Snippet::around_among(
+                    hit.line_text,
+                    hit.col,
+                    hit.text,
+                    &others,
+                    self.policy,
+                ),
+                severity: c.rule.severity,
+                cwe: c.rule.cwe.clone(),
+                cve: c.rule.cve.clone(),
+                key: Some(exfil_core::Snippet::key(identity(&text, hit))),
+                ..Default::default()
+            });
         }
         // Back to file order. Stable, so rules hitting the same spot keep
         // registration order.
@@ -391,6 +408,19 @@ fn is_documented_example(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_finding_doesn_t_show_the_next_key_on_its_line() {
+        let s = super::RegexScanner::new(super::builtin_rules()).unwrap();
+        let line = "k1=AKIA0123456789ABCDEF k2=AKIAZZZZZZZZZZZZZZZZ\n";
+        let found =
+            super::Scanner::scan(&s, std::path::Path::new("x.env"), line.as_bytes()).unwrap();
+        assert_eq!(found.len(), 2);
+        for m in &found {
+            assert!(!m.snippet.contains("AKIA0123456789ABCDEF"), "{}", m.snippet);
+            assert!(!m.snippet.contains("AKIAZZZZZZZZZZZZZZZZ"), "{}", m.snippet);
+        }
+    }
+
     #[test]
     fn two_keys_with_the_same_header_have_different_identities() {
         let s = super::RegexScanner::new(super::builtin_rules()).unwrap();

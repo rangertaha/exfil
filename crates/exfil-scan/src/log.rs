@@ -125,7 +125,13 @@ impl Scanner for LogScanner {
                         path: path_str.clone(),
                         line: idx as u32 + 1,
                         col,
-                        snippet: Snippet::in_line(line, col, m.as_str()),
+                        // A password on the same line is masked.
+                        snippet: Snippet::in_line_among(
+                            line,
+                            col,
+                            m.as_str(),
+                            &crate::mask::secret_spans(line),
+                        ),
                         severity: Some(p.severity),
                         cwe: Some(p.cwe.into()),
                         ..Default::default()
