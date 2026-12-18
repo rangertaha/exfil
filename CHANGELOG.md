@@ -8,6 +8,33 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `exfil scan ftp://HOST/PATH` reads the files on an FTP server, as
+  `anonymous` unless the URL has a login. Needs `--active`.
+- `[plugins.cloud] credentials = true` reads `s3://`, `gs://` and `az://`
+  buckets with your own credentials: AWS SigV4 from the usual `AWS_*`
+  variables or `~/.aws/credentials`, a Google access token, or an Azure SAS
+  token, account key or `az` login.
+
+### Changed
+
+- Misconfiguration findings in Kubernetes manifests and CloudFormation
+  templates point at the object they're about, such as the container that
+  runs privileged, instead of the top of the document. Trivy's checks get the
+  same `__defsec_metadata` lines they get from Trivy.
+
+### Fixed
+
+- A baseline no longer loses a finding when you scan with `--show-secrets`
+  or edit elsewhere on its line. Findings carry a `key`, the matched value
+  masked, and baselines store that. Baselines written before still work.
+
+### Security
+
+- wasmtime 48.0.12 (through yara-x) for RUSTSEC-2026-0691 and two other
+  Wasmtime advisories.
+
 ## [0.0.3] - 2026-12-14
 
 ### Fixed
@@ -139,12 +166,6 @@ and this project adheres to
   public bucket's objects (anonymously, so it shows what the world sees),
   and `es+http://HOST` / `es+https://HOST` read an Elasticsearch or
   OpenSearch cluster's documents with the scroll API. Both need `--active`.
-- `[plugins.cloud] credentials = true` reads `s3://`, `gs://` and `az://`
-  buckets with your own credentials: AWS SigV4 from the usual `AWS_*`
-  variables or `~/.aws/credentials`, a Google access token, or an Azure SAS
-  token, account key or `az` login.
-- `exfil scan ftp://HOST/PATH` reads the files on an FTP server, as
-  `anonymous` unless the URL has a login. Needs `--active`.
 - `exfil scan git+https://URL`, `git+ssh://URL` and `git+file://PATH` scan a
   git repository's history: every file at HEAD, and every other version any
   commit on a branch or tag held, at the commit that added it. Findings that
@@ -167,10 +188,6 @@ and this project adheres to
 
 ### Changed
 
-- Misconfiguration findings in Kubernetes manifests and CloudFormation
-  templates point at the object they're about, such as the container that
-  runs privileged, instead of the top of the document. Trivy's checks get the
-  same `__defsec_metadata` lines they get from Trivy.
 - Scans write results to the store 256 files per transaction instead of
   one, which cuts store time by about a fifth.
 - The MCP tests no longer read or write the user's real catalog.
@@ -191,9 +208,6 @@ and this project adheres to
 
 ### Fixed
 
-- A baseline no longer loses a finding when you scan with `--show-secrets`
-  or edit elsewhere on its line. Findings carry a `key`, the matched value
-  masked, and baselines store that. Baselines written before still work.
 - A Ctrl-C while headless Chrome was still starting could leave its
   temporary profile behind. The launch is now dropped at once and the
   profile removed.
