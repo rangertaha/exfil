@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::vuln::os::{self, DbKind};
-use crate::vuln::Ecosystem;
+use crate::vuln::{lockfile, Ecosystem};
 use crate::{inventory, purl, Scanner};
 
 /// A license the policy denies.
@@ -38,8 +38,12 @@ pub struct Licensed {
     pub purl: String,
 }
 
-/// Whether `path` is a file [`read`] understands.
+/// Whether `path` is a file [`read`] understands. One that came with an
+/// installed package isn't the project's.
 pub fn applies(path: &str) -> bool {
+    if lockfile::installed(path) {
+        return false;
+    }
     let path = path.replace('\\', "/");
     let name = path.rsplit('/').next().unwrap_or(&path);
     matches!(
@@ -51,6 +55,9 @@ pub fn applies(path: &str) -> bool {
 
 /// The packages and licenses in `content`, read as the file at `path`.
 pub fn read(path: &str, content: &[u8]) -> Vec<Licensed> {
+    if lockfile::installed(path) {
+        return Vec::new();
+    }
     let path = path.replace('\\', "/");
     let name = path.rsplit('/').next().unwrap_or(&path);
     let text = || String::from_utf8_lossy(content);
@@ -406,11 +413,15 @@ impl LicenseScanner {
     /// database itself, else from the cache, else from a Debian `copyright`
     /// file.
     fn licensed(&self, path: &str, content: &[u8]) -> Vec<Licensed> {
-        if !inventory::applies(path) {
-            return read(path, content);
+        if !applies(path) && !inventory::applies(path) {
+            return Vec::new();
         }
-        inventory::read(path, content, None)
-            .unwrap_or_default()
+        let listed = inventory::read(path, content, None).unwrap_or_default();
+        let seen: std::collections::HashSet<(String, String)> = listed
+            .iter()
+            .map(|l| (l.package.name.clone(), l.package.version.clone()))
+            .collect();
+        let mut out: Vec<Licensed> = listed
             .into_iter()
             .filter_map(|l| {
                 let license = l
@@ -424,7 +435,15 @@ impl LicenseScanner {
                     purl: l.package.purl,
                 })
             })
-            .collect()
+            .collect();
+        // What the file records for entries the vulnerability parsers leave
+        // out, such as git dependencies and `dev-main` branches, still counts.
+        out.extend(
+            read(path, content)
+                .into_iter()
+                .filter(|r| !seen.contains(&(r.name.clone(), r.version.clone()))),
+        );
+        out
     }
 }
 
@@ -575,5 +594,24 @@ mod tests {
             .snippet
             .as_str()
             .starts_with("busybox@1.36.1-r15: GPL-2.0-only"));
+    }
+
+    #[test]
+    fn a_branch_dependency_s_recorded_license_is_still_checked() {
+        let lock =
+            r#"{"packages":[{"name":"a/b","version":"dev-main","license":["GPL-2.0-only"]}]}"#;
+        let s = LicenseScanner::new(policy(&[], &["GPL-*"]), Default::default());
+        let m = s.scan(Path::new("composer.lock"), lock.as_bytes()).unwrap();
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m[0].rule, RULE_DENIED);
+    }
+
+    #[test]
+    fn a_lockfile_that_came_with_an_installed_package_is_not_checked() {
+        let lock = r#"{"lockfileVersion":3,"packages":{"node_modules/x":{"version":"1.0.0","license":"GPL-3.0-only"}}}"#;
+        let s = LicenseScanner::new(policy(&[], &["GPL-*"]), Default::default());
+        let path = Path::new("app/node_modules/psl/package-lock.json");
+        assert!(!s.applies(path));
+        assert!(s.scan(path, lock.as_bytes()).unwrap().is_empty());
     }
 }

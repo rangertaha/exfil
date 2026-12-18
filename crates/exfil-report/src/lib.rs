@@ -376,6 +376,8 @@ fn finding_json(m: &Match) -> serde_json::Value {
     let mut v = serde_json::to_value(m).unwrap_or_default();
     if let Some(o) = v.as_object_mut() {
         o.insert("category".into(), category(m).into());
+        // An identity for baselines, not something to read.
+        o.remove("key");
     }
     v
 }

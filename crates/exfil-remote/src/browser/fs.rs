@@ -165,6 +165,13 @@ impl BrowserFs {
         limits: Limits,
     ) -> Result<BrowserFs> {
         let origin = host_of(seed).context("seed URL has no host")?;
+        // Built before Chrome starts: past that point an early return would
+        // skip ending Chrome and removing its profile.
+        let client = reqwest::Client::builder()
+            .timeout(limits.page_timeout)
+            .user_agent("exfil-crawler")
+            .build()
+            .context("build HTTP client")?;
         // Counted from here, not from the first page: a Ctrl-C while Chrome
         // is still starting must wait for it, and its profile, to go too.
         let running = super::Running::start();
@@ -226,11 +233,6 @@ impl BrowserFs {
             }
         }
 
-        let client = reqwest::Client::builder()
-            .timeout(limits.page_timeout)
-            .user_agent("exfil-crawler")
-            .build()
-            .context("build HTTP client")?;
         let mut crawl = Crawl {
             origin,
             limits,

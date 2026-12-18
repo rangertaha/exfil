@@ -440,7 +440,11 @@ async fn scan_streaming(
         .commit_scan(
             &ScanRecord {
                 name: run,
-                root: root.display().to_string(),
+                // Absolute, so suppression files can be bounded by it later.
+                root: std::fs::canonicalize(root)
+                    .unwrap_or_else(|_| root.to_path_buf())
+                    .display()
+                    .to_string(),
                 host,
                 started_at,
                 files: summary.files,
@@ -729,7 +733,11 @@ async fn scan_ranked(
         .commit_scan(
             &ScanRecord {
                 name: run,
-                root: root.display().to_string(),
+                // Absolute, so suppression files can be bounded by it later.
+                root: std::fs::canonicalize(root)
+                    .unwrap_or_else(|_| root.to_path_buf())
+                    .display()
+                    .to_string(),
                 host,
                 started_at,
                 files: summary.files,

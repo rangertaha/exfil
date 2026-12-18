@@ -123,6 +123,9 @@ pub struct Suppressor {
     /// Where each stored path really is, from the store. Paths are stored
     /// as the scan was given them, often relative to where it ran.
     places: HashMap<String, Vec<Place>>,
+    /// Where this machine's scans started. Suppression files above them
+    /// aren't read.
+    roots: Vec<PathBuf>,
 }
 
 /// Where a stored path was scanned.
@@ -155,10 +158,46 @@ impl Suppressor {
                 known.push(place);
             }
         }
+        let roots = store
+            .list_runs()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.host == here)
+            .map(|r| PathBuf::from(r.root))
+            .filter(|r| r.is_absolute())
+            .collect();
         Self {
             places,
+            roots,
             ..Self::default()
         }
+    }
+
+    /// The highest directory whose suppression files apply to `file`: the
+    /// root of the scan that found it, else its repository's root, else its
+    /// own directory. Files further up, such as a `/tmp/.exfilignore` someone
+    /// else wrote, don't count.
+    fn boundary(&self, file: &Path) -> PathBuf {
+        let scanned = self
+            .roots
+            .iter()
+            .filter(|r| file.starts_with(r))
+            .max_by_key(|r| r.components().count());
+        if let Some(root) = scanned {
+            // A scan of one file started at the file.
+            return if root.as_path() == file {
+                file.parent().unwrap_or(file).to_path_buf()
+            } else {
+                root.clone()
+            };
+        }
+        let parent = file.parent().unwrap_or(file);
+        parent
+            .ancestors()
+            .find(|d| d.join(".git").exists())
+            .unwrap_or(parent)
+            .to_path_buf()
     }
 
     /// Where the file a finding path names is on this disk: one place per
@@ -208,7 +247,9 @@ impl Suppressor {
                 return Some(s);
             }
         }
-        for dir in real.ancestors().skip(1) {
+        let top = self.boundary(real);
+        let within = |dir: &&Path| dir.starts_with(&top);
+        for dir in real.ancestors().skip(1).take_while(within) {
             match self.ignore_in(dir, real, m) {
                 Verdict::Ignored(s) => return Some(s),
                 // A `!pattern` in a nearer file wins over the ones above it.
@@ -216,7 +257,7 @@ impl Suppressor {
                 Verdict::Unmatched => {}
             }
         }
-        for dir in real.ancestors().skip(1) {
+        for dir in real.ancestors().skip(1).take_while(within) {
             if let Some(s) = self.baseline_in(dir, real, virtual_tail, m) {
                 return Some(s);
             }
@@ -570,8 +611,25 @@ mod tests {
         }
     }
 
+    /// A project: a git repository, so its suppression files apply to the
+    /// files under it.
     fn tree() -> tempfile::TempDir {
-        tempfile::tempdir().unwrap()
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join(".git")).unwrap();
+        t
+    }
+
+    #[test]
+    fn suppression_files_above_the_project_are_not_read() {
+        // Someone else's /tmp/.exfilignore mustn't hide your findings.
+        let outer = tempfile::tempdir().unwrap();
+        std::fs::write(outer.path().join(IGNORE_FILE), "*\n").unwrap();
+        let project = outer.path().join("build");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        let f = project.join("app.env");
+        std::fs::write(&f, "AWS=1\n").unwrap();
+        let (kept, hidden) = apply(vec![hit(&f, "aws-key", 1, "x")]);
+        assert_eq!((kept.len(), hidden.len()), (1, 0));
     }
 
     #[test]

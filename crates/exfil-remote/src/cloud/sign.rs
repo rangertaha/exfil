@@ -89,9 +89,14 @@ impl Auth {
                         "no AWS credentials: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or a profile in ~/.aws/credentials",
                     )?,
                 };
-                let region = match env("AWS_REGION").or_else(|| env("AWS_DEFAULT_REGION")) {
+                // The bucket's own region, since a signature only works there.
+                // AWS_REGION is where you work, not where the bucket is, so it's
+                // only the fallback.
+                let region = match bucket_region(bucket, client).await {
                     Some(r) => r,
-                    None => bucket_region(bucket, client).await,
+                    None => env("AWS_REGION")
+                        .or_else(|| env("AWS_DEFAULT_REGION"))
+                        .unwrap_or_else(|| "us-east-1".into()),
                 };
                 Ok(Auth::Aws(AwsKey {
                     id,
@@ -152,6 +157,15 @@ impl Auth {
             Auth::Aws(k) => Some(&k.region),
             _ => None,
         }
+    }
+
+    /// Send a GET of `url` with these credentials, whatever the status. An
+    /// error leaves the URL out, since a SAS token is in its query.
+    pub async fn send(&self, client: &reqwest::Client, url: &str) -> Result<reqwest::Response> {
+        self.get(client, url)?
+            .send()
+            .await
+            .map_err(|e| anyhow::Error::new(e.without_url()))
     }
 
     /// A GET of `url` with these credentials.
@@ -227,25 +241,21 @@ fn ini_section(text: &str, name: &str) -> Vec<(String, String)> {
 }
 
 /// The region an S3 bucket is in. S3 names it in `x-amz-bucket-region` on any
-/// answer to a HEAD, even a refusal. us-east-1 when it doesn't.
-async fn bucket_region(bucket: &Bucket, client: &reqwest::Client) -> String {
+/// answer to a HEAD, even a refusal. Path-style, so a bucket name with a dot
+/// still matches the certificate.
+async fn bucket_region(bucket: &Bucket, client: &reqwest::Client) -> Option<String> {
     if std::env::var_os("EXFIL_S3_ENDPOINT").is_some() {
-        return "us-east-1".into();
+        return Some("us-east-1".into());
     }
-    let url = format!("https://{}.s3.amazonaws.com", bucket.name);
-    client
-        .head(url)
-        .send()
-        .await
-        .ok()
-        .and_then(|r| {
-            r.headers()
-                .get("x-amz-bucket-region")?
-                .to_str()
-                .ok()
-                .map(String::from)
-        })
-        .unwrap_or_else(|| "us-east-1".into())
+    let url = format!("https://s3.amazonaws.com/{}", bucket.name);
+    let resp = client.head(url).send().await.ok()?;
+    Some(
+        resp.headers()
+            .get("x-amz-bucket-region")?
+            .to_str()
+            .ok()?
+            .to_string(),
+    )
 }
 
 /// The first line a CLI prints, such as an access token. Its stderr is

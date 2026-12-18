@@ -308,17 +308,32 @@ const INSTALLED: &[&str] = &[
     "dist-packages",
 ];
 
+/// The same for package managers whose directory name alone is too common:
+/// Go's module cache, Cargo's registry and git checkouts, and installed gems.
+const INSTALLED_PAIRS: &[[&str; 2]] = &[
+    ["pkg", "mod"],
+    ["registry", "src"],
+    ["git", "checkouts"],
+    ["bundle", "gems"],
+];
+
 /// Whether `path` is inside an installed package. Archive and image entries
 /// (`image.tar!usr/lib/node_modules/…`) count too.
-fn installed(path: &Path) -> bool {
-    path.to_string_lossy()
-        .split(['/', '\\', '!'])
-        .any(|part| INSTALLED.contains(&part))
+pub fn installed(path: &str) -> bool {
+    let parts: Vec<&str> = path.split(['/', '\\', '!']).collect();
+    parts.iter().any(|part| INSTALLED.contains(part))
+        || parts.windows(2).any(|w| {
+            INSTALLED_PAIRS.iter().any(|p| w == p)
+                // Gems install under the Ruby version: `…/ruby/3.2.0/gems/…`.
+                || (w[1] == "gems"
+                    && w[0].starts_with(|c: char| c.is_ascii_digit())
+                    && w[0].chars().all(|c| c.is_ascii_digit() || c == '.'))
+        })
 }
 
 /// The lockfile format `path` is, by its file name.
 pub(crate) fn kind_for(path: &Path) -> Option<&'static Kind> {
-    if installed(path) {
+    if installed(&path.to_string_lossy()) {
         return None;
     }
     let name = file_name(path);
@@ -497,6 +512,10 @@ mod tests {
             "app/node_modules/psl/yarn.lock",
             "image.tar!usr/lib/python3/dist-packages/x/requirements.txt",
             "C:\\app\\node_modules\\a\\package-lock.json",
+            "root/go/pkg/mod/github.com/x/y@v1.2.3/go.mod",
+            "usr/local/cargo/registry/src/index.crates.io-1/ripgrep-14.1.0/Cargo.lock",
+            "usr/local/bundle/gems/foo-1.0/Gemfile.lock",
+            "app/vendor/bundle/ruby/3.2.0/gems/foo-1.0/Gemfile.lock",
         ] {
             assert_eq!(detect(Path::new(path)), None, "{path}");
         }
@@ -504,5 +523,11 @@ mod tests {
             detect(Path::new("app/package-lock.json")),
             Some(Ecosystem::Npm)
         );
+        // A project's own directories with those names are still read.
+        assert_eq!(
+            detect(Path::new("gems/mine/Gemfile.lock")),
+            Some(Ecosystem::RubyGems)
+        );
+        assert_eq!(detect(Path::new("mod/go.mod")), Some(Ecosystem::Go));
     }
 }

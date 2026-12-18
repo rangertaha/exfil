@@ -1839,6 +1839,7 @@ impl Store {
 const EDGE_TABLES: &[&str] = &[
     "has_ast",
     "has_indicators",
+    "has_packages",
     "has_event",
     "in_file",
     "at_ast",
@@ -2199,6 +2200,17 @@ mod tests {
         assert_eq!(count("has_indicators").await, 1);
         assert_eq!(count("contained_in").await, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_attached_kind_is_exported_and_browsable() {
+        for (rel, tb) in ATTACHED {
+            assert!(EDGE_TABLES.contains(rel), "{rel} missing from EDGE_TABLES");
+            assert!(
+                RECORD_TABLES.contains(tb),
+                "{tb} missing from RECORD_TABLES"
+            );
+        }
     }
 
     #[tokio::test]

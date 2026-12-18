@@ -297,6 +297,28 @@ impl RegexScanner {
     }
 }
 
+/// The text that tells a match apart from others of its rule. A PEM header
+/// is the same for every key, so for one it's the block, up to its END line.
+fn identity<'t>(text: &'t str, hit: &crate::text::Hit<'t>) -> &'t str {
+    if !hit.text.starts_with("-----BEGIN") {
+        return hit.text;
+    }
+    // Hits are slices of `text`, so the offset is the pointers' difference.
+    let Some(start) = (hit.text.as_ptr() as usize).checked_sub(text.as_ptr() as usize) else {
+        return hit.text;
+    };
+    let Some(rest) = text.get(start..) else {
+        return hit.text;
+    };
+    match rest.find("-----END") {
+        Some(end) if end < 64 << 10 => {
+            let line_end = rest[end..].find('\n').map_or(rest.len(), |n| end + n);
+            &rest[..line_end]
+        }
+        _ => hit.text,
+    }
+}
+
 impl Scanner for RegexScanner {
     fn name(&self) -> &str {
         "regex"
@@ -326,7 +348,7 @@ impl Scanner for RegexScanner {
                 severity: c.rule.severity,
                 cwe: c.rule.cwe.clone(),
                 cve: c.rule.cve.clone(),
-                key: Some(exfil_core::Snippet::key(hit.text)),
+                key: Some(exfil_core::Snippet::key(identity(&text, &hit))),
                 ..Default::default()
             });
         };
@@ -369,6 +391,33 @@ fn is_documented_example(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn two_keys_with_the_same_header_have_different_identities() {
+        let s = super::RegexScanner::new(super::builtin_rules()).unwrap();
+        let pem = |body: &str| {
+            format!(
+                "-----BEGIN OPENSSH PRIVATE KEY-----\n{body}\n-----END OPENSSH PRIVATE KEY-----\n"
+            )
+        };
+        let text = format!(
+            "{}{}",
+            pem("b3BlbnNzaC1rZXktdjEAAAAAone"),
+            pem("b3BlbnNzaC1rZXktdjEAAAAAtwo")
+        );
+        let found =
+            super::Scanner::scan(&s, std::path::Path::new("keys.pem"), text.as_bytes()).unwrap();
+        let keys: Vec<_> = found
+            .iter()
+            .filter(|m| m.rule == "private-key-block")
+            .map(|m| m.key.clone().unwrap())
+            .collect();
+        assert_eq!(keys.len(), 2);
+        assert_ne!(
+            keys[0], keys[1],
+            "a baseline of one key mustn't hide the other"
+        );
+    }
+
     #[test]
     fn documented_example_keys_are_not_findings() {
         let s = super::RegexScanner::new(super::builtin_rules()).unwrap();

@@ -43,6 +43,24 @@ and this project adheres to
 ### Fixed
 
 - `exfil dataset update` exits with 1 when an update fails, instead of 0.
+- A baselined private key no longer hides a different key added to the same
+  file later, and short secrets no longer stand in for each other. Baselines
+  remember a hash of the matched value, the whole key for a PEM block,
+  instead of the masked value.
+- FTP: a transfer that fails part way no longer leaves the session one reply
+  behind, which made every later file and directory fail silently. The walk
+  stops at 10,000 directories, says how many directories couldn't be listed,
+  and `ftp://[::1]/` connects.
+- Buckets: an S3 bucket's own region is used for signing, not `AWS_REGION`,
+  and a redirect is an error instead of an empty listing. Bucket names with a
+  dot work. A listing that repeats its page token stops.
+- License checks read the licenses npm and Composer lockfiles record for git
+  and branch dependencies again, and skip lockfiles that came with installed
+  packages, as the vulnerability checks do. Go's module cache, Cargo's
+  registry and installed gems count as installed packages too.
+- A CloudFormation resource whose name the line search misses gets its line
+  instead of the top of the template.
+- `exfil store export` includes the links from lockfiles to their packages.
 - The GitHub Action installs the exfil release it came from, not the latest
   one, so a workflow on `@v0` won't get a 1.x binary when 1.0 comes out.
 - Lockfiles that ship inside installed packages (`node_modules/psl/yarn.lock`,
@@ -54,11 +72,18 @@ and this project adheres to
   wrote to it. On Linux those helpers are now ended too, and the profile is
   only taken as removed once it stays gone.
 - A baseline no longer loses a finding when you scan with `--show-secrets`
-  or edit elsewhere on its line. Findings carry a `key`, the matched value
-  masked, and baselines store that. Baselines written before still work.
+  or edit elsewhere on its line. Findings carry a `key`, a hash of the
+  matched value, and baselines store that. Baselines written before still work.
 
 ### Security
 
+- `.exfilignore` and `.exfil-baseline.json` are only read up to where the
+  scan started (or the repository root), so a file someone else left in a
+  parent directory like `/tmp` can't hide your findings.
+- A bucket key with `.` or `..` in it is skipped. URL parsing resolved it, so
+  a listed key could read an object from another bucket with your
+  credentials.
+- An Azure SAS token no longer appears in bucket errors.
 - wasmtime 48.0.12 (through yara-x) for RUSTSEC-2026-0691 and two other
   Wasmtime advisories.
 

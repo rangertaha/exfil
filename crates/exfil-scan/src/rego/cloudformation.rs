@@ -288,7 +288,10 @@ fn stamp_lines(value: &mut Json, text: &str) {
             let Some(obj) = resource.as_object_mut() else {
                 continue;
             };
-            let line = ids.get(id.as_str()).copied().unwrap_or(0);
+            // Unknown is left out, so lines::stamp can still place it.
+            let Some(&line) = ids.get(id.as_str()) else {
+                continue;
+            };
             obj.insert(
                 "__defsec_metadata".into(),
                 json!({"startline": line, "endline": line}),
@@ -383,6 +386,16 @@ Resources:
             Action: "*"
             Resource: "*"
 "#;
+
+    #[test]
+    fn a_resource_the_logical_id_search_misses_still_gets_a_line() {
+        // Flow style, so nothing is indented under the logical ID.
+        let text = "AWSTemplateFormatVersion: '2010-09-09'\nResources: {Logs: {Type: AWS::S3::Bucket, Properties: {AccessControl: PublicRead}}}\n";
+        let mut v = input(text).unwrap();
+        crate::rego::lines::stamp(&mut v, text, 1);
+        let line = &v["Resources"]["Logs"]["__defsec_metadata"]["startline"];
+        assert_eq!(line, 2, "{v}");
+    }
 
     #[test]
     fn a_yaml_template_parses_with_lines_and_unresolved_intrinsics_as_text() {

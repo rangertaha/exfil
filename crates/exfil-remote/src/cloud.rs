@@ -129,9 +129,18 @@ impl Bucket {
         match self.provider {
             Provider::S3 => over("EXFIL_S3_ENDPOINT")
                 .map(|e| format!("{}/{}", e.trim_end_matches('/'), self.name))
-                .unwrap_or_else(|| match region {
-                    Some(r) => format!("https://{}.s3.{r}.amazonaws.com", self.name),
-                    None => format!("https://{}.s3.amazonaws.com", self.name),
+                .unwrap_or_else(|| {
+                    let host = match region {
+                        Some(r) => format!("s3.{r}.amazonaws.com"),
+                        None => "s3.amazonaws.com".into(),
+                    };
+                    // `*.s3.amazonaws.com` doesn't cover a name with a dot in
+                    // it, so those go path-style.
+                    if self.name.contains('.') {
+                        format!("https://{host}/{}", self.name)
+                    } else {
+                        format!("https://{}.{host}", self.name)
+                    }
                 }),
             Provider::Gcs => over("EXFIL_GCS_ENDPOINT")
                 .unwrap_or_else(|| "https://storage.googleapis.com".into())
@@ -171,6 +180,8 @@ pub struct BucketFs {
     order: Vec<String>,
     oversize: usize,
     truncated: bool,
+    /// Keys with a `.` or `..` segment, which would read a different object.
+    skipped: usize,
 }
 
 impl BucketFs {
@@ -198,15 +209,21 @@ impl BucketFs {
         client: reqwest::Client,
         base: String,
     ) -> Result<BucketFs> {
-        let objects = list(&client, &auth, bucket, &base).await?;
+        let (objects, truncated) = list(&client, &auth, bucket, &base).await?;
         let root = bucket.display();
         let mut keys = std::collections::HashMap::new();
         let mut order = Vec::new();
         let mut oversize = 0;
-        let truncated = objects.len() >= MAX_OBJECTS;
+        let mut skipped = 0;
         for (key, size) in objects {
             if key.ends_with('/') {
                 continue; // a "folder" marker
+            }
+            // URL parsing resolves `..`, so `a/../../other-bucket/x` would be
+            // read from somewhere else, with your credentials.
+            if key.split('/').any(|seg| seg == "." || seg == "..") {
+                skipped += 1;
+                continue;
             }
             if size > MAX_OBJECT {
                 oversize += 1;
@@ -226,6 +243,7 @@ impl BucketFs {
             order,
             oversize,
             truncated,
+            skipped,
         })
     }
 
@@ -244,6 +262,12 @@ impl BucketFs {
         );
         if self.truncated {
             line.push_str(&format!(", listing stopped at {MAX_OBJECTS}"));
+        }
+        if self.skipped > 0 {
+            line.push_str(&format!(
+                ", {} with `.` or `..` in their keys not read",
+                self.skipped
+            ));
         }
         line
     }
@@ -267,24 +291,24 @@ impl RemoteFs for BucketFs {
         let url = self.bucket.object_url(&self.base, key);
         let resp = self
             .auth
-            .get(&self.client, &url)?
-            .send()
+            .send(&self.client, &url)
             .await
-            .with_context(|| format!("GET {path}"))?
-            .error_for_status()
             .with_context(|| format!("read {path}"))?;
+        if !resp.status().is_success() {
+            bail!("read {path}: {}", resp.status());
+        }
         exfil_source::http::read_capped(resp, MAX_OBJECT, "object").await
     }
 }
 
 /// Every object under the bucket's prefix, as `(key, size)`, following the
-/// service's paging up to [`MAX_OBJECTS`].
+/// service's paging up to [`MAX_OBJECTS`], and whether there were more.
 async fn list(
     client: &reqwest::Client,
     auth: &Auth,
     b: &Bucket,
     base: &str,
-) -> Result<Vec<(String, u64)>> {
+) -> Result<(Vec<(String, u64)>, bool)> {
     let mut out = Vec::new();
     let mut token: Option<String> = None;
     loop {
@@ -321,8 +345,7 @@ async fn list(
             }
         };
         let resp = auth
-            .get(client, &url)?
-            .send()
+            .send(client, &url)
             .await
             .with_context(|| format!("list {}", b.display()))?;
         let status = resp.status();
@@ -338,9 +361,11 @@ async fn list(
         if status == reqwest::StatusCode::NOT_FOUND {
             bail!("{} doesn't exist", b.display());
         }
-        let resp = resp
-            .error_for_status()
-            .with_context(|| format!("list {}", b.display()))?;
+        // A redirect too: S3 answers a request to the wrong region with a 301
+        // and an error page, which isn't an empty listing.
+        if !status.is_success() {
+            bail!("list {}: {status}", b.display());
+        }
         let body = exfil_source::http::read_capped(resp, MAX_LISTING, "bucket listing").await?;
         let body = String::from_utf8_lossy(&body);
         let (page, next) = match b.provider {
@@ -349,16 +374,22 @@ async fn list(
             Provider::Azure => azure_page(&body),
         };
         out.extend(page);
+        let more = next.as_ref().is_some_and(|t| !t.is_empty());
         if out.len() >= MAX_OBJECTS {
+            let truncated = out.len() > MAX_OBJECTS || more;
             out.truncate(MAX_OBJECTS);
-            break;
+            return Ok((out, truncated));
         }
         match next {
-            Some(t) if !t.is_empty() => token = Some(t),
+            // A server handing back the same page token would loop forever.
+            Some(t) if more && token.as_ref() == Some(&t) => {
+                bail!("{} repeated a page token", b.display())
+            }
+            Some(t) if more => token = Some(t),
             _ => break,
         }
     }
-    Ok(out)
+    Ok((out, false))
 }
 
 /// One S3 `ListObjectsV2` page: `(key, size)` pairs and the continuation
@@ -515,7 +546,8 @@ mod tests {
                 let url = req.url().to_string();
                 let body = if url.starts_with("/b/?list-type=2") && !url.contains("continuation") {
                     "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>.env</Key>\
-                     <Size>27</Size></Contents><NextContinuationToken>t2</NextContinuationToken>\
+                     <Size>27</Size></Contents><Contents><Key>../other/x.env</Key>\
+                     <Size>5</Size></Contents><NextContinuationToken>t2</NextContinuationToken>\
                      </ListBucketResult>"
                         .to_string()
                 } else if url.starts_with("/b/?list-type=2") {
@@ -538,6 +570,13 @@ mod tests {
         assert_eq!(fs.list("").await.unwrap(), ["s3://b!.env"]);
         assert!(
             fs.summary_line().contains("1 over 32 MiB"),
+            "{}",
+            fs.summary_line()
+        );
+        // `..` would have read an object outside the bucket.
+        assert!(
+            fs.summary_line()
+                .contains("1 with `.` or `..` in their keys not read"),
             "{}",
             fs.summary_line()
         );

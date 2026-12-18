@@ -26,6 +26,9 @@ const MAX_FILE: u64 = 32 << 20;
 const MAX_LISTING: u64 = 16 << 20;
 /// How deep the walk goes below the start path.
 const MAX_DEPTH: usize = 32;
+/// Directories listed at most, so a server that answers every listing with
+/// more directories can't keep a scan going forever.
+const MAX_DIRS: usize = 10_000;
 /// Longest reply line kept, so a hostile server can't grow one forever.
 const MAX_LINE: u64 = 8 << 10;
 /// How long any one connect, reply or read may take.
@@ -54,7 +57,13 @@ impl Server {
         }
         Some((|| {
             let url = reqwest::Url::parse(spec).with_context(|| format!("{spec} is not a URL"))?;
-            let host = url.host_str().context("no host")?.to_string();
+            // An IPv6 host comes back in brackets, which connect() can't take.
+            let host = url
+                .host_str()
+                .context("no host")?
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string();
             let (user, pass) = if url.username().is_empty() {
                 ("anonymous".to_string(), "anonymous@".to_string())
             } else {
@@ -78,10 +87,15 @@ impl Server {
     /// `ftp://host` or `ftp://host:port`: the prefix every file's path gets.
     /// Never carries the login.
     pub fn display(&self) -> String {
-        if self.port == 21 {
-            format!("ftp://{}", self.host)
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
         } else {
-            format!("ftp://{}:{}", self.host, self.port)
+            self.host.clone()
+        };
+        if self.port == 21 {
+            format!("ftp://{host}")
+        } else {
+            format!("ftp://{host}:{}", self.port)
         }
     }
 }
@@ -96,6 +110,10 @@ pub struct FtpFs {
     order: Vec<String>,
     oversize: usize,
     truncated: bool,
+    /// Directories whose listing failed, so their files weren't scanned.
+    unreadable: usize,
+    /// The walk stopped at [`MAX_DIRS`] directories.
+    too_many_dirs: bool,
 }
 
 impl FtpFs {
@@ -110,6 +128,7 @@ impl FtpFs {
         let root = server.display();
         let (mut files, mut order, mut oversize, mut truncated) =
             (HashMap::new(), Vec::new(), 0, false);
+        let (mut unreadable, mut listed_dirs, mut too_many_dirs) = (0, 0, false);
         // A path that names a file is scanned on its own. SIZE answers 213
         // for a file and an error for a directory.
         let mut dirs = Vec::new();
@@ -129,11 +148,26 @@ impl FtpFs {
             let entries = if !single.is_empty() {
                 std::mem::take(&mut single)
             } else {
-                match conn.list(&dir).await {
+                if listed_dirs >= MAX_DIRS {
+                    too_many_dirs = true;
+                    break 'walk;
+                }
+                listed_dirs += 1;
+                let mut got = conn.list(&dir).await;
+                // A session that fell out of step is logged into again, and
+                // the directory tried once more.
+                if got.as_ref().is_err_and(|e| e.is::<Dropped>()) {
+                    conn = Conn::login(server).await?;
+                    got = conn.list(&dir).await;
+                }
+                match got {
                     Ok(entries) => entries,
                     Err(e) if depth == 0 => return Err(e),
                     // One unreadable directory shouldn't stop the rest.
-                    Err(_) => continue,
+                    Err(_) => {
+                        unreadable += 1;
+                        continue;
+                    }
                 }
             };
             for e in entries {
@@ -167,6 +201,8 @@ impl FtpFs {
             order,
             oversize,
             truncated,
+            unreadable,
+            too_many_dirs,
         })
     }
 
@@ -185,6 +221,15 @@ impl FtpFs {
         );
         if self.truncated {
             line.push_str(&format!(", listing stopped at {MAX_FILES}"));
+        }
+        if self.too_many_dirs {
+            line.push_str(&format!(", listing stopped at {MAX_DIRS} directories"));
+        }
+        if self.unreadable > 0 {
+            line.push_str(&format!(
+                ", {} directories couldn't be listed",
+                self.unreadable
+            ));
         }
         line
     }
@@ -339,7 +384,10 @@ impl Conn {
         if code != 125 && code != 150 {
             return Ok(Transfer::Refused(code, text));
         }
-        let Some(body) = read_capped(data, cap).await? else {
+        // From here the server owes a final reply. A failure before it's read
+        // leaves the session a reply behind, so it counts as dropped.
+        let out_of_step = |e: anyhow::Error| anyhow::Error::new(Dropped).context(format!("{e:#}"));
+        let Some(body) = read_capped(data, cap).await.map_err(out_of_step)? else {
             // The data connection is dropped mid-transfer, so the server
             // answers the transfer with 426 or 226, then ABOR with 226.
             self.send("ABOR").await?;
@@ -350,7 +398,7 @@ impl Conn {
             }
             return Ok(Transfer::TooBig);
         };
-        self.expect(&[226, 250]).await?;
+        self.expect(&[226, 250]).await.map_err(out_of_step)?;
         Ok(Transfer::Data(body))
     }
 
@@ -623,6 +671,18 @@ mod tests {
         assert_eq!(s.path, "");
         assert_eq!(s.display(), "ftp://10.0.0.5:2121");
         assert!(Server::parse("sftp://x").is_none());
+        // Connected to without brackets, shown with them.
+        let s = Server::parse("ftp://[::1]:2121/").unwrap().unwrap();
+        assert_eq!(s.host, "::1");
+        assert_eq!(s.display(), "ftp://[::1]:2121");
+    }
+
+    #[test]
+    fn a_failed_transfer_marks_the_session_dropped() {
+        // transfer() wraps what fails after a 1xx this way, and read() and
+        // the walk reconnect on Dropped.
+        let e = anyhow::Error::new(Dropped).context("read data: connection reset");
+        assert!(e.is::<Dropped>());
     }
 
     #[test]

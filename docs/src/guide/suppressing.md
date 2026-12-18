@@ -35,7 +35,9 @@ images can't carry one, so use `.exfilignore` for those.
 ## .exfilignore
 
 A `.exfilignore` file hides findings in the files it matches. exfil uses the
-closest one in or above the file's directory. Patterns follow `.gitignore`
+closest one in or above the file's directory, up to where the scan started,
+or the repository root when it can't tell. Files further up, like one someone
+else left in `/tmp`, aren't read. Patterns follow `.gitignore`
 rules. To hide only one rule, put the rule name before the pattern. Rule
 names always have a dash, underscore or colon, so a pattern with a space in
 it (`old notes.txt`) still reads as one pattern. Comment lines right above a
@@ -63,11 +65,13 @@ git add .exfil-baseline.json
 ```
 
 `exfil baseline` writes `.exfil-baseline.json` in the directory you give it.
-Each finding is stored by rule, path and the matched value, masked, but not
-the line number. Editing above a finding or elsewhere on its line doesn't
+Each finding is stored by rule, path and a hash of the matched value, but not
+the line number. For a private key that's the whole key, not just its
+`BEGIN` line, so a new key in the same file shows up. Editing above a finding or elsewhere on its line doesn't
 bring it back, and neither does scanning with `--show-secrets`. Changing the
 matched value does. Run `exfil baseline` again when you've fixed some
-findings and want the file to shrink.
+findings and want the file to shrink. A baseline is read up to where the
+scan started, the same as `.exfilignore`.
 
 Findings from log files are the exception: they're stored by the whole line,
 since the matched words alone don't tell one log entry from the next.
