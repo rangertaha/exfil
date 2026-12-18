@@ -22,14 +22,7 @@ knows which files had findings and which didn't, from every previous scan.
 
 That's a labelled corpus, with no new scanning and no hand-labelling:
 
-```text
-  store                                    training samples
-  ┌──────────────────────────┐
-  │ file  /home/u/p/key.pem  │◄── in_file ──┐   ("/home/u/p/key.pem",  true)
-  │ file  /home/u/p/README   │              │   ("/home/u/p/README",  false)
-  │ finding aws-access-key   │──────────────┘   …
-  └──────────────────────────┘
-```
+![Stored files become training samples](../diagrams/ranking-training-samples.svg)
 
 `Store::training_paths()` returns every recorded file's path, paired with
 whether any finding was ever attached to it.
@@ -80,16 +73,7 @@ The fix is the standard one for a generative classifier: one chain per class,
 scored by likelihood ratio. Because the label picks the chain, training has a
 reason to tell the families apart.
 
-```mermaid
-flowchart LR
-    P["/home/u/proj/secrets/key.pem"] --> T["tokenize"]
-    T --> POS["positive chain<br/>fitted on paths WITH findings"]
-    T --> NEG["negative chain<br/>fitted on paths WITHOUT"]
-    POS --> R["log P(path | finding)"]
-    NEG --> S["log P(path | no finding)"]
-    R & S --> SIG["σ(Δ + log-odds of base rate)"]
-    SIG --> OUT["P(finding | path)"]
-```
+![Two chains, not one](../diagrams/ranking-two-chains-not-one.svg)
 
 Everything is computed in log space and combined with a logistic. The
 likelihoods themselves are tiny for a long path, and only their ratio means
@@ -149,15 +133,7 @@ Every other budget caps cost. `90c` caps uncertainty: scan in ranked order until
 the files examined account for 90% of the total expected findings, where
 "expected" is the sum of the calibrated probabilities.
 
-```text
-expected  │      ╭─────────────  ← the knee: nearly everything of value found
- findings │    ╭─╯
-    found │  ╭─╯
-          │╭─╯
-          └──────────────────── files scanned, ranked
-               ▲
-               90c stops here — wherever that happens to be
-```
+![Findings found as a ranked scan goes on](../diagrams/ranking-the-knee.svg)
 
 It's the one budget that adapts to the tree. If the risk is in a handful of
 files it stops almost right away, and if it's spread thin it keeps going. A
@@ -177,13 +153,7 @@ nothing to order or stop and the simpler path is faster.
 
 With either one, it switches to a two-phase walk:
 
-```text
-  ordinary                ranked
-  ────────                ──────
-  walk ──► process        walk ──► score      (stat only, no reads)
-           each file                ↓ sort by value/cost
-           as found              process in order, stopping on budget
-```
+![An ordinary scan and a ranked scan](../diagrams/ranking-ordinary-vs-ranked.svg)
 
 The scoring pass replaces the old `count_files` pre-walk. That walk only existed
 to give the progress gauge a denominator, so ranking costs no extra walk.
@@ -235,15 +205,7 @@ rescan, and every unchanged file is never checked by the new rules.
 When the next scan's fingerprint is different, the fast-path is bypassed,
 everything is re-examined once, and the fingerprint settles again.
 
-```mermaid
-flowchart LR
-    A["scan #1<br/>ruleset aaaa"] --> B["rescan<br/>ruleset aaaa"]
-    B -->|fast-path applies| C["unchanged files skipped"]
-    A --> D["exfil dataset update …"]
-    D --> E["rescan<br/>ruleset bbbb"]
-    E -->|fingerprint moved| F["fast-path bypassed<br/>everything re-examined"]
-    F --> G["fingerprint settles<br/>fast-path resumes"]
-```
+![The ruleset fingerprint](../diagrams/ranking-the-ruleset-fingerprint.svg)
 
 The same fingerprint is stored on a trained model, so a model fitted under a
 different ruleset warns instead of ranking on stale assumptions.
@@ -283,13 +245,7 @@ nothing.
 So the raw log-odds go through Platt scaling, a two-parameter logistic fitted by
 gradient descent on cross-entropy:
 
-```text
-   raw:  log P(path | finding) − log P(path | no finding)   (+ base-rate log-odds)
-                          │
-                   σ(a·z + b)          a, b fitted on held-out predictions
-                          │
-   calibrated:  P(finding | path)
-```
+![From raw score to calibrated probability](../diagrams/ranking-calibration.svg)
 
 Two details:
 

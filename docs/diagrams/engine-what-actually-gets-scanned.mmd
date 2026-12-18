@@ -1,0 +1,4 @@
+flowchart TD
+    START([run_pipeline path, content]) --> BIN{"NUL byte in first<br/>8192 bytes?"}
+    BIN -->|yes, binary| BINSCAN["pipeline.run_file_binary_only →<br/>✅ expanders + YARA/ClamAV (binary_safe) run<br/>❌ text scanners (regex, PII, IOC…) skipped"]
+    BIN -->|no, text| SCAN["pipeline.run_file → matches + ast + expanded"]

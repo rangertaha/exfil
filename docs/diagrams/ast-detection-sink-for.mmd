@@ -1,0 +1,16 @@
+flowchart TD
+    NAME["callee name<br/>e.g. std::process::Command::new"] --> P1{"contains<br/>Command::new /<br/>process::Command?"}
+    P1 -->|yes| S1["ast-process-command · CWE-78"]
+    P1 -->|no| P2{"contains exec.Command?"}
+    P2 -->|yes| S2["ast-exec-command · CWE-78"]
+    P2 -->|no| P3{"Process.Start?"}
+    P3 -->|yes| S3["ast-process-start · CWE-78"]
+    P3 -->|no| P4{"popen / execl* / execv*?"}
+    P4 -->|yes| S4["ast-c-exec · CWE-78"]
+    P4 -->|no| P5{"Invoke-Expression / iex?"}
+    P5 -->|yes| S5["ast-powershell-iex · CWE-95"]
+    P5 -->|no| MATCH["match on (full name, last component)"]
+    MATCH --> S6["child_process.exec → ast-child-process<br/>os.system → ast-os-command<br/>eval → ast-eval · loadstring → ast-eval<br/>pickle.loads → ast-pickle<br/>yaml.load → ast-yaml-load<br/>…"]
+
+    classDef sink fill:#7c2d12,color:#fff
+    class S1,S2,S3,S4,S5,S6 sink

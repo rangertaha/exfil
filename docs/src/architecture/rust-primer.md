@@ -296,14 +296,7 @@ binary. `#[tokio::test]` and `#[cfg(unix)]` gate individual tests.
 
 Most of the codebase follows this shape:
 
-```mermaid
-flowchart TD
-    T["Define a trait<br/>(FileTask, Reporter, RemoteFs…)"] --> I["Implement it for each variant<br/>(RegexScanner, JunitReporter…)"]
-    I --> B["Store them as Box&lt;dyn Trait&gt;<br/>in a Vec / Registry / Pipeline"]
-    B --> D["Dispatch at runtime<br/>(the scheduler / registry picks one)"]
-    D --> E["Errors flow up via Result + ?<br/>Absence via Option"]
-    E --> C["Threads share via Arc,<br/>communicate via channels,<br/>I/O via async/await"]
-```
+![Putting the idioms in context](../diagrams/rust-primer-putting-the-idioms-in.svg)
 
 A new feature is usually one more trait impl.
 

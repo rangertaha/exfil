@@ -121,36 +121,7 @@ The real plugins and their edges (from
 
 ## 4. The DAG, drawn
 
-```mermaid
-flowchart LR
-    BYTES([Bytes<br/>seed input]):::seed
-
-    BYTES --> EXPAND[ArchiveExpander]
-    BYTES --> REGEX[RegexScanner]
-    BYTES --> SUPPLY[SupplyChainScanner]
-    BYTES --> IOC[HashIocScanner]
-    BYTES --> CLAM[ClamavScanner]
-    BYTES --> YARA[YaraScanner]
-    BYTES --> ASTX[AstExtractor]
-
-    EXPAND --> FILES([Files]):::mid
-    ASTX --> AST([Ast]):::mid
-
-    AST --> DANGER[DangerousCallScanner]
-    AST --> TAINT[TaintScanner]
-
-    REGEX --> M([Matches]):::term
-    SUPPLY --> M
-    IOC --> M
-    CLAM --> M
-    YARA --> M
-    DANGER --> M
-    TAINT --> M
-
-    classDef seed fill:#1e40af,color:#fff
-    classDef mid fill:#7c3aed,color:#fff
-    classDef term fill:#166534,color:#fff
-```
+![The DAG, drawn](../diagrams/pipeline-the-dag-drawn.svg)
 
 `Bytes` (blue) is where every run starts. Most scanners take it directly and
 emit `Matches` (green). Two plugins are intermediate producers: `ArchiveExpander`
@@ -203,14 +174,7 @@ There's a test for the main guarantee: even if you register `taint`
 On the first pass only `Bytes` is available, so `taint` is skipped until `Ast`
 joins `available`.
 
-```mermaid
-flowchart TD
-    A["Register in ANY order:<br/>taint, ast, regex"] --> B{"toposort:<br/>who needs only<br/>what's available?"}
-    B -->|"available = {Bytes}"| C["pick ast (needs Bytes)<br/>→ available += Ast"]
-    C --> D["pick regex (needs Bytes)<br/>→ available has Matches"]
-    D --> E["pick taint (needs Ast) ✓<br/>now Ast is available"]
-    E --> F["ordered: ast → regex → taint"]
-```
+![How the scheduler orders plugins: Kahn's algorithm](../diagrams/pipeline-how-the-scheduler-orders.svg)
 
 It catches two failure modes, each with a test:
 
@@ -225,27 +189,7 @@ It catches two failure modes, each with a test:
 
 Once sorted, `run_file` runs the plugins over one file's bytes:
 
-```mermaid
-sequenceDiagram
-    participant E as Engine
-    participant P as run_file
-    participant Reg as (available map)
-    E->>P: run_file(path, bytes)
-    P->>Reg: available = { Bytes: <bytes> }
-    loop each task in sorted order
-        P->>P: task.applies(path)? else skip
-        P->>Reg: input = available[task.needs()]? else skip
-        P->>P: task.run(path, input)
-        alt produced Matches
-            P->>P: APPEND to out.matches
-        else produced Ast
-            P->>P: out.ast = Some(ast); available[Ast] = ast
-        else produced Files
-            P->>P: out.expanded += files
-        end
-    end
-    P-->>E: FileArtifacts { matches, expanded, ast }
-```
+![Running the pipeline for one file](../diagrams/pipeline-running-the-pipeline-for.svg)
 
 How `run_file` works:
 

@@ -1,0 +1,6 @@
+flowchart LR
+    subgraph APP["exfil process"]
+        ENG[engine] -->|writes| ST[Store handle]
+        CLI[cli/mcp] -->|reads| ST
+    end
+    ST <--> DB[(".exfil/findings.db<br/>SQLite")]

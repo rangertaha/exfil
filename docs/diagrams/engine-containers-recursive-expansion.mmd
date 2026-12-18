@@ -1,0 +1,8 @@
+flowchart TD
+    Z["dist.zip (container)<br/>hash = H0"] --> A["app/.env → scan<br/>contained_in H0"]
+    Z --> B["libs.tar.gz → expand<br/>contained_in H0"]
+    B --> C["libs/inner.zip → expand<br/>contained_in H(tar)"]
+    C --> D["inner/secret.txt → scan<br/>contained_in H(inner.zip)"]
+
+    classDef c fill:#7c3aed,color:#fff
+    class Z,B,C c

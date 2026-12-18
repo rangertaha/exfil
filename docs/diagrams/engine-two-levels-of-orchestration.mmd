@@ -1,0 +1,15 @@
+flowchart TD
+    subgraph HIGH["Run level — run.rs · a whole invocation"]
+        direction LR
+        F[FetchStage] --> S[ScanStage] --> R[ReportStage]
+    end
+    subgraph LOW["File level — lib.rs::scan · one tree"]
+        direction LR
+        W[Walk tree] --> PF[process each file] --> PERSIST[persist to store]
+    end
+    S -.drives.-> W
+
+    classDef hi fill:#0f766e,color:#fff
+    classDef lo fill:#1e40af,color:#fff
+    class F,S,R hi
+    class W,PF,PERSIST lo

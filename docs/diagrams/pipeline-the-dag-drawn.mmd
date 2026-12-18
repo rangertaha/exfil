@@ -1,0 +1,28 @@
+flowchart LR
+    BYTES([Bytes<br/>seed input]):::seed
+
+    BYTES --> EXPAND[ArchiveExpander]
+    BYTES --> REGEX[RegexScanner]
+    BYTES --> SUPPLY[SupplyChainScanner]
+    BYTES --> IOC[HashIocScanner]
+    BYTES --> CLAM[ClamavScanner]
+    BYTES --> YARA[YaraScanner]
+    BYTES --> ASTX[AstExtractor]
+
+    EXPAND --> FILES([Files]):::mid
+    ASTX --> AST([Ast]):::mid
+
+    AST --> DANGER[DangerousCallScanner]
+    AST --> TAINT[TaintScanner]
+
+    REGEX --> M([Matches]):::term
+    SUPPLY --> M
+    IOC --> M
+    CLAM --> M
+    YARA --> M
+    DANGER --> M
+    TAINT --> M
+
+    classDef seed fill:#1e40af,color:#fff
+    classDef mid fill:#7c3aed,color:#fff
+    classDef term fill:#166534,color:#fff

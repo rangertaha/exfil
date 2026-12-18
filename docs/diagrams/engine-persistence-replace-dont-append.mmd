@@ -1,0 +1,10 @@
+flowchart TD
+    FR["FileResult"] --> UF["upsert_file(meta)<br/>keyed by path + content hash"]
+    UF --> CF["clear_findings(hash)<br/>⚠ remove stale findings first"]
+    CF --> AF["add_finding(m) × N<br/>+ in_file edge"]
+    AF --> AST{"has AST<br/>symbols?"}
+    AST -->|yes| UA["upsert_ast + has_ast edge"]
+    AST -->|no| SKIP[ ]
+    UA --> CI{"expanded from<br/>archive?"}
+    SKIP --> CI
+    CI -->|yes| RC["relate_contained_in(hash, container)"]

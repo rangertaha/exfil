@@ -1,0 +1,9 @@
+flowchart TD
+    A["archive bytes"] --> K{"kind by extension"}
+    K -->|zip/jar/war| Z["expand_zip"]
+    K -->|tar| T["expand_tar"]
+    K -->|tar.gz/tgz| TG["gunzip (bounded) → expand_tar"]
+    K -->|gz| G["gunzip (bounded)"]
+    Z & T & TG & G --> LIM{"per-entry, total,<br/>max-entries caps"}
+    LIM -->|within| VF["VirtualFile { path: 'arc.zip!inner', content }"]
+    LIM -->|exceeded| STOP["stop / skip entry"]

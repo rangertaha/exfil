@@ -1,0 +1,13 @@
+flowchart TD
+    START["analyze(ast)"] --> PASS["build a HashSet of tainted variable names"]
+    PASS --> LOOP1["for each assignment (in source order):"]
+    LOOP1 --> Q1{"RHS calls a source?<br/>OR references a<br/>tainted variable?"}
+    Q1 -->|yes| TAINT["mark the target variable tainted"]
+    Q1 -->|no| SKIP1["leave it"]
+    TAINT --> LOOP2
+    SKIP1 --> LOOP2["for each call:"]
+    LOOP2 --> Q2{"is it a sink?"}
+    Q2 -->|no| SKIP2["ignore"]
+    Q2 -->|yes| Q3{"tainted var in args?<br/>OR source nested in args?"}
+    Q3 -->|yes| FINDING["🔴 emit injection finding"]
+    Q3 -->|no| SKIP3["ignore — constant arg"]

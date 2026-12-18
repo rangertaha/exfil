@@ -1,0 +1,19 @@
+sequenceDiagram
+    participant E as Engine
+    participant P as run_file
+    participant Reg as (available map)
+    E->>P: run_file(path, bytes)
+    P->>Reg: available = { Bytes: <bytes> }
+    loop each task in sorted order
+        P->>P: task.applies(path)? else skip
+        P->>Reg: input = available[task.needs()]? else skip
+        P->>P: task.run(path, input)
+        alt produced Matches
+            P->>P: APPEND to out.matches
+        else produced Ast
+            P->>P: out.ast = Some(ast), available[Ast] = ast
+        else produced Files
+            P->>P: out.expanded += files
+        end
+    end
+    P-->>E: FileArtifacts { matches, expanded, ast }

@@ -1,0 +1,17 @@
+sequenceDiagram
+    participant Caller
+    participant RS as run_stages
+    participant Fetch as FetchStage
+    participant Scan as ScanStage
+    participant Report as ReportStage
+    participant G as Store (shared graph)
+
+    Caller->>RS: run_stages([fetch, scan, report], ctx)
+    RS->>Fetch: run(ctx)
+    Fetch-->>RS: Ok (no-op today)
+    RS->>Scan: run(ctx)
+    Scan->>G: write files + findings
+    Scan-->>RS: Ok
+    RS->>Report: run(ctx)
+    Report->>G: read findings back
+    Report-->>Caller: rendered report

@@ -1,0 +1,23 @@
+flowchart TD
+    START([scan called]) --> COUNT["count_files → send ScanEvent::Total"]
+    COUNT --> IDX["load stat index from store<br/>(Arc-shared, read-only)"]
+    IDX --> SPAWN["walk_builder(...).build_parallel()"]
+
+    subgraph THREADS["Worker threads — many in parallel"]
+        direction TB
+        E1["entry → process_file"]
+        E2["entry → process_file"]
+        E3["entry → process_file"]
+    end
+    SPAWN --> THREADS
+    THREADS -->|"WalkOutcome over mpsc channel"| DRAIN
+
+    subgraph MAIN["This async task — single consumer"]
+        DRAIN["while rx.recv(): match outcome"]
+        DRAIN --> UPS["upsert_file · clear_findings · add_finding · edges"]
+    end
+    UPS --> COMMIT["commit_scan(record, hashes)"]
+    COMMIT --> DONE([return Summary])
+
+    classDef t fill:#1e3a8a,color:#fff
+    class E1,E2,E3 t

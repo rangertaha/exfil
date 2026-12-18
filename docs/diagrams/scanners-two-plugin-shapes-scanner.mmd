@@ -1,0 +1,13 @@
+flowchart TD
+    subgraph SC["Scanner (Bytes → Matches)"]
+        R[RegexScanner]
+        SU[SupplyChainScanner]
+        IO[HashIocScanner]
+        CL[ClamavScanner]
+        YA[YaraScanner]
+    end
+    subgraph FT["FileTask directly"]
+        EX[ArchiveExpander<br/>Bytes → Files]
+    end
+    SC -->|wrapped by ScanTask| PIPE["Pipeline"]
+    FT --> PIPE

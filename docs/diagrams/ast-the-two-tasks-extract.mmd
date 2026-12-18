@@ -1,0 +1,14 @@
+flowchart LR
+    B([Bytes]) --> X["AstExtractor<br/>Bytes → Ast"]
+    X --> A([Ast])
+    A --> D["DangerousCallScanner<br/>Ast → Matches"]
+    A --> T["TaintScanner<br/>Ast → Matches"]
+    D --> M([Matches])
+    T --> M
+
+    classDef seed fill:#1e40af,color:#fff
+    classDef mid fill:#7c3aed,color:#fff
+    classDef term fill:#166534,color:#fff
+    class B seed
+    class A mid
+    class M term

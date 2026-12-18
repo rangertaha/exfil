@@ -1,0 +1,9 @@
+flowchart LR
+    STORE[(Store — the graph)]
+    STORE --> MCP["MCP tools — ops.rs over handle()"]
+    STORE --> REP["Reporter: text/json/md/junit/sarif"]
+    ENGINE["Engine"] --> RFS["RemoteFs: ProcessFs | TcpFs | WebFs | WebDriverFs"]
+    ENGINE --> TGT["Target: Path | Processes | Tcp | Web"]
+
+    classDef t fill:#0f766e,color:#fff
+    class MCP,REP,RFS,TGT t

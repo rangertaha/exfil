@@ -1,0 +1,9 @@
+flowchart LR
+    SIG["ClamAV signature files"] --> H["hash sigs (.hdb/.hsb)<br/>hash:size:name"]
+    SIG --> B["body sigs (.ndb)<br/>name:target:offset:hexsig"]
+    H --> HM["HashMap keyed by (kind, digest)"]
+    B --> AC["one Aho-Corasick automaton<br/>(literal hex only)"]
+    FILE["file bytes"] --> HM
+    FILE --> AC
+    HM -->|"digest + size match"| MH["Match — Critical, CWE-506"]
+    AC -->|"body pattern found"| MB["Match — Critical, CWE-506"]

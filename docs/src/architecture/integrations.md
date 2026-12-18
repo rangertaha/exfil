@@ -31,22 +31,7 @@ Source: [`crates/exfil-mcp/`](https://github.com/rangertaha/exfil/tree/main/crat
 | [`resources.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-mcp/src/resources.rs) | Resources and prompts |
 | [`ops.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-mcp/src/ops.rs) | What each tool actually runs |
 
-```mermaid
-sequenceDiagram
-    participant A as AI agent
-    participant S as exfil mcp (stdio)
-    participant DB as Store
-    A->>S: {"method":"server/discover"}
-    S-->>A: { supportedVersions, capabilities, instructions }
-    A->>S: {"method":"tools/list"}
-    S-->>A: 36 tools: inputSchema, outputSchema, annotations
-    A->>S: {"method":"tools/call", "name":"scan", "target":"./src"}
-    S->>DB: build pipeline · walk · persist findings
-    DB-->>S: summary
-    S-->>A: { structuredContent: { run, coverage, warnings, … } }
-    A->>S: {"method":"tools/call", "name":"search", "query":"run=<run>"}
-    S-->>A: { structuredContent: { findings: [{ id, … }], next_cursor } }
-```
+![MCP server: exfil for AI agents (`exfil-mcp`)](../diagrams/integrations-mcp-server-exfil-for.svg)
 
 Logic and I/O are split so the logic can be tested:
 
@@ -269,15 +254,7 @@ are cached like the lists.
 The tool table pairs each advertised schema with the `ops` call it dispatches to,
 so the two can't disagree. `ops` also makes the same library calls the CLI makes:
 
-```mermaid
-flowchart TD
-    CLI["exfil scan (CLI)"] --> T
-    MCP["scan tool (MCP)"] --> T
-    T["exfil_remote::target::parse + run"] --> ENGINE["engine::scan / scan_remote"]
-    CLI --> SETUP
-    MCP --> SETUP
-    SETUP["exfil_engine::setup::build_pipeline"] --> ENGINE
-```
+![One catalog, no drift](../diagrams/integrations-one-catalog-no-drift.svg)
 
 Store opening and pipeline building live in
 [`exfil_engine::setup`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-engine/src/setup.rs); scan-target
@@ -295,13 +272,7 @@ a `host:port` (or a host/CIDR swept with `--ports`), or an `http(s)://` URL each
 go to a source in `exfil-remote`. Each source implements the engine's
 [`RemoteFs`](./engine.md#10-remote-scans-scan_remote) trait.
 
-```mermaid
-flowchart TD
-    PROC["ProcessFs — local running processes"] --> ENGINE
-    TCP["TcpFs — host:port banner grab<br/>(netscan expands a host/CIDR + --ports)"] --> ENGINE
-    WEB["WebFs / WebDriverFs — crawl a URL<br/>(WebDriverFs renders JS via a WebDriver server)"] --> ENGINE
-    ENGINE["engine::scan_remote<br/>(same scanners as a local scan)"] --> STORE["findings tagged with the source"]
-```
+![Non-local scan sources (`exfil-remote`)](../diagrams/integrations-non-local-scan-sources.svg)
 
 - `ProcessFs` ([`remote/proc.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-remote/src/proc.rs)) lists the
   local host's running processes and hands each one's name, exe path and command
@@ -330,14 +301,7 @@ Reporters turn an `Analysis` (findings and store counts) into output. Each forma
 is a `Reporter`, and `reporter_for(name)` picks one
 ([`report/lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-report/src/lib.rs)).
 
-```mermaid
-flowchart LR
-    A["Analysis { findings, files, scans }"] --> R{"reporter_for(format)"}
-    R -->|text/txt| T["TextReporter — human console"]
-    R -->|json| J["JsonReporter — machine/pipe"]
-    R -->|markdown/md| M["MarkdownReporter — PR/issue paste"]
-    R -->|junit/junit-xml| JU["JunitReporter — CI test reports"]
-```
+![Reporting (`exfil-report`)](../diagrams/integrations-reporting-exfil-report-1.svg)
 
 | Format | Use | Notes |
 |--------|-----|-------|
@@ -354,14 +318,7 @@ metacharacters in rule names, messages and snippets are escaped, so a crafted
 snippet can't break the document. No findings gives `tests="0" failures="0"` and
 a green build.
 
-```mermaid
-flowchart LR
-    SCAN["exfil scan"] --> AN["exfil report -f junit"]
-    AN --> XML["results.xml"]
-    XML --> CI["CI runner"]
-    CI -->|"failures > 0"| RED["❌ build fails,<br/>findings shown as tests"]
-    CI -->|"0 failures"| GREEN["✅ build passes"]
-```
+![Reporting (`exfil-report`)](../diagrams/integrations-reporting-exfil-report-2.svg)
 
 The trait writes to any `&mut dyn Write` (a file, stdout or an in-memory buffer),
 so every reporter is tested without touching the filesystem.
@@ -372,17 +329,7 @@ so every reporter is tested without touching the filesystem.
 
 Each integration here implements a trait the rest of exfil already defines:
 
-```mermaid
-flowchart TD
-    STORE[(Store — the graph)]
-    STORE --> MCP["MCP tools — ops.rs over handle()"]
-    STORE --> REP["Reporter: text/json/md/junit/sarif"]
-    ENGINE["Engine"] --> RFS["RemoteFs: ProcessFs | TcpFs | WebFs | WebDriverFs"]
-    ENGINE --> TGT["Target: Path | Processes | Tcp | Web"]
-
-    classDef t fill:#0f766e,color:#fff
-    class MCP,REP,RFS,TGT t
-```
+![How it all connects](../diagrams/integrations-how-it-all-connects.svg)
 
 - `Reporter` (report), `RemoteFs` (remote), `Source` (source) and `FileTask`
   (task) follow the same pattern: define a trait, implement it, register it.

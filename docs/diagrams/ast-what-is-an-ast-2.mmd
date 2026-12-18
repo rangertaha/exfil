@@ -1,0 +1,17 @@
+flowchart LR
+    subgraph SRC["Source line"]
+        A["# call eval() later"]
+        B["msg = 'do not eval this'"]
+        C["result = eval(payload)"]
+    end
+    A --> RX1["regex: MATCH ❌ false positive"]
+    B --> RX2["regex: MATCH ❌ false positive"]
+    C --> RX3["regex: MATCH ✓"]
+    A --> AST1["AST: comment, no call node ✓ ignored"]
+    B --> AST2["AST: string, no call node ✓ ignored"]
+    C --> AST3["AST: call node, callee=eval ✓ flagged"]
+
+    classDef good fill:#166534,color:#fff
+    classDef bad fill:#7c2d12,color:#fff
+    class RX1,RX2 bad
+    class AST1,AST2,AST3,RX3 good

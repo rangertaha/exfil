@@ -1,0 +1,15 @@
+flowchart TD
+    B([Bytes]):::seed
+    B --> RE[RegexScanner<br/>secrets / patterns]
+    B --> SU[SupplyChainScanner<br/>dependency risks]
+    B --> IO[HashIocScanner<br/>known-bad hashes]
+    B --> CL[ClamavScanner<br/>AV signatures]
+    B --> YA[YaraScanner<br/>malware rules]
+    B --> EX[ArchiveExpander] --> FILES([Files]) -.re-scanned by engine.-> B
+    B --> AX[AstExtractor] --> AST([Ast])
+    AST --> DC[DangerousCallScanner]
+    AST --> TA[TaintScanner]
+    RE & SU & IO & CL & YA & DC & TA --> M([Matches]):::term
+
+    classDef seed fill:#1e40af,color:#fff
+    classDef term fill:#166534,color:#fff

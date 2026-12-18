@@ -17,18 +17,7 @@ Source: [`crates/exfil-cli/src/`](https://github.com/rangertaha/exfil/tree/main/
 flags apply to all of them: `-s/--store` (findings store path, default `.exfil`)
 and `-c/--config` (config file).
 
-```mermaid
-flowchart TD
-    EXF["exfil"] --> SCAN["scan — walk a path/process list/network target & analyze"]
-    EXF --> CHECK["check dns/whois — live network reachability checks"]
-    EXF --> QUERY["search / graph / analyze / get / normalize — read results"]
-    EXF --> DATA["sources / pull / datasets / feeds / rules — manage rules"]
-    EXF --> MAINT["store export/gc/clean — maintenance"]
-    EXF --> ENR["enrich / cwe — MITRE CWE annotation & lookup"]
-    EXF --> RANK["model train/score/status/eval — the path model"]
-    EXF --> SERVE["mcp / server — serve results to AI agents or over HTTP"]
-    EXF --> MISC["config / completions"]
-```
+![The command surface](../diagrams/cli-the-command-surface.svg)
 
 | Command | Does | Handler |
 |---------|------|---------|
@@ -70,12 +59,7 @@ When you run `exfil scan`, the [engine](./engine.md#9-live-progress-the-scaneven
 streams `ScanEvent`s and `progress.rs` renders them. It picks a renderer based on
 whether stdout is a terminal:
 
-```mermaid
-flowchart TD
-    EV["ScanEvent channel"] --> TTY{"stdout is a terminal?"}
-    TTY -->|yes| G["ratatui inline Gauge<br/>match lines scroll above it"]
-    TTY -->|no| P["plain: print match lines only<br/>(pipe-friendly)"]
-```
+![The progress gauge (`progress.rs`)](../diagrams/cli-the-progress-gauge-progress.svg)
 
 On a terminal it uses a ratatui `Gauge` on a one-line inline viewport, and
 inserts each match above the gauge with `terminal.insert_before`, so hits stay in

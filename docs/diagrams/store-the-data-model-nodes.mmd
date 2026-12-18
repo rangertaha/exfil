@@ -1,0 +1,12 @@
+flowchart LR
+    SCAN[scan] -->|includes| FILE[file]
+    FIND[finding] -->|in_file| FILE
+    FIND -->|flagged_by| RULE[rule]
+    FIND -->|at_ast| AST[ast]
+    FILE -->|has_ast| AST
+    FILE -->|contained_in| FILE2[file - archive container]
+    RULE -->|from_dataset| DS[dataset]
+    DS -->|from_source| SRC[source]
+
+    classDef n fill:#1e40af,color:#fff
+    class SCAN,FILE,FIND,RULE,AST,FILE2,DS,SRC n

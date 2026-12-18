@@ -1,0 +1,13 @@
+flowchart LR
+  subgraph store
+    k["file /home/u/p/key.pem"]
+    r["file /home/u/p/README"]
+    f["finding aws-access-key"]
+  end
+  f -- in_file --> k
+  k --> s1["(/home/u/p/key.pem, true)"]
+  r --> s2["(/home/u/p/README, false)"]
+  subgraph samples["training samples"]
+    s1
+    s2
+  end

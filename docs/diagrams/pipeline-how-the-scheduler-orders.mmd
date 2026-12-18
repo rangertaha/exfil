@@ -1,0 +1,6 @@
+flowchart TD
+    A["Register in ANY order:<br/>taint, ast, regex"] --> B{"toposort:<br/>who needs only<br/>what's available?"}
+    B -->|"available = {Bytes}"| C["pick ast (needs Bytes)<br/>→ available += Ast"]
+    C --> D["pick regex (needs Bytes)<br/>→ available has Matches"]
+    D --> E["pick taint (needs Ast) ✓<br/>now Ast is available"]
+    E --> F["ordered: ast → regex → taint"]

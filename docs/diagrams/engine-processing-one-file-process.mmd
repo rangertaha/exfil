@@ -1,0 +1,14 @@
+flowchart TD
+    START([process_file path]) --> STAT["std::fs::metadata → size, mtime<br/>canonicalize → abs path"]
+    STAT --> CHECK{"abs in stat index<br/>AND size == stored<br/>AND mtime == stored?"}
+    CHECK -->|yes| FAST["WalkOutcome::Unchanged { stored hash }<br/>⚡ file NOT read"]
+    CHECK -->|no| READ["std::fs::read bytes"]
+    READ --> HASH["blake3 hash of content"]
+    HASH --> OWN["platform::ownership(md)"]
+    OWN --> META["build FileMeta"]
+    META --> RUN["run_pipeline(path, content)"]
+    RUN --> EXP["expand_into(...) — recurse archives"]
+    EXP --> SCANNED["WalkOutcome::Scanned([container + inner files])"]
+
+    classDef fast fill:#166534,color:#fff
+    class FAST fast

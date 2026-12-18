@@ -1,0 +1,6 @@
+flowchart TD
+    N["node id, e.g. file:af3c...2b"] --> LOOP["for each relation"]
+    LOOP --> OUT["outgoing: SELECT dst WHERE src = node"]
+    LOOP --> IN["incoming: SELECT src WHERE dst = node"]
+    OUT & IN --> BUILD["for each neighbor:<br/>load record + derive kind + label"]
+    BUILD --> LIST["Vec of Neighbor { rel, outgoing, id, kind, label, data }"]

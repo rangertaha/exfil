@@ -1,0 +1,16 @@
+flowchart TD
+    subgraph FULL["Calls + taint (C-family)"]
+        direction LR
+        F["Python · JS · TS · C# · Rust ·<br/>Go · C · C++ · Java"]
+    end
+    subgraph CALLS["Calls only (scripting)"]
+        direction LR
+        S["Bash · Lua · PowerShell"]
+    end
+    FULL --> R1["call nodes have an argument-list node<br/>+ identifier assignment targets<br/>→ data flow can be followed"]
+    CALLS --> R2["command nodes have no arg-list node,<br/>assignment targets aren't identifiers<br/>→ dangerous-call detection only, no taint"]
+
+    classDef a fill:#166534,color:#fff
+    classDef b fill:#a16207,color:#fff
+    class F a
+    class S b

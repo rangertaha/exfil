@@ -1,0 +1,5 @@
+flowchart TB
+  raw["raw: log P(path | finding) − log P(path | no finding), plus base-rate log-odds"]
+  sig["σ(a·z + b), a and b fitted on held-out predictions"]
+  cal["calibrated: P(finding | path)"]
+  raw --> sig --> cal

@@ -1,0 +1,7 @@
+flowchart TD
+    START["gc()"] --> LATEST["find latest scan (max started_at)"]
+    LATEST --> DEL1["delete other scans + their includes edges"]
+    DEL1 --> LIVE["live = files the latest scan includes"]
+    LIVE --> DEL2["delete in_file / has_ast / contained_in<br/>edges pointing outside live set"]
+    DEL2 --> DEL3["delete findings with no in_file edge<br/>delete asts with no has_ast edge<br/>delete files not in live set"]
+    DEL3 --> STATS["return GcStats { scans, files, findings }"]

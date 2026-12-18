@@ -1,0 +1,8 @@
+flowchart TD
+    P["/home/u/proj/secrets/key.pem"] --> T["tokenize"]
+    T --> POS["positive chain<br/>fitted on paths WITH findings"]
+    T --> NEG["negative chain<br/>fitted on paths WITHOUT"]
+    POS --> R["log P(path | finding)"]
+    NEG --> S["log P(path | no finding)"]
+    R & S --> SIG["σ(Δ + log-odds of base rate)"]
+    SIG --> OUT["P(finding | path)"]

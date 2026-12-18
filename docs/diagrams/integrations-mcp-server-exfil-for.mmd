@@ -1,0 +1,14 @@
+sequenceDiagram
+    participant A as AI agent
+    participant S as exfil mcp (stdio)
+    participant DB as Store
+    A->>S: {"method":"server/discover"}
+    S-->>A: { supportedVersions, capabilities, instructions }
+    A->>S: {"method":"tools/list"}
+    S-->>A: 36 tools: inputSchema, outputSchema, annotations
+    A->>S: {"method":"tools/call", "name":"scan", "target":"./src"}
+    S->>DB: build pipeline · walk · persist findings
+    DB-->>S: summary
+    S-->>A: { structuredContent: { run, coverage, warnings, … } }
+    A->>S: {"method":"tools/call", "name":"search", "query":"run=<run>"}
+    S-->>A: { structuredContent: { findings: [{ id, … }], next_cursor } }

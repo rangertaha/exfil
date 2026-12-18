@@ -1,0 +1,58 @@
+flowchart TD
+    subgraph L7["① Binary · exfil-cli"]
+        CLI_MAIN["main<br/>commands"]
+        subgraph CLI_UI["interfaces"]
+            PROG["progress"]
+        end
+    end
+    subgraph L6["② Remote & web · exfil-remote"]
+        PROC["processes"]
+        WEB["web crawl"]
+        WD["webdriver<br/>dynamic sites"]
+        NET["tcp · netscan · proc"]
+    end
+    subgraph L5["③ Orchestration · exfil-engine"]
+        WALK["parallel walk<br/>+ blake3"]
+        EXPAND["archive expand"]
+        RUN["run stages<br/>fetch → scan → report"]
+    end
+    subgraph L4["④ Capabilities"]
+        subgraph SCAN["exfil-scan"]
+            REGEX["regex · supply"]
+            ASTG["ast · taint"]
+            IOCG["ioc · clamav · yara"]
+            PIIG["pii · leak · typosquat"]
+        end
+        subgraph SOURCE["exfil-source"]
+            DS["dataset fetch"]
+            MITRE["mitre CWE"]
+        end
+        REPORT["exfil-report<br/>text·json·md·junit·sarif"]
+        MCP["exfil-mcp<br/>30 agent tools"]
+        MODEL["exfil-model<br/>path model"]
+    end
+    subgraph L3["⑤ Storage · exfil-store"]
+        subgraph RECORDS["records"]
+            T_DATA["file · finding · ast"]
+            T_REF["rule · cwe · dataset"]
+        end
+        EDGES["graph edges"]
+        ANY["engine::any<br/>embedded / cluster"]
+    end
+    subgraph L2["⑥ Primitives"]
+        TASK["exfil-task<br/>FileTask · Pipeline"]
+        CONFIG["exfil-config"]
+    end
+    subgraph L1["⑦ Foundation · exfil-core"]
+        CORE["Match · Rule · CweEntry · Severity"]
+    end
+
+    CLI_MAIN --> PROC & RUN & REGEX & DS & MCP & CONFIG & ANY
+    PROC & WEB & WD & NET --> RUN
+    RUN --> EXPAND & WALK & REGEX & REPORT & ANY & TASK
+    REGEX & ASTG & IOCG & PIIG --> TASK
+    DS --> REGEX
+    MITRE --> T_REF
+    MCP --> REPORT & ANY
+    MODEL --> ANY
+    REPORT & ANY & TASK --> CORE

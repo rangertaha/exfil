@@ -43,53 +43,6 @@ directly. Results become findings, which the engine writes to a
 The nested boxes group each stage's parts by scope (source types, scanner
 families, read paths):
 
-```mermaid
-flowchart TD
-    subgraph Input["Data sources · exfil-remote"]
-        FS[Local filesystem]
-        PROC[Local processes]
-        subgraph NetSrc["network sources"]
-            TCP[tcp banners · netscan]
-            WEBSRC[web crawl · webdriver]
-        end
-    end
-    subgraph Eng["Engine — orchestration · exfil-engine"]
-        WALK[Parallel walk<br/>read + hash each file]
-        PIPE[Per-file plugin DAG]
-    end
-    subgraph Plugins["Analysis plugins · exfil-scan"]
-        subgraph Content["content"]
-            REGEX[regex secrets · supply]
-            PII[pii · leak]
-        end
-        subgraph Structural["structural"]
-            AST[AST / tree-sitter]
-            TAINT[taint]
-        end
-        subgraph Sig["signature / IOC"]
-            MORE[yara · clamav · ioc]
-        end
-    end
-    subgraph Store["Graph store · exfil-store"]
-        FILES[(file · finding · ast)]
-        REF[(rule · cwe · dataset)]
-        EDGES[(graph edges)]
-    end
-    subgraph Out["Read paths"]
-        CLI[CLI]
-        MCP[MCP for AI]
-        REP[reports]
-    end
-
-    FS --> WALK
-    PROC & TCP & WEBSRC --> WALK
-    WALK --> PIPE
-    PIPE --> REGEX & AST & MORE & PII
-    AST --> TAINT
-    REGEX & AST & TAINT & MORE & PII --> FILES
-    FILES -.edges.- EDGES
-    REF -. enrich .-> FILES
-    FILES & REF & EDGES --> CLI & MCP & REP
-```
+![The mental model in one diagram](../diagrams/architecture-the-mental-model-in.svg)
 
 Next: [Overview & layers →](./overview.md)

@@ -1,0 +1,4 @@
+flowchart TD
+    EV["ScanEvent channel"] --> TTY{"stdout is a terminal?"}
+    TTY -->|yes| G["ratatui inline Gauge<br/>match lines scroll above it"]
+    TTY -->|no| P["plain: print match lines only<br/>(pipe-friendly)"]

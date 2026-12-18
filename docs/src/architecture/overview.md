@@ -116,66 +116,7 @@ never up or around in a cycle.
 Each box is a crate. The nested boxes are that crate's own parts, so you can see
 the layering and what lives inside each layer.
 
-```mermaid
-flowchart TD
-    subgraph L7["① Binary · exfil-cli"]
-        CLI_MAIN["main<br/>commands"]
-        subgraph CLI_UI["interfaces"]
-            PROG["progress"]
-        end
-    end
-    subgraph L6["② Remote & web · exfil-remote"]
-        PROC["processes"]
-        WEB["web crawl"]
-        WD["webdriver<br/>dynamic sites"]
-        NET["tcp · netscan · proc"]
-    end
-    subgraph L5["③ Orchestration · exfil-engine"]
-        WALK["parallel walk<br/>+ blake3"]
-        EXPAND["archive expand"]
-        RUN["run stages<br/>fetch → scan → report"]
-    end
-    subgraph L4["④ Capabilities"]
-        subgraph SCAN["exfil-scan"]
-            REGEX["regex · supply"]
-            ASTG["ast · taint"]
-            IOCG["ioc · clamav · yara"]
-            PIIG["pii · leak · typosquat"]
-        end
-        subgraph SOURCE["exfil-source"]
-            DS["dataset fetch"]
-            MITRE["mitre CWE"]
-        end
-        REPORT["exfil-report<br/>text·json·md·junit·sarif"]
-        MCP["exfil-mcp<br/>30 agent tools"]
-        MODEL["exfil-model<br/>path model"]
-    end
-    subgraph L3["⑤ Storage · exfil-store"]
-        subgraph RECORDS["records"]
-            T_DATA["file · finding · ast"]
-            T_REF["rule · cwe · dataset"]
-        end
-        EDGES["graph edges"]
-        ANY["engine::any<br/>embedded / cluster"]
-    end
-    subgraph L2["⑥ Primitives"]
-        TASK["exfil-task<br/>FileTask · Pipeline"]
-        CONFIG["exfil-config"]
-    end
-    subgraph L1["⑦ Foundation · exfil-core"]
-        CORE["Match · Rule · CweEntry · Severity"]
-    end
-
-    CLI_MAIN --> PROC & RUN & REGEX & DS & MCP & CONFIG & ANY
-    PROC & WEB & WD & NET --> RUN
-    RUN --> EXPAND & WALK & REGEX & REPORT & ANY & TASK
-    REGEX & ASTG & IOCG & PIIG --> TASK
-    DS --> REGEX
-    MITRE --> T_REF
-    MCP --> REPORT & ANY
-    MODEL --> ANY
-    REPORT & ANY & TASK --> CORE
-```
+![The layers](../diagrams/overview-the-layers.svg)
 
 Top to bottom:
 
@@ -229,29 +170,7 @@ with `#[cfg(unix)]` / `#[cfg(windows)]`. See
 
 Here's what happens when you run `exfil scan .`:
 
-```mermaid
-sequenceDiagram
-    participant U as You (CLI)
-    participant E as Engine
-    participant P as Pipeline (per file)
-    participant SC as Scanners
-    participant DB as Store (graph)
-
-    U->>E: scan(root, pipeline, store)
-    E->>DB: file_index()  (stat cache from last scan)
-    Note over E: spawn walker threads
-    loop each regular file (in parallel)
-        E->>E: stat → unchanged? reuse, skip read
-        E->>E: read bytes + blake3 hash
-        E->>P: run_file(path, bytes)
-        P->>SC: regex · ast · taint · yara · …
-        SC-->>P: Vec<Match> (+ Ast, + expanded files)
-        P-->>E: FileArtifacts
-        E->>DB: upsert_file · add_finding · edges
-    end
-    E->>DB: commit_scan(record, file hashes)
-    E-->>U: Summary {files, matches, unchanged, errors}
-```
+![The end-to-end flow of one scan](../diagrams/overview-the-end-to-end.svg)
 
 Each part of that diagram has its own page:
 

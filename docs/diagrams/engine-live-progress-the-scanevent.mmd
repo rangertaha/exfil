@@ -1,0 +1,10 @@
+flowchart LR
+    subgraph ENGINE["engine (producer)"]
+        T["Total(n) — once, first"]
+        M["Match(m) — per hit, streamed"]
+        FD["FileDone — per file"]
+    end
+    ENGINE -->|mpsc| RENDER
+    subgraph RENDER["caller (consumer)"]
+        BAR["progress gauge · match lines · /dev/null"]
+    end

@@ -1,0 +1,6 @@
+flowchart LR
+    SCAN["exfil scan"] --> AN["exfil report -f junit"]
+    AN --> XML["results.xml"]
+    XML --> CI["CI runner"]
+    CI -->|"failures > 0"| RED["❌ build fails,<br/>findings shown as tests"]
+    CI -->|"0 failures"| GREEN["✅ build passes"]

@@ -1,0 +1,19 @@
+{
+  "theme": "neutral",
+  "htmlLabels": false,
+  "flowchart": {
+    "htmlLabels": false,
+    "useMaxWidth": false,
+    "wrappingWidth": 400
+  },
+  "sequence": {
+    "useMaxWidth": false
+  },
+  "class": {
+    "htmlLabels": false
+  },
+  "state": {
+    "useMaxWidth": false
+  },
+  "markdownAutoWrap": false
+}

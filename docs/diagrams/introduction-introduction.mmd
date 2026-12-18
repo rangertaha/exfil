@@ -1,0 +1,5 @@
+flowchart LR
+    T["Targets<br/>code · config · deps<br/>hosts · web"] --> S["Scan<br/>walk · parse · render"]
+    S --> M["Match<br/>secrets · taint · IOCs<br/>YARA · PII · supply-chain"]
+    M --> G[("Findings graph<br/>SQLite")]
+    G --> R["Report<br/>search · reports<br/>MCP"]

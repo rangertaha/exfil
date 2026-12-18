@@ -1,0 +1,12 @@
+flowchart TD
+    C["callee"] --> PRE{"exec.Command / Command::new /<br/>process::Command / Process.Start /<br/>popen / execl* / execv*?"}
+    PRE -->|yes| CMD["taint-command-injection · CWE-78"]
+    PRE -->|no| M["match (name, last)"]
+    M --> R1["child_process.exec → command-injection"]
+    M --> R2["os.system / system → command-injection"]
+    M --> R3["popen / Popen / check_output → subprocess"]
+    M --> R4["eval → taint-code-injection · CWE-95"]
+    M --> R5["exec → taint-code-injection · CWE-95"]
+
+    classDef s fill:#7c2d12,color:#fff
+    class CMD,R1,R2,R3,R4,R5 s

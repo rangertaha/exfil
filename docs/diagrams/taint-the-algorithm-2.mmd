@@ -1,0 +1,7 @@
+flowchart LR
+    A["a = request.args.get('x')"] -->|"RHS is a source"| TA["tainted = {a}"]
+    B["b = a"] -->|"RHS references a"| TB["tainted = {a, b}"]
+    E["eval(b)"] -->|"b is tainted<br/>+ eval is a sink"| BUG["🔴 taint-code-injection"]
+
+    classDef bug fill:#7c2d12,color:#fff
+    class BUG bug

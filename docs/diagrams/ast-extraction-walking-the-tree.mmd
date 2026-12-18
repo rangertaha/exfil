@@ -1,0 +1,7 @@
+flowchart TD
+    NODE["visit node"] --> Q{"node.kind() == ?"}
+    Q -->|spec.call_kind| CALL["read callee via child_by_field_name(fn_field)<br/>→ push Symbol(call) + Call with arg facts"]
+    Q -->|spec.func_kind| FUNC["read name field<br/>→ push Symbol(function)"]
+    Q -->|in spec.assign_kinds| ASSIGN["assignment_parts → (target, rhs)<br/>→ push Assign with rhs facts"]
+    Q -->|else| NOTHING["(structural node)"]
+    CALL & FUNC & ASSIGN & NOTHING --> REC["recurse into every child"]

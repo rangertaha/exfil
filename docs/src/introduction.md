@@ -6,13 +6,7 @@ security problems and saves every finding to a graph you can query. You catch
 leaked secrets, vulnerable code and risky config before they ship. Nothing
 leaves your machine.
 
-```mermaid
-flowchart LR
-    T["Targets<br/>code · config · deps<br/>hosts · web"] --> S["Scan<br/>walk · parse · render"]
-    S --> M["Match<br/>secrets · taint · IOCs<br/>YARA · PII · supply-chain"]
-    M --> G[("Findings graph<br/>SQLite")]
-    G --> R["Report<br/>search · reports<br/>MCP"]
-```
+![Introduction](diagrams/introduction-introduction.svg)
 
 ### What it scans
 

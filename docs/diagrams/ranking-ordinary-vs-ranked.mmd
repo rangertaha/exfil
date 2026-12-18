@@ -1,0 +1,10 @@
+flowchart TB
+  subgraph ordinary
+    direction LR
+    w1[walk] --> p1["process each file as found"]
+  end
+  subgraph ranked
+    direction LR
+    w2[walk] --> sc["score (stat only, no reads)"] --> so["sort by value / cost"] --> p2["process in order, stop on budget"]
+  end
+  ordinary ~~~ ranked

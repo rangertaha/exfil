@@ -1,0 +1,9 @@
+flowchart TD
+    MAN["dependency manifest"] --> P["parse deps per ecosystem<br/>npm / PyPI / crates.io"]
+    P --> C1["① Known-malware list<br/>→ Critical, CWE-506"]
+    P --> C2["② Typosquat: edit-distance 1<br/>from a popular package<br/>→ High, CWE-829"]
+    P --> C3["③ Insecure source: http:// dep<br/>→ Medium, CWE-829"]
+    P --> C4["④ npm install hooks<br/>pre/post-install scripts<br/>→ Medium, or Critical if<br/>curl/wget/base64/eval/|sh"]
+
+    classDef crit fill:#7c2d12,color:#fff
+    class C1,C4 crit

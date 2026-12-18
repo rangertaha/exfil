@@ -1,0 +1,6 @@
+flowchart TD
+    CALL["call"] --> FN["function: attribute<br/>os.system"]
+    CALL --> ARGS["arguments"]
+    ARGS --> ARG["identifier: req"]
+    FN --> OBJ["identifier: os"]
+    FN --> ATTR["attribute: system"]

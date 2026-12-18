@@ -1,0 +1,23 @@
+flowchart TD
+    CLI["exfil scan ."] --> STAGE["ScanStage.run"]
+    STAGE --> SCAN["scan(root, pipeline, store)"]
+    SCAN --> COUNT["pre-count → Total"]
+    SCAN --> IDX["stat index (Arc)"]
+    SCAN --> WALK["parallel walk (threads)"]
+    WALK --> PF["process_file"]
+    PF --> FAST{"unchanged?"}
+    FAST -->|yes| U["Unchanged (reuse)"]
+    FAST -->|no| SZ{"> 512 MiB?"}
+    SZ -->|yes| BIG["stream-hash only:<br/>record, no content scan"]
+    SZ -->|no| RP["read+hash → run_pipeline"]
+    RP --> BINQ{"binary?"}
+    BINQ -->|yes| BDAG["binary-safe tasks only:<br/>expanders·yara·clamav"]
+    BINQ -->|no| DAG["plugin DAG: regex·ast·taint·yara·…"]
+    BDAG & DAG --> EXPQ{"expanded any files?"}
+    EXPQ -->|yes| EXP["expand_into (recurse ≤8)"]
+    U & BIG & EXP & EXPQ -->|mpsc| DRAIN["drain: upsert_file · clear_findings · add_finding · edges"]
+    DRAIN --> COMMIT["commit_scan"]
+    COMMIT --> SUM["Summary {files, matches, unchanged, errors}"]
+
+    classDef hot fill:#166534,color:#fff
+    class FAST,U hot

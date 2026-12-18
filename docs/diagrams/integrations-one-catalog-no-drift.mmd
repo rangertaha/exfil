@@ -1,0 +1,7 @@
+flowchart TD
+    CLI["exfil scan (CLI)"] --> T
+    MCP["scan tool (MCP)"] --> T
+    T["exfil_remote::target::parse + run"] --> ENGINE["engine::scan / scan_remote"]
+    CLI --> SETUP
+    MCP --> SETUP
+    SETUP["exfil_engine::setup::build_pipeline"] --> ENGINE

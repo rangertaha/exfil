@@ -1,0 +1,6 @@
+flowchart LR
+    A["Analysis { findings, files, scans }"] --> R{"reporter_for(format)"}
+    R -->|text/txt| T["TextReporter — human console"]
+    R -->|json| J["JsonReporter — machine/pipe"]
+    R -->|markdown/md| M["MarkdownReporter — PR/issue paste"]
+    R -->|junit/junit-xml| JU["JunitReporter — CI test reports"]

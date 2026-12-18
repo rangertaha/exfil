@@ -1,0 +1,16 @@
+sequenceDiagram
+    participant Eng as Engine
+    participant Ext as AstExtractor
+    participant TS as tree-sitter
+    participant Scan as DangerousCallScanner
+    participant DB as Store
+
+    Eng->>Ext: run(handler.py, Bytes)
+    Ext->>TS: parse with python grammar
+    TS-->>Ext: syntax tree
+    Ext->>Ext: walk → Symbol(call, "os.system", line 2)<br/>+ Symbol(function, "handle")
+    Ext-->>Eng: Artifact::Ast
+    Eng->>Scan: run(handler.py, Ast)
+    Scan->>Scan: sink_for("os.system") → ast-os-command (CWE-78)
+    Scan-->>Eng: Artifact::Matches[1]
+    Eng->>DB: add_finding + upsert_ast + has_ast edge

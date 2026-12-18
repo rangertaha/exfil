@@ -1,0 +1,5 @@
+flowchart LR
+    A["original tx"] -->|drop| X1["(gone)"]
+    B["worker tx clones"] -->|"finish → drop"| X2["(gone)"]
+    X1 & X2 --> Z{"any senders left?"}
+    Z -->|no| END["rx.recv() → Err<br/>→ drain loop ends"]

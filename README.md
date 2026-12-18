@@ -137,12 +137,17 @@ cargo fmt --all && cargo clippy --workspace --all-targets
 cargo llvm-cov --workspace
 ```
 
-The docs are built with [mdBook](https://rust-lang.github.io/mdBook/) and
-[mdbook-mermaid](https://github.com/badboy/mdbook-mermaid) from `docs/`
+The docs are built with [mdBook](https://rust-lang.github.io/mdBook/) from `docs/`
 
 ```sh
-mdbook-mermaid install docs
 mdbook serve docs
+```
+
+Diagrams are Mermaid sources in `docs/diagrams/`, rendered to SVG with Node.
+After editing one, render it and commit the SVG with it
+
+```sh
+docs/diagrams/render.sh
 ```
 
 ## License

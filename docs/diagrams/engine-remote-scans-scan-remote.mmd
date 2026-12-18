@@ -1,0 +1,11 @@
+flowchart TD
+    RF["dyn RemoteFs"] -->|list root| PATHS["remote file paths"]
+    PATHS --> LOOP["for each path"]
+    LOOP -->|"read → bytes"| PIPE["run_pipeline (same DAG)"]
+    PIPE --> PERSIST["persist, tagged host = the source"]
+
+    subgraph IMPLS["RemoteFs implementations"]
+        REAL["ProcessFs | TcpFs | WebFs | WebDriverFs (real, exfil-remote)"]
+        MEM["MemoryFs — in-memory (tests)"]
+    end
+    IMPLS -.implements.-> RF

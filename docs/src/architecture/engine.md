@@ -21,23 +21,7 @@ fetch → scan → report stages).
 
 The engine works at two levels:
 
-```mermaid
-flowchart TD
-    subgraph HIGH["Run level — run.rs · a whole invocation"]
-        direction LR
-        F[FetchStage] --> S[ScanStage] --> R[ReportStage]
-    end
-    subgraph LOW["File level — lib.rs::scan · one tree"]
-        direction LR
-        W[Walk tree] --> PF[process each file] --> PERSIST[persist to store]
-    end
-    S -.drives.-> W
-
-    classDef hi fill:#0f766e,color:#fff
-    classDef lo fill:#1e40af,color:#fff
-    class F,S,R hi
-    class W,PF,PERSIST lo
-```
+![Two levels of orchestration](../diagrams/engine-two-levels-of-orchestration.svg)
 
 - Run level (`run.rs`): a run is a sequence of `RunStage`s, fetch → scan →
   report. Stages never call each other, they only share the graph.
@@ -63,25 +47,7 @@ pub trait RunStage: Send + Sync {
 `run_stages` runs them in order and stops at the first error, tagging it with
 the stage name:
 
-```mermaid
-sequenceDiagram
-    participant Caller
-    participant RS as run_stages
-    participant Fetch as FetchStage
-    participant Scan as ScanStage
-    participant Report as ReportStage
-    participant G as Store (shared graph)
-
-    Caller->>RS: run_stages([fetch, scan, report], ctx)
-    RS->>Fetch: run(ctx)
-    Fetch-->>RS: Ok (no-op today)
-    RS->>Scan: run(ctx)
-    Scan->>G: write files + findings
-    Scan-->>RS: Ok
-    RS->>Report: run(ctx)
-    Report->>G: read findings back
-    Report-->>Caller: rendered report
-```
+![Run level: fetch → scan → report](../diagrams/engine-run-level-fetch-scan.svg)
 
 The three stages:
 
@@ -114,31 +80,7 @@ pub async fn scan(
 
 The whole flow:
 
-```mermaid
-flowchart TD
-    START([scan called]) --> COUNT["count_files → send ScanEvent::Total"]
-    COUNT --> IDX["load stat index from store<br/>(Arc-shared, read-only)"]
-    IDX --> SPAWN["walk_builder(...).build_parallel()"]
-
-    subgraph THREADS["Worker threads — many in parallel"]
-        direction TB
-        E1["entry → process_file"]
-        E2["entry → process_file"]
-        E3["entry → process_file"]
-    end
-    SPAWN --> THREADS
-    THREADS -->|"WalkOutcome over mpsc channel"| DRAIN
-
-    subgraph MAIN["This async task — single consumer"]
-        DRAIN["while rx.recv(): match outcome"]
-        DRAIN --> UPS["upsert_file · clear_findings · add_finding · edges"]
-    end
-    UPS --> COMMIT["commit_scan(record, hashes)"]
-    COMMIT --> DONE([return Summary])
-
-    classDef t fill:#1e3a8a,color:#fff
-    class E1,E2,E3 t
-```
+![File level: the anatomy of `scan()`](../diagrams/engine-file-level-the-anatomy.svg)
 
 The five phases:
 
@@ -159,30 +101,7 @@ The five phases:
 
 The engine mixes threads and async on purpose.
 
-```mermaid
-flowchart LR
-    subgraph TW["Thread world — the ignore crate"]
-        direction TB
-        T1[thread 1]:::th
-        T2[thread 2]:::th
-        T3[thread 3]:::th
-        TN[thread N]:::th
-    end
-    subgraph CH["mpsc channel"]
-        Q[["WalkOutcome queue<br/>(multi-producer,<br/>single-consumer)"]]
-    end
-    subgraph AW["Async world — tokio"]
-        C["scan() task<br/>drains rx, awaits DB writes"]:::as
-        DB[(Store<br/>SQLite)]:::as
-    end
-
-    T1 & T2 & T3 & TN -->|"tx.send"| Q
-    Q -->|"rx.recv"| C
-    C -->|".await"| DB
-
-    classDef th fill:#1e3a8a,color:#fff
-    classDef as fill:#166534,color:#fff
-```
+![The two-worlds concurrency model](../diagrams/engine-the-two-worlds-concurrency-1.svg)
 
 - The walk uses threads. The [`ignore`](https://docs.rs/ignore) crate starts OS
   threads that visit directory entries and read, hash and scan files. CPU-bound
@@ -198,13 +117,7 @@ dropped with `drop(tx)`. When the last worker finishes and its clone drops, the
 channel has no senders left, `rx.recv()` returns `Err` and the
 `while let Ok(res) = rx.recv()` drain loop exits.
 
-```mermaid
-flowchart LR
-    A["original tx"] -->|drop| X1["(gone)"]
-    B["worker tx clones"] -->|"finish → drop"| X2["(gone)"]
-    X1 & X2 --> Z{"any senders left?"}
-    Z -->|no| END["rx.recv() → Err<br/>→ drain loop ends"]
-```
+![The two-worlds concurrency model](../diagrams/engine-the-two-worlds-concurrency-2.svg)
 
 The per-thread closure is a `move` closure, so each thread owns its cloned
 `tx`/`host`/`index` handles. See the [primer](./rust-primer.md#move-closures).
@@ -216,22 +129,7 @@ The per-thread closure is a `move` closure, so each thread owns its cloned
 Each worker calls `process_file`. This is where the incremental fast path lives,
 which is why a rescan is fast.
 
-```mermaid
-flowchart TD
-    START([process_file path]) --> STAT["std::fs::metadata → size, mtime<br/>canonicalize → abs path"]
-    STAT --> CHECK{"abs in stat index<br/>AND size == stored<br/>AND mtime == stored?"}
-    CHECK -->|yes| FAST["WalkOutcome::Unchanged { stored hash }<br/>⚡ file NOT read"]
-    CHECK -->|no| READ["std::fs::read bytes"]
-    READ --> HASH["blake3 hash of content"]
-    HASH --> OWN["platform::ownership(md)"]
-    OWN --> META["build FileMeta"]
-    META --> RUN["run_pipeline(path, content)"]
-    RUN --> EXP["expand_into(...) — recurse archives"]
-    EXP --> SCANNED["WalkOutcome::Scanned([container + inner files])"]
-
-    classDef fast fill:#166534,color:#fff
-    class FAST fast
-```
+![Processing one file: `process_file`](../diagrams/engine-processing-one-file-process.svg)
 
 The fast-path check:
 
@@ -268,12 +166,7 @@ finishes with `errors == 1`.
 `run_pipeline` decides how a file's bytes are handled before they go to the
 [plugin DAG](./pipeline.md):
 
-```mermaid
-flowchart TD
-    START([run_pipeline path, content]) --> BIN{"NUL byte in first<br/>8192 bytes?"}
-    BIN -->|yes, binary| BINSCAN["pipeline.run_file_binary_only →<br/>✅ expanders + YARA/ClamAV (binary_safe) run<br/>❌ text scanners (regex, PII, IOC…) skipped"]
-    BIN -->|no, text| SCAN["pipeline.run_file → matches + ast + expanded"]
-```
+![What actually gets scanned: `run_pipeline`](../diagrams/engine-what-actually-gets-scanned.svg)
 
 It all comes down to `binary_safe`:
 
@@ -328,16 +221,7 @@ through the same path, `contained_in` edge and all. There's a test for it in
 [`lib.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-engine/src/lib.rs), search for
 `scans_inside_sqlite_databases_and_links_container`.
 
-```mermaid
-flowchart TD
-    Z["dist.zip (container)<br/>hash = H0"] --> A["app/.env → scan<br/>contained_in H0"]
-    Z --> B["libs.tar.gz → expand<br/>contained_in H0"]
-    B --> C["libs/inner.zip → expand<br/>contained_in H(tar)"]
-    C --> D["inner/secret.txt → scan<br/>contained_in H(inner.zip)"]
-
-    classDef c fill:#7c3aed,color:#fff
-    class Z,B,C c
-```
+![Containers: recursive expansion](../diagrams/engine-containers-recursive-expansion.svg)
 
 - Each entry is a `VirtualFile` with a `!`-joined path like `dist.zip!app/.env`.
   It stays in memory and never touches disk. This also blocks zip-slip: entry
@@ -360,18 +244,7 @@ archive and its inner file are recorded and linked.
 
 Back in the drain loop, the engine writes each scanned file:
 
-```mermaid
-flowchart LR
-    FR["FileResult"] --> UF["upsert_file(meta)<br/>keyed by path + content hash"]
-    UF --> CF["clear_findings(hash)<br/>⚠ remove stale findings first"]
-    CF --> AF["add_finding(m) × N<br/>+ in_file edge"]
-    AF --> AST{"has AST<br/>symbols?"}
-    AST -->|yes| UA["upsert_ast + has_ast edge"]
-    AST -->|no| SKIP[ ]
-    UA --> CI{"expanded from<br/>archive?"}
-    SKIP --> CI
-    CI -->|yes| RC["relate_contained_in(hash, container)"]
-```
+![Persistence: replace, don't append](../diagrams/engine-persistence-replace-dont-append.svg)
 
 `clear_findings` runs before `add_finding`, so findings are replaced, not
 appended. Rescanning the same content removes the old findings for that file
@@ -399,18 +272,7 @@ The engine never prints. It reports through an optional channel of
 `ScanEvent`s and the caller decides how to show them: a plain line printer, a
 [ratatui gauge](./cli.md#progress), or nothing.
 
-```mermaid
-flowchart LR
-    subgraph ENGINE["engine (producer)"]
-        T["Total(n) — once, first"]
-        M["Match(m) — per hit, streamed"]
-        FD["FileDone — per file"]
-    end
-    ENGINE -->|mpsc| RENDER
-    subgraph RENDER["caller (consumer)"]
-        BAR["progress gauge · match lines · /dev/null"]
-    end
-```
+![Live progress: the `ScanEvent` channel](../diagrams/engine-live-progress-the-scanevent.svg)
 
 `Total` is sent once up front. `Match` streams as each hit is found, so you see
 secrets show up mid-scan. `FileDone` ticks once per finished file. Passing
@@ -437,19 +299,7 @@ pub trait RemoteFs: Send + Sync {
 `run_pipeline`, `expand_into` and persistence. The scanners can't tell the bytes
 didn't come from a local disk.
 
-```mermaid
-flowchart TD
-    RF["dyn RemoteFs"] -->|list root| PATHS["remote file paths"]
-    PATHS --> LOOP["for each path"]
-    LOOP -->|"read → bytes"| PIPE["run_pipeline (same DAG)"]
-    PIPE --> PERSIST["persist, tagged host = the source"]
-
-    subgraph IMPLS["RemoteFs implementations"]
-        REAL["ProcessFs | TcpFs | WebFs | WebDriverFs (real, exfil-remote)"]
-        MEM["MemoryFs — in-memory (tests)"]
-    end
-    IMPLS -.implements.-> RF
-```
+![Remote scans: `scan_remote`](../diagrams/engine-remote-scans-scan-remote.svg)
 
 How it differs from a local scan:
 
@@ -483,31 +333,7 @@ because nothing was read again. The findings are all still in the store.
 
 ## 12. Putting it all together
 
-```mermaid
-flowchart TD
-    CLI["exfil scan ."] --> STAGE["ScanStage.run"]
-    STAGE --> SCAN["scan(root, pipeline, store)"]
-    SCAN --> COUNT["pre-count → Total"]
-    SCAN --> IDX["stat index (Arc)"]
-    SCAN --> WALK["parallel walk (threads)"]
-    WALK --> PF["process_file"]
-    PF --> FAST{"unchanged?"}
-    FAST -->|yes| U["Unchanged (reuse)"]
-    FAST -->|no| SZ{"> 512 MiB?"}
-    SZ -->|yes| BIG["stream-hash only:<br/>record, no content scan"]
-    SZ -->|no| RP["read+hash → run_pipeline"]
-    RP --> BINQ{"binary?"}
-    BINQ -->|yes| BDAG["binary-safe tasks only:<br/>expanders·yara·clamav"]
-    BINQ -->|no| DAG["plugin DAG: regex·ast·taint·yara·…"]
-    BDAG & DAG --> EXPQ{"expanded any files?"}
-    EXPQ -->|yes| EXP["expand_into (recurse ≤8)"]
-    U & BIG & EXP & EXPQ -->|mpsc| DRAIN["drain: upsert_file · clear_findings · add_finding · edges"]
-    DRAIN --> COMMIT["commit_scan"]
-    COMMIT --> SUM["Summary {files, matches, unchanged, errors}"]
-
-    classDef hot fill:#166534,color:#fff
-    class FAST,U hot
-```
+![Putting it all together](../diagrams/engine-putting-it-all-together.svg)
 
 Where to go next:
 

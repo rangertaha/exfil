@@ -15,18 +15,7 @@ Source: [`crates/exfil-scan/src/taint.rs`](https://github.com/rangertaha/exfil/b
 
 Taint analysis has three parts:
 
-```mermaid
-flowchart LR
-    SRC["① SOURCE<br/>untrusted input<br/>input(), os.Getenv,<br/>r.FormValue, env::var"]:::src
-    PROP["② PROPAGATION<br/>tainted var flows<br/>into another var"]:::prop
-    SINK["③ SINK<br/>dangerous call<br/>os.system, exec.Command,<br/>eval"]:::sink
-    SRC --> PROP --> SINK
-    SINK --> BUG["🔴 injection finding<br/>Severity::Critical"]
-
-    classDef src fill:#a16207,color:#fff
-    classDef prop fill:#7c3aed,color:#fff
-    classDef sink fill:#7c2d12,color:#fff
-```
+![Source → propagation → sink](../diagrams/taint-source-propagation-sink.svg)
 
 1. Sources produce tainted data: `is_source`.
 2. Propagation spreads taint through assignments: the forward pass in `analyze`.
@@ -42,21 +31,7 @@ the [AST walk](./ast.md#5-extraction-walking-the-tree) recorded.
 
 `analyze` is a single forward pass, simple and cheap on purpose:
 
-```mermaid
-flowchart TD
-    START["analyze(ast)"] --> PASS["build a HashSet of tainted variable names"]
-    PASS --> LOOP1["for each assignment (in source order):"]
-    LOOP1 --> Q1{"RHS calls a source?<br/>OR references a<br/>tainted variable?"}
-    Q1 -->|yes| TAINT["mark the target variable tainted"]
-    Q1 -->|no| SKIP1["leave it"]
-    TAINT --> LOOP2
-    SKIP1 --> LOOP2["for each call:"]
-    LOOP2 --> Q2{"is it a sink?"}
-    Q2 -->|no| SKIP2["ignore"]
-    Q2 -->|yes| Q3{"tainted var in args?<br/>OR source nested in args?"}
-    Q3 -->|yes| FINDING["🔴 emit injection finding"]
-    Q3 -->|no| SKIP3["ignore — constant arg"]
-```
+![The algorithm](../diagrams/taint-the-algorithm-1.svg)
 
 The propagation pass:
 
@@ -77,15 +52,7 @@ like `os.system(input())` (`direct`).
 
 Example (`a = request.args.get('x'); b = a; eval(b)`):
 
-```mermaid
-flowchart LR
-    A["a = request.args.get('x')"] -->|"RHS is a source"| TA["tainted = {a}"]
-    B["b = a"] -->|"RHS references a"| TB["tainted = {a, b}"]
-    E["eval(b)"] -->|"b is tainted<br/>+ eval is a sink"| BUG["🔴 taint-code-injection"]
-
-    classDef bug fill:#7c2d12,color:#fff
-    class BUG bug
-```
+![The algorithm](../diagrams/taint-the-algorithm-2.svg)
 
 The `transitive_taint_across_two_vars` test covers this case.
 `untainted_constant_is_not_flagged` covers the opposite:
@@ -118,20 +85,7 @@ Most sources are member reads (`os.Args`, `process.argv`), not calls. The
 when they get tainted input. Like `sink_for`, it does a cross-language prefix
 check first, then a `match`:
 
-```mermaid
-flowchart TD
-    C["callee"] --> PRE{"exec.Command / Command::new /<br/>process::Command / Process.Start /<br/>popen / execl* / execv*?"}
-    PRE -->|yes| CMD["taint-command-injection · CWE-78"]
-    PRE -->|no| M["match (name, last)"]
-    M --> R1["child_process.exec → command-injection"]
-    M --> R2["os.system / system → command-injection"]
-    M --> R3["popen / Popen / check_output → subprocess"]
-    M --> R4["eval → taint-code-injection · CWE-95"]
-    M --> R5["exec → taint-code-injection · CWE-95"]
-
-    classDef s fill:#7c2d12,color:#fff
-    class CMD,R1,R2,R3,R4,R5 s
-```
+![What counts as a sink](../diagrams/taint-what-counts-as-a.svg)
 
 The prefix check is there because of a real bug. Go's `exec.Command` has the
 last component `Command`, which matched no `match` arm, so Go taint returned

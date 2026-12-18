@@ -24,14 +24,7 @@ no server to run. The database is a file on disk (`.exfil/findings.db` by defaul
 opened in-process, which suits an offline tool. exfil used SurrealDB until its
 Business Source License, which isn't an open-source license, led to the move.
 
-```mermaid
-flowchart LR
-    subgraph APP["exfil process"]
-        ENG[engine] -->|writes| ST[Store handle]
-        CLI[cli/mcp] -->|reads| ST
-    end
-    ST <--> DB[(".exfil/findings.db<br/>SQLite")]
-```
+![A graph, stored in SQLite](../diagrams/store-a-graph-stored-in.svg)
 
 The graph lives in two tables, each a SeaORM entity:
 
@@ -76,20 +69,7 @@ Node kinds (the `tb` column of `record`):
 
 Relations (the `rel` column of `edge`):
 
-```mermaid
-flowchart LR
-    SCAN[scan] -->|includes| FILE[file]
-    FIND[finding] -->|in_file| FILE
-    FIND -->|flagged_by| RULE[rule]
-    FIND -->|at_ast| AST[ast]
-    FILE -->|has_ast| AST
-    FILE -->|contained_in| FILE2[file - archive container]
-    RULE -->|from_dataset| DS[dataset]
-    DS -->|from_source| SRC[source]
-
-    classDef n fill:#1e40af,color:#fff
-    class SCAN,FILE,FIND,RULE,AST,FILE2,DS,SRC n
-```
+![The data model: nodes and edges](../diagrams/store-the-data-model-nodes.svg)
 
 When the [engine](./engine.md#8-persistence-replace-dont-append) writes a finding,
 it creates a `finding` node and an `in_file` edge to the file. Storing an AST adds
@@ -102,10 +82,7 @@ walks these edges (see `neighbors` below).
 
 A file's record id is the blake3 hash of its content.
 
-```mermaid
-flowchart LR
-    C["file content bytes"] --> B["blake3 hash<br/>e.g. af3c9e...2b"] --> ID["record id: file:af3c9e...2b"]
-```
+![Content addressing: identity from bytes](../diagrams/store-content-addressing-identity-from.svg)
 
 What follows from that:
 
@@ -152,14 +129,7 @@ Three rules keep the graph consistent:
 `neighbors` walks the graph. Given a node id, it returns every directly connected
 node, tagged with the relationship and direction.
 
-```mermaid
-flowchart TD
-    N["node id, e.g. file:af3c...2b"] --> LOOP["for each relation"]
-    LOOP --> OUT["outgoing: SELECT dst WHERE src = node"]
-    LOOP --> IN["incoming: SELECT src WHERE dst = node"]
-    OUT & IN --> BUILD["for each neighbor:<br/>load record + derive kind + label"]
-    BUILD --> LIST["Vec of Neighbor { rel, outgoing, id, kind, label, data }"]
-```
+![Traversal: `neighbors`](../diagrams/store-traversal-neighbors.svg)
 
 It checks both directions of every relation, so from a `file` node you reach
 its `ast` (outgoing `has_ast`), its `finding`s (incoming `in_file`), its container
@@ -176,15 +146,7 @@ then from the finding back to the file.
 Scans of other roots and older runs leave records the latest scan doesn't reach.
 `gc` prunes everything not reachable from the latest scan:
 
-```mermaid
-flowchart TD
-    START["gc()"] --> LATEST["find latest scan (max started_at)"]
-    LATEST --> DEL1["delete other scans + their includes edges"]
-    DEL1 --> LIVE["live = files the latest scan includes"]
-    LIVE --> DEL2["delete in_file / has_ast / contained_in<br/>edges pointing outside live set"]
-    DEL2 --> DEL3["delete findings with no in_file edge<br/>delete asts with no has_ast edge<br/>delete files not in live set"]
-    DEL3 --> STATS["return GcStats { scans, files, findings }"]
-```
+![Garbage collection](../diagrams/store-garbage-collection.svg)
 
 `gc` is idempotent: a second pass removes nothing (an engine test checks that a
 second `gc()` returns `GcStats::default()`). The `started_at` timestamp has

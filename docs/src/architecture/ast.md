@@ -22,37 +22,12 @@ string. An AST is a tree that knows "this is a function call, its callee is
 
 Take `os.system(req)`:
 
-```mermaid
-flowchart TD
-    CALL["call"] --> FN["function: attribute<br/>os.system"]
-    CALL --> ARGS["arguments"]
-    ARGS --> ARG["identifier: req"]
-    FN --> OBJ["identifier: os"]
-    FN --> ATTR["attribute: system"]
-```
+![What is an AST, and why parse?](../diagrams/ast-what-is-an-ast-1.svg)
 
 A regex sees the characters `o s . s y s t e m ( r e q )`. The AST sees a call
 node whose callee is `os.system`:
 
-```mermaid
-flowchart LR
-    subgraph SRC["Source line"]
-        A["# call eval() later"]
-        B["msg = 'do not eval this'"]
-        C["result = eval(payload)"]
-    end
-    A --> RX1["regex: MATCH ❌ false positive"]
-    B --> RX2["regex: MATCH ❌ false positive"]
-    C --> RX3["regex: MATCH ✓"]
-    A --> AST1["AST: comment, no call node ✓ ignored"]
-    B --> AST2["AST: string, no call node ✓ ignored"]
-    C --> AST3["AST: call node, callee=eval ✓ flagged"]
-
-    classDef good fill:#166534,color:#fff
-    classDef bad fill:#7c2d12,color:#fff
-    class RX1,RX2 bad
-    class AST1,AST2,AST3,RX3 good
-```
+![What is an AST, and why parse?](../diagrams/ast-what-is-an-ast-2.svg)
 
 The `comments_and_strings_are_not_flagged` test checks this: `eval` in a comment
 and in a string produce zero findings.
@@ -148,24 +123,7 @@ language-selection logic there is.
 
 Not every language gets full analysis:
 
-```mermaid
-flowchart TD
-    subgraph FULL["Calls + taint (C-family)"]
-        direction LR
-        F["Python · JS · TS · C# · Rust ·<br/>Go · C · C++ · Java"]
-    end
-    subgraph CALLS["Calls only (scripting)"]
-        direction LR
-        S["Bash · Lua · PowerShell"]
-    end
-    FULL --> R1["call nodes have an argument-list node<br/>+ identifier assignment targets<br/>→ data flow can be followed"]
-    CALLS --> R2["command nodes have no arg-list node,<br/>assignment targets aren't identifiers<br/>→ dangerous-call detection only, no taint"]
-
-    classDef a fill:#166534,color:#fff
-    classDef b fill:#a16207,color:#fff
-    class F a
-    class S b
-```
+![The two tiers of support](../diagrams/ast-the-two-tiers-of.svg)
 
 Bash and PowerShell `command` nodes have no argument-list node, and their
 assignment targets are `variable_name`/`variable` nodes, not identifiers. So they
@@ -182,22 +140,7 @@ no maintained grammar.
 
 As shown in the [plugin DAG](./pipeline.md), the AST work is two plugins:
 
-```mermaid
-flowchart LR
-    B([Bytes]) --> X["AstExtractor<br/>Bytes → Ast"]
-    X --> A([Ast])
-    A --> D["DangerousCallScanner<br/>Ast → Matches"]
-    A --> T["TaintScanner<br/>Ast → Matches"]
-    D --> M([Matches])
-    T --> M
-
-    classDef seed fill:#1e40af,color:#fff
-    classDef mid fill:#7c3aed,color:#fff
-    classDef term fill:#166534,color:#fff
-    class B seed
-    class A mid
-    class M term
-```
+![The two tasks: extract, then scan](../diagrams/ast-the-two-tasks-extract.svg)
 
 - `AstExtractor` parses bytes into an `Ast` once.
 - `DangerousCallScanner` ([`ast.rs`](https://github.com/rangertaha/exfil/blob/main/crates/exfil-scan/src/ast.rs)) flags
@@ -223,15 +166,7 @@ three kinds of fact into an `Ast` (the type lives in `exfil-task`,
 `walk()` does the work. For each node it checks whether it's a call, a function,
 or an assignment:
 
-```mermaid
-flowchart TD
-    NODE["visit node"] --> Q{"node.kind() == ?"}
-    Q -->|spec.call_kind| CALL["read callee via child_by_field_name(fn_field)<br/>→ push Symbol(call) + Call with arg facts"]
-    Q -->|spec.func_kind| FUNC["read name field<br/>→ push Symbol(function)"]
-    Q -->|in spec.assign_kinds| ASSIGN["assignment_parts → (target, rhs)<br/>→ push Assign with rhs facts"]
-    Q -->|else| NOTHING["(structural node)"]
-    CALL & FUNC & ASSIGN & NOTHING --> REC["recurse into every child"]
-```
+![Extraction: walking the tree](../diagrams/ast-extraction-walking-the-tree.svg)
 
 The callee is the full dotted text: `os.system`, `child_process.exec`,
 `std::process::Command::new`. The sink matcher needs the whole name to tell
@@ -275,24 +210,7 @@ test (tests module in [`ast.rs`](https://github.com/rangertaha/exfil/blob/main/c
 After the walk, `DangerousCallScanner` goes through the call symbols and asks
 `sink_for(name)` whether the callee is a dangerous sink and how to classify it:
 
-```mermaid
-flowchart TD
-    NAME["callee name<br/>e.g. std::process::Command::new"] --> P1{"contains<br/>Command::new /<br/>process::Command?"}
-    P1 -->|yes| S1["ast-process-command · CWE-78"]
-    P1 -->|no| P2{"contains exec.Command?"}
-    P2 -->|yes| S2["ast-exec-command · CWE-78"]
-    P2 -->|no| P3{"Process.Start?"}
-    P3 -->|yes| S3["ast-process-start · CWE-78"]
-    P3 -->|no| P4{"popen / execl* / execv*?"}
-    P4 -->|yes| S4["ast-c-exec · CWE-78"]
-    P4 -->|no| P5{"Invoke-Expression / iex?"}
-    P5 -->|yes| S5["ast-powershell-iex · CWE-95"]
-    P5 -->|no| MATCH["match on (full name, last component)"]
-    MATCH --> S6["child_process.exec → ast-child-process<br/>os.system → ast-os-command<br/>eval → ast-eval · loadstring → ast-eval<br/>pickle.loads → ast-pickle<br/>yaml.load → ast-yaml-load<br/>…"]
-
-    classDef sink fill:#7c2d12,color:#fff
-    class S1,S2,S3,S4,S5,S6 sink
-```
+![Detection: `sink_for`](../diagrams/ast-detection-sink-for.svg)
 
 It runs cross-language prefix checks first, then a `match` on the full name and
 its last component. The order matters:
@@ -332,24 +250,7 @@ Bash `eval`, Lua `os.execute`/`loadstring`, PowerShell `Invoke-Expression`, C#
 
 Here's `os.system(req)` inside a handler going through the whole flow:
 
-```mermaid
-sequenceDiagram
-    participant Eng as Engine
-    participant Ext as AstExtractor
-    participant TS as tree-sitter
-    participant Scan as DangerousCallScanner
-    participant DB as Store
-
-    Eng->>Ext: run(handler.py, Bytes)
-    Ext->>TS: parse with python grammar
-    TS-->>Ext: syntax tree
-    Ext->>Ext: walk → Symbol(call, "os.system", line 2)<br/>+ Symbol(function, "handle")
-    Ext-->>Eng: Artifact::Ast
-    Eng->>Scan: run(handler.py, Ast)
-    Scan->>Scan: sink_for("os.system") → ast-os-command (CWE-78)
-    Scan-->>Eng: Artifact::Matches[1]
-    Eng->>DB: add_finding + upsert_ast + has_ast edge
-```
+![End to end: one Python file](../diagrams/ast-end-to-end-one.svg)
 
 The engine's `ast_scanner_flags_dangerous_calls_and_stores_ast` test runs this
 and also checks that the AST was stored and linked to the file with a `has_ast`

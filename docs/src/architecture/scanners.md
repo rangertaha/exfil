@@ -29,21 +29,7 @@ pub trait Scanner: Send + Sync {
 `Bytes → Matches`. Every detection scanner is a `Scanner`. Only the archive
 expander (`Bytes → Files`) implements `FileTask` directly.
 
-```mermaid
-flowchart TD
-    subgraph SC["Scanner (Bytes → Matches)"]
-        R[RegexScanner]
-        SU[SupplyChainScanner]
-        IO[HashIocScanner]
-        CL[ClamavScanner]
-        YA[YaraScanner]
-    end
-    subgraph FT["FileTask directly"]
-        EX[ArchiveExpander<br/>Bytes → Files]
-    end
-    SC -->|wrapped by ScanTask| PIPE["Pipeline"]
-    FT --> PIPE
-```
+![Two plugin shapes: `Scanner` vs `FileTask`](../diagrams/scanners-two-plugin-shapes-scanner.svg)
 
 Two pipeline builders put these together:
 
@@ -60,15 +46,7 @@ Two pipeline builders put these together:
 The main scanner. It matches configured regex `Rule`s against file content, line
 by line.
 
-```mermaid
-flowchart LR
-    C["content bytes"] --> U["from_utf8_lossy → text"]
-    U --> L["for each line (enumerate)"]
-    L --> R["for each compiled rule"]
-    R --> F{"regex finds<br/>a match on the line?"}
-    F -->|yes| M["Match { rule, line, col,<br/>snippet, severity, cwe, cve }"]
-    F -->|no| N["next"]
-```
+![RegexScanner: secrets and patterns](../diagrams/scanners-regexscanner-secrets-and-patterns.svg)
 
 - Line-oriented: one match per line per rule, with a 1-based char column. The
   matched line is the snippet.
@@ -104,17 +82,7 @@ Hostile archives are bounded by these limits:
 | `total` | 256 MiB | Many entries summing to a huge payload |
 | `max_entries` | 10,000 | Archives with millions of tiny entries |
 
-```mermaid
-flowchart TD
-    A["archive bytes"] --> K{"kind by extension"}
-    K -->|zip/jar/war| Z["expand_zip"]
-    K -->|tar| T["expand_tar"]
-    K -->|tar.gz/tgz| TG["gunzip (bounded) → expand_tar"]
-    K -->|gz| G["gunzip (bounded)"]
-    Z & T & TG & G --> LIM{"per-entry, total,<br/>max-entries caps"}
-    LIM -->|within| VF["VirtualFile { path: 'arc.zip!inner', content }"]
-    LIM -->|exceeded| STOP["stop / skip entry"]
-```
+![ArchiveExpander: looking inside containers](../diagrams/scanners-archiveexpander-looking-inside-containers.svg)
 
 - Decompression is bounded at the source. `gunzip` wraps the decoder in
   `.take(cap)`, so a 10 KB gz that expands to 10 GB gets cut off and can't use
@@ -136,13 +104,7 @@ flowchart TD
 An IOC (Indicator of Compromise) feed lists hashes of known-malicious files. This
 scanner computes each file's digest and looks it up:
 
-```mermaid
-flowchart LR
-    F["file bytes"] --> H["compute only the digests<br/>the loaded IOCs use<br/>(MD5 / SHA-1 / SHA-256)"]
-    H --> LK{"(algo, hash) in<br/>signature map?"}
-    LK -->|hit| M["Match — Critical, CWE-506"]
-    LK -->|miss| N["clean"]
-```
+![HashIocScanner: known-bad file hashes](../diagrams/scanners-hashiocscanner-known-bad-file.svg)
 
 - It only computes the algorithms it needs. If the feed only has SHA-256 IOCs,
   only SHA-256 is hashed. `applies` returns false when no hash IOCs are loaded,
@@ -161,17 +123,7 @@ This scanner checks dependency manifests (`package.json` for npm, `Cargo.toml`
 for crates.io, `requirements*.txt` for PyPI) with no network feeds, using four
 offline checks:
 
-```mermaid
-flowchart TD
-    MAN["dependency manifest"] --> P["parse deps per ecosystem<br/>npm / PyPI / crates.io"]
-    P --> C1["① Known-malware list<br/>→ Critical, CWE-506"]
-    P --> C2["② Typosquat: edit-distance 1<br/>from a popular package<br/>→ High, CWE-829"]
-    P --> C3["③ Insecure source: http:// dep<br/>→ Medium, CWE-829"]
-    P --> C4["④ npm install hooks<br/>pre/post-install scripts<br/>→ Medium, or Critical if<br/>curl/wget/base64/eval/|sh"]
-
-    classDef crit fill:#7c2d12,color:#fff
-    class C1,C4 crit
-```
+![SupplyChainScanner: dependency risks, offline](../diagrams/scanners-supplychainscanner-dependency-risks-offline.svg)
 
 - Typosquats are found with Damerau-Levenshtein (OSA) edit distance == 1
   against a curated list of popular packages: `reqeusts` (for `requests`),
@@ -191,17 +143,7 @@ for PyPI). Manifests that don't parse are skipped without an error.
 exfil reads a subset of [ClamAV](https://www.clamav.net/) signatures, the open
 antivirus database format:
 
-```mermaid
-flowchart LR
-    SIG["ClamAV signature files"] --> H["hash sigs (.hdb/.hsb)<br/>hash:size:name"]
-    SIG --> B["body sigs (.ndb)<br/>name:target:offset:hexsig"]
-    H --> HM["HashMap keyed by (kind, digest)"]
-    B --> AC["one Aho-Corasick automaton<br/>(literal hex only)"]
-    FILE["file bytes"] --> HM
-    FILE --> AC
-    HM -->|"digest + size match"| MH["Match — Critical, CWE-506"]
-    AC -->|"body pattern found"| MB["Match — Critical, CWE-506"]
-```
+![ClamavScanner: antivirus signatures](../diagrams/scanners-clamavscanner-antivirus-signatures.svg)
 
 - Hash signatures match a file's MD5/SHA-256, with an optional exact-size check.
 - Body signatures are literal hex byte strings compiled into one
@@ -219,13 +161,7 @@ flowchart LR
 describing malware families. exfil uses `yara-x`, a pure-Rust YARA engine, so
 there's no C `libyara` dependency:
 
-```mermaid
-flowchart LR
-    RULES["YARA rule text<br/>strings + condition + meta"] --> COMP["yara_x::Compiler → Rules"]
-    FILE["file bytes"] --> SC["short-lived Scanner per file"]
-    COMP --> SC
-    SC -->|"rule matches"| M["Match 'yara:<id>'<br/>severity+CWE from meta{}"]
-```
+![YaraScanner: the malware-analyst's language](../diagrams/scanners-yarascanner-the-malware-analysts.svg)
 
 - Rules are compiled once from the concatenated source. Empty source gives a
   scanner that does nothing.
@@ -240,23 +176,7 @@ flowchart LR
 
 All scanners, by the artifact they consume:
 
-```mermaid
-flowchart TD
-    B([Bytes]):::seed
-    B --> RE[RegexScanner<br/>secrets / patterns]
-    B --> SU[SupplyChainScanner<br/>dependency risks]
-    B --> IO[HashIocScanner<br/>known-bad hashes]
-    B --> CL[ClamavScanner<br/>AV signatures]
-    B --> YA[YaraScanner<br/>malware rules]
-    B --> EX[ArchiveExpander] --> FILES([Files]) -.re-scanned by engine.-> B
-    B --> AX[AstExtractor] --> AST([Ast])
-    AST --> DC[DangerousCallScanner]
-    AST --> TA[TaintScanner]
-    RE & SU & IO & CL & YA & DC & TA --> M([Matches]):::term
-
-    classDef seed fill:#1e40af,color:#fff
-    classDef term fill:#166534,color:#fff
-```
+![The full detection lineup](../diagrams/scanners-the-full-detection-lineup.svg)
 
 Each of these is a plugin on the same [DAG](./pipeline.md), and a new one is
 added the same way. The [engine](./engine.md) runs whichever ones are in the

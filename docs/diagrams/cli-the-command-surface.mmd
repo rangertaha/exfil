@@ -1,0 +1,10 @@
+flowchart LR
+    EXF["exfil"] --> SCAN["scan — walk a path/process list/network target & analyze"]
+    EXF --> CHECK["check dns/whois — live network reachability checks"]
+    EXF --> QUERY["search / graph / analyze / get / normalize — read results"]
+    EXF --> DATA["sources / pull / datasets / feeds / rules — manage rules"]
+    EXF --> MAINT["store export/gc/clean — maintenance"]
+    EXF --> ENR["enrich / cwe — MITRE CWE annotation & lookup"]
+    EXF --> RANK["model train/score/status/eval — the path model"]
+    EXF --> SERVE["mcp / server — serve results to AI agents or over HTTP"]
+    EXF --> MISC["config / completions"]

@@ -1,0 +1,22 @@
+flowchart LR
+    subgraph TW["Thread world — the ignore crate"]
+        direction TB
+        T1[thread 1]:::th
+        T2[thread 2]:::th
+        T3[thread 3]:::th
+        TN[thread N]:::th
+    end
+    subgraph CH["mpsc channel"]
+        Q[["WalkOutcome queue<br/>(multi-producer,<br/>single-consumer)"]]
+    end
+    subgraph AW["Async world — tokio"]
+        C["scan() task<br/>drains rx, awaits DB writes"]:::as
+        DB[(Store<br/>SQLite)]:::as
+    end
+
+    T1 & T2 & T3 & TN -->|"tx.send"| Q
+    Q -->|"rx.recv"| C
+    C -->|".await"| DB
+
+    classDef th fill:#1e3a8a,color:#fff
+    classDef as fill:#166534,color:#fff

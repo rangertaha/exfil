@@ -1,0 +1,10 @@
+flowchart LR
+    SRC["① SOURCE<br/>untrusted input<br/>input(), os.Getenv,<br/>r.FormValue, env::var"]:::src
+    PROP["② PROPAGATION<br/>tainted var flows<br/>into another var"]:::prop
+    SINK["③ SINK<br/>dangerous call<br/>os.system, exec.Command,<br/>eval"]:::sink
+    SRC --> PROP --> SINK
+    SINK --> BUG["🔴 injection finding<br/>Severity::Critical"]
+
+    classDef src fill:#a16207,color:#fff
+    classDef prop fill:#7c3aed,color:#fff
+    classDef sink fill:#7c2d12,color:#fff

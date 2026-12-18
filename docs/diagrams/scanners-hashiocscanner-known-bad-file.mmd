@@ -1,0 +1,5 @@
+flowchart LR
+    F["file bytes"] --> H["compute only the digests<br/>the loaded IOCs use<br/>(MD5 / SHA-1 / SHA-256)"]
+    H --> LK{"(algo, hash) in<br/>signature map?"}
+    LK -->|hit| M["Match — Critical, CWE-506"]
+    LK -->|miss| N["clean"]
