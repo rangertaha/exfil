@@ -29,6 +29,11 @@
   step that added it), and matches OS packages (dpkg, apk, rpm) against Debian,
   Ubuntu, Alpine, Red Hat, Rocky Linux and AlmaLinux advisories, offline. One
   finding per package per CVE, with the distro's upgrade command.
+- **Licenses and SBOM**: `[plugins.license]` allow and deny lists check each
+  package's license, from the lockfile or package database when it records
+  one, else from deps.dev once `exfil dataset update licenses://deps.dev` has
+  looked it up. `exfil sbom` writes the same packages and licenses as
+  CycloneDX or SPDX. See [Licenses](configuration.md#licenses-pluginslicense).
 - **Supply-chain compromise detection**: dependency manifests (`package.json`,
   `requirements*.txt`, `Cargo.toml`) are checked for known-malicious packages,
   typosquats (Damerau-Levenshtein against popular package names), malicious
@@ -152,6 +157,14 @@
   - a host/CIDR with `--ports` sweeps and grabs banners
   - an `http(s)://` URL crawls the site, rendered in headless Chrome by default
     (`--static` for plain HTTP, `--driver` for your own WebDriver server)
+  - `image://`, `docker-daemon://`, `oci://` and `docker-archive://` scan a
+    container image
+  - `git+https://` scans a repository's history, and `npm://`, `pypi://` and
+    friends a published package
+  - `s3://`, `gs://`, `az://`, `ftp://` and `es+https://` read a bucket, an FTP
+    server or an Elasticsearch index
+
+  See [What exfil Analyzes](surfaces.md) for each.
 
   `-a`/`-p` label the summary active/passive. Otherwise it's inferred from the
   target.

@@ -20,19 +20,21 @@ It finds:
 * Malware signatures (YARA and ClamAV) and IOCs (domains, IPs, hashes)
 * PII and photo metadata (EXIF GPS, owner, serial numbers)
 * Misconfigurations in Dockerfiles, Kubernetes, Terraform, Helm and CloudFormation (Rego checks)
+* Licenses your policy rejects, and an SBOM (CycloneDX or SPDX) of what's installed
 
 It scans:
 
 * Source code and any text file
-* Lockfiles for npm, Python, Rust, Go, Ruby and PHP
+* Lockfiles for npm, Python, Rust, Go, Ruby, PHP, .NET, Java, Dart and Elixir
 * Container images, pulled straight from the registry without Docker (every layer and the OS packages)
-* Archives (zip, jar, war, tar, tar.gz, gz)
+* Archives (zip, jar, war, tar, tar.gz, gz), ISO disk images and SQLite databases
 * The local filesystem and running processes
+* Git history, published packages, cloud buckets, FTP servers and Elasticsearch
 * Websites (rendered in headless Chrome, or plain HTTP with `--static`) and TCP service banners
 
 Docs: https://rangertaha.github.io/exfil/
 
-How it compares to Trivy, Snyk and others: [docs/src/guide/comparison.md](docs/src/guide/comparison.md)
+How it compares to Trivy, Snyk and others: [comparison](docs/src/guide/comparison.md) and [benchmarks](docs/src/guide/benchmarks.md)
 
 ## Requirements
 
@@ -42,7 +44,13 @@ Exfil builds to a single binary on Linux, macOS and Windows.
 
 ## Installation
 
-Install from crates.io
+Download a [release](https://github.com/rangertaha/exfil/releases) for Linux,
+macOS or Windows. From 0.0.4 on there are also `.deb` and `.rpm` packages and
+a container image, `ghcr.io/rangertaha/exfil`. The
+[installation guide](https://rangertaha.github.io/exfil/guide/installation.html)
+has the details and how to verify a download.
+
+Or install from crates.io
 
 ```sh
 cargo install exfil-cli
