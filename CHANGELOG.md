@@ -10,6 +10,10 @@ and this project adheres to
 
 ### Added
 
+- `exfil dataset update versions://nuget` looks up what nuget.org lists for
+  `.csproj` floating versions (`1.0.*`) and ranges (`(1.0,2.0)`) that scans
+  couldn't check, and later scans resolve them the way a restore would,
+  offline, and check that version.
 - `exfil dataset update licenses://deps.dev` looks up licenses on deps.dev
   for the packages scans recorded, so license checks and `exfil sbom` cover
   Cargo, Go, Python, Ruby, Maven and NuGet lockfiles. Scans stay offline.

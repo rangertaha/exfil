@@ -8,8 +8,9 @@
 //!   version as a child `<Version>` element). NuGet restores a range to the
 //!   lowest version it allows, so `[1.0,2.0)`, `[1.0,)` and `[1.0]` are
 //!   matched as `1.0`. An exclusive lower bound (`(1.0,2.0)`) or a floating
-//!   version (`1.0.*`) depends on what the feed has, so those are listed as
-//!   unparsed. A
+//!   version (`1.0.*`) depends on what the feed has: those are resolved with
+//!   [`pick`] from the versions `versions://nuget` looked up, and listed as
+//!   unparsed until then. A
 //!   PackageReference with no version gets it from Central Package
 //!   Management (below) and is not recorded here.
 //! - `Directory.Packages.props`: Central Package Management's central version
@@ -154,6 +155,60 @@ fn restored(version: &str) -> &str {
     }
 }
 
+/// The version NuGet picks for `spec` from `available`, the versions the
+/// feed lists: the highest match for a floating version (`1.0.*`, `*`), the
+/// lowest the range allows for a range (`(1.0,2.0)`), as a restore does.
+/// Pre-releases count only when the spec names one. None when nothing fits
+/// or the spec isn't one of those.
+pub(crate) fn pick(spec: &str, available: &[String]) -> Option<String> {
+    use std::cmp::Ordering;
+    let spec = spec.trim();
+    let cmp =
+        |a: &str, b: &str| crate::vuln::version::compare(ECO, a, b).unwrap_or(Ordering::Equal);
+    let parses = |v: &&String| crate::vuln::version::parses(ECO, v);
+    let pre = |v: &str| v.contains('-');
+    if let Some(prefix) = spec.strip_suffix('*') {
+        if prefix.contains(['[', '(', '*']) {
+            return None;
+        }
+        return available
+            .iter()
+            .filter(parses)
+            .filter(|v| v.starts_with(prefix) && (prefix.contains('-') || !pre(v)))
+            .max_by(|a, b| cmp(a, b))
+            .cloned();
+    }
+    let open = spec.chars().next()?;
+    let close = spec.chars().last()?;
+    if !matches!(open, '[' | '(') || !matches!(close, ']' | ')') || spec.len() < 3 {
+        return None;
+    }
+    let (lo, hi) = spec[1..spec.len() - 1].split_once(',')?;
+    let (lo, hi) = (lo.trim(), hi.trim());
+    let allow_pre = pre(lo) || pre(hi);
+    available
+        .iter()
+        .filter(parses)
+        .filter(|v| allow_pre || !pre(v))
+        .filter(|v| {
+            let above = lo.is_empty()
+                || match cmp(v, lo) {
+                    Ordering::Greater => true,
+                    Ordering::Equal => open == '[',
+                    Ordering::Less => false,
+                };
+            let below = hi.is_empty()
+                || match cmp(v, hi) {
+                    Ordering::Less => true,
+                    Ordering::Equal => close == ']',
+                    Ordering::Greater => false,
+                };
+            above && below
+        })
+        .min_by(|a, b| cmp(a, b))
+        .cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +221,24 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn floating_versions_and_ranges_resolve_the_way_restore_does() {
+        let feed: Vec<String> = ["1.0.0", "1.0.5", "1.1.0", "2.0.0-beta1", "2.0.0", "2.1.0"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(pick("1.0.*", &feed).as_deref(), Some("1.0.5"));
+        assert_eq!(pick("1.*", &feed).as_deref(), Some("1.1.0"));
+        assert_eq!(pick("*", &feed).as_deref(), Some("2.1.0"));
+        assert_eq!(pick("2.0.0-*", &feed).as_deref(), Some("2.0.0-beta1"));
+        // Lowest the range allows, exclusive bounds left out.
+        assert_eq!(pick("(1.0.0,2.0.0)", &feed).as_deref(), Some("1.0.5"));
+        assert_eq!(pick("(,2.0.0]", &feed).as_deref(), Some("1.0.0"));
+        assert_eq!(pick("(2.0.0,)", &feed).as_deref(), Some("2.1.0"));
+        assert_eq!(pick("(3.0.0,)", &feed), None);
+        assert_eq!(pick("1.0.0", &feed), None, "not floating, not a range");
     }
 
     #[test]

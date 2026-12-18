@@ -153,6 +153,36 @@ pub struct PackageRef {
     pub purl: String,
 }
 
+/// A dependency a file asks for without pinning a version (NuGet's `1.0.*`),
+/// kept so a lookup of what the registry lists can settle it later.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Requirement {
+    /// The ecosystem, by its OSV name (`NuGet`).
+    pub ecosystem: String,
+    /// The package name.
+    pub name: String,
+    /// What the file asks for (`1.0.*`, `(1.0,2.0)`).
+    pub spec: String,
+}
+
+/// What a lockfile or package database lists: the packages it pins and the
+/// requirements it leaves to the registry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Inventory {
+    /// Packages at a known version.
+    pub packages: Vec<PackageRef>,
+    /// Requirements without one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<Requirement>,
+}
+
+impl Inventory {
+    /// Whether it lists nothing.
+    pub fn is_empty(&self) -> bool {
+        self.packages.is_empty() && self.unresolved.is_empty()
+    }
+}
+
 /// An advisory, as a finding names it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdvisoryRef {

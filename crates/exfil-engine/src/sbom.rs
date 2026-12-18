@@ -63,7 +63,11 @@ pub fn collect(root: &Path) -> Result<Vec<Component>> {
             Err(_) => eprintln!("skipped {rel}: unreadable"),
         }
     }
-    Ok(components(&files, &crate::setup::license_cache()))
+    Ok(components(
+        &files,
+        &crate::setup::license_cache(),
+        &crate::setup::versions_cache(),
+    ))
 }
 
 /// Whether [`components`] reads the file at `rel` (relative, `/`
@@ -82,7 +86,11 @@ pub const MAX_FILE: u64 = MAX_MANIFEST_BYTES;
 
 /// The packages in `files` (relative path to contents, as [`wants`] picks
 /// them), one per package URL, sorted by it.
-pub fn components(files: &BTreeMap<String, Vec<u8>>, cache: &license::Cache) -> Vec<Component> {
+pub fn components(
+    files: &BTreeMap<String, Vec<u8>>,
+    cache: &license::Cache,
+    versions: &exfil_scan::versions::Cache,
+) -> Vec<Component> {
     let mut found: BTreeMap<String, Component> = BTreeMap::new();
     let distro = ["etc/os-release", "usr/lib/os-release"]
         .iter()
@@ -92,8 +100,8 @@ pub fn components(files: &BTreeMap<String, Vec<u8>>, cache: &license::Cache) -> 
         if !inventory::applies(rel) {
             continue;
         }
-        let listed = match inventory::read(rel, bytes, distro.as_deref()) {
-            Ok(listed) => listed,
+        let listed = match inventory::read(rel, bytes, distro.as_deref(), versions) {
+            Ok(found) => found.listed,
             Err(e) => {
                 eprintln!("skipped {rel}: {e:#}");
                 continue;

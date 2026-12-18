@@ -55,6 +55,8 @@ pub struct VulnScanner {
     threat_dir: PathBuf,
     /// KEV and EPSS, loaded on the first finding that needs them.
     threat: OnceLock<ThreatIntel>,
+    /// Versions registries list, for requirements a lockfile doesn't pin.
+    versions: Arc<crate::versions::Cache>,
 }
 
 impl VulnScanner {
@@ -64,7 +66,12 @@ impl VulnScanner {
             Some(catalog) => threat_dir(catalog),
             None => index_dir.join("threat"),
         };
+        let versions = index_dir
+            .parent()
+            .map(crate::versions::Cache::load)
+            .unwrap_or_default();
         Self {
+            versions: Arc::new(versions),
             dir: index_dir,
             loaded: Default::default(),
             rated: Default::default(),
@@ -72,6 +79,11 @@ impl VulnScanner {
             threat_dir,
             threat: OnceLock::new(),
         }
+    }
+
+    /// The versions cache this scanner resolves NuGet requirements with.
+    pub fn versions(&self) -> Arc<crate::versions::Cache> {
+        self.versions.clone()
     }
 
     /// Read KEV and EPSS from `dir` instead of `threat/` beside the index.
@@ -659,7 +671,7 @@ impl Scanner for VulnScanner {
         // A lockfile that will not parse is reported, not raised: an error
         // here would abort the file's whole pipeline run and discard what the
         // other scanners (secrets in a `resolved` URL, say) found in it.
-        let parsed = match lockfile::parse(eco, path, text) {
+        let parsed = match lockfile::parse_resolved(eco, path, text, &self.versions) {
             Ok(p) => p,
             Err(e) => {
                 return Ok(vec![Self::incomplete(

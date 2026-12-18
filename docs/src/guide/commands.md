@@ -286,6 +286,7 @@ exfil dataset update osv://ubuntu       # Ubuntu (large; not part of osv://all)
 exfil dataset update cisa://kev         # CISA Known Exploited Vulnerabilities
 exfil dataset update first://epss       # FIRST EPSS exploitation scores
 exfil dataset update licenses://deps.dev   # licenses for scanned packages, from deps.dev
+exfil dataset update versions://nuget      # versions for .csproj floating versions and ranges
 exfil dataset update --from-source osv://all   # build it here from OSV.dev instead
 exfil dataset update trivy://checks     # Trivy's Rego checks, for [plugins.rego]
 exfil dataset update sigbase://yara     # Neo23x0 signature-base YARA rules

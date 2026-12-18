@@ -1699,19 +1699,31 @@ async fn cmd_datasets_update(
     let total = entries.len();
     let mut failed = 0;
     for (name, reference) in entries {
-        // Licenses for the packages earlier scans recorded, from deps.dev.
-        if reference == exfil_engine::licenses::REFERENCE {
+        // Lookups for what earlier scans recorded: licenses on deps.dev, and
+        // the versions nuget.org lists for requirements a .csproj doesn't pin.
+        if reference == exfil_engine::licenses::REFERENCE
+            || reference == exfil_engine::versions::REFERENCE
+        {
             let store = open_findings(store_dir, config).await?;
-            match exfil_engine::licenses::update(&store, &exfil_config::catalog_dir()?).await {
+            let catalog = exfil_config::catalog_dir()?;
+            let (looked, what) = if reference == exfil_engine::licenses::REFERENCE {
+                (
+                    exfil_engine::licenses::update(&store, &catalog).await,
+                    "package license(s) on deps.dev",
+                )
+            } else {
+                (
+                    exfil_engine::versions::update(&store, &catalog).await,
+                    "NuGet package version list(s) on nuget.org",
+                )
+            };
+            match looked {
                 Ok(l) => {
-                    println!(
-                        "looked up {} package license(s) on deps.dev, found {}",
-                        l.asked, l.found
-                    );
+                    println!("looked up {} {what}, found {}", l.asked, l.found);
                     if l.failed > 0 {
                         failed += 1;
                         eprintln!(
-                            "{} license lookup(s) failed; they're tried again next time",
+                            "{} lookup(s) failed; they're tried again next time",
                             l.failed
                         );
                     }
@@ -2443,7 +2455,11 @@ async fn cmd_sbom(
                 }
             }
             (
-                exfil_engine::sbom::components(&files, &exfil_engine::setup::license_cache()),
+                exfil_engine::sbom::components(
+                    &files,
+                    &exfil_engine::setup::license_cache(),
+                    &exfil_engine::setup::versions_cache(),
+                ),
                 fs.root().to_string(),
             )
         }

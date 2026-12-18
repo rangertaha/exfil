@@ -112,6 +112,14 @@ pub fn license_cache() -> exfil_scan::license::Cache {
         .unwrap_or_default()
 }
 
+/// Versions registries list, for requirements a lockfile doesn't pin. Empty
+/// until `exfil dataset update versions://nuget` has run.
+pub fn versions_cache() -> exfil_scan::versions::Cache {
+    exfil_config::catalog_dir()
+        .map(|dir| exfil_scan::versions::Cache::load(&dir))
+        .unwrap_or_default()
+}
+
 /// `[plugins.license] allow` and `deny` from config.
 pub fn license_policy(config: Option<&Path>) -> exfil_scan::license::Policy {
     let cfg = exfil_config::load(config).ok();
@@ -633,6 +641,13 @@ async fn fingerprint_entries(config: Option<&Path>, ignore_unfixed: bool) -> Vec
             if let Ok(bytes) = std::fs::read(dir.join(exfil_scan::license::Cache::FILE)) {
                 entries.push(format!("license-cache:{}", blake3::hash(&bytes).to_hex()));
             }
+        }
+    }
+    // Versions looked up since the last scan settle requirements an
+    // unchanged lockfile left open, so the lockfile is read again.
+    if let Ok(dir) = exfil_config::catalog_dir() {
+        if let Ok(bytes) = std::fs::read(dir.join(exfil_scan::versions::Cache::FILE)) {
+            entries.push(format!("versions-cache:{}", blake3::hash(&bytes).to_hex()));
         }
     }
     entries.push(format!(

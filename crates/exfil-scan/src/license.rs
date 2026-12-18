@@ -416,7 +416,9 @@ impl LicenseScanner {
         if !applies(path) && !inventory::applies(path) {
             return Vec::new();
         }
-        let listed = inventory::read(path, content, None).unwrap_or_default();
+        let listed = inventory::read(path, content, None, &Default::default())
+            .unwrap_or_default()
+            .listed;
         let seen: std::collections::HashSet<(String, String)> = listed
             .iter()
             .map(|l| (l.package.name.clone(), l.package.version.clone()))

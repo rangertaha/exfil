@@ -18,6 +18,7 @@ pub mod sbom;
 pub mod setup;
 pub mod snapshot;
 pub mod suppress;
+pub mod versions;
 
 pub use plan::{Budget, ScanPlan, WalkPolicy, DEFAULT_SKIP_DIRS};
 
@@ -169,7 +170,7 @@ struct FileResult {
     /// Observables extracted from the file (for `has_indicators`).
     indicators: Option<exfil_task::Indicators>,
     /// The packages it lists, when it's a lockfile or package database.
-    packages: Option<Vec<exfil_core::PackageRef>>,
+    packages: Option<exfil_core::Inventory>,
     /// `Some(container_hash)` when this file was expanded from an archive.
     contained_in: Option<String>,
     /// Whether this record replaces whatever an earlier scan stored for its
@@ -1251,7 +1252,7 @@ struct Processed {
     expanded: Vec<exfil_core::VirtualFile>,
     ast: Option<exfil_task::Ast>,
     indicators: Option<exfil_task::Indicators>,
-    packages: Option<Vec<exfil_core::PackageRef>>,
+    packages: Option<exfil_core::Inventory>,
 }
 
 /// Run the pipeline over one file's bytes. Binary content (archives,

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{bail, Result};
-use exfil_core::{Match, PackageRef, Symbol, VirtualFile};
+use exfil_core::{Inventory, Match, Symbol, VirtualFile};
 use serde::{Deserialize, Serialize};
 
 /// The kind of data an artifact carries. Tasks declare their input and output
@@ -118,8 +118,8 @@ pub enum Artifact {
     Ast(Ast),
     /// Observables extracted from content.
     Indicators(Indicators),
-    /// Packages a lockfile or OS package database lists.
-    Packages(Vec<PackageRef>),
+    /// What a lockfile or OS package database lists.
+    Packages(Inventory),
     /// Security findings.
     Matches(Vec<Match>),
 }
@@ -260,7 +260,7 @@ pub struct FileArtifacts {
     /// Observables extracted from this file, if an extractor produced any.
     pub indicators: Option<Indicators>,
     /// The packages this file lists, when it's a lockfile or package database.
-    pub packages: Option<Vec<PackageRef>>,
+    pub packages: Option<Inventory>,
     /// Tasks that failed on this file. Other tasks' results are kept.
     pub errors: Vec<anyhow::Error>,
     /// A container task left part of this file out, so its contents were

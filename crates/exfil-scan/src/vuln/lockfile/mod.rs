@@ -394,6 +394,37 @@ pub fn detect(path: &Path) -> Option<Ecosystem> {
     kind_for(path).map(|k| k.eco)
 }
 
+/// [`parse`], then resolve what the file leaves to the registry from the
+/// versions `versions` has for it: NuGet floating versions and ranges. What
+/// the cache can't settle stays in [`Parsed::unparsed`].
+pub fn parse_resolved(
+    eco: Ecosystem,
+    path: &Path,
+    content: &str,
+    versions: &crate::versions::Cache,
+) -> Result<Parsed> {
+    let mut parsed = parse(eco, path, content)?;
+    if eco != Ecosystem::NuGet {
+        return Ok(parsed);
+    }
+    let mut still = Vec::new();
+    for u in std::mem::take(&mut parsed.unparsed) {
+        match versions
+            .get(eco, &u.name)
+            .and_then(|listed| nuget::pick(&u.spec, listed))
+        {
+            Some(version) => parsed.packages.push(Package {
+                name: u.name,
+                version,
+                line: u.line,
+            }),
+            None => still.push(u),
+        }
+    }
+    parsed.unparsed = still;
+    Ok(parsed)
+}
+
 /// Parse the lockfile at `path` (already detected as `eco`).
 pub fn parse(eco: Ecosystem, path: &Path, content: &str) -> Result<Parsed> {
     let _ = eco;

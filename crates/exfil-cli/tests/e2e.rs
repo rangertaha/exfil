@@ -1647,6 +1647,82 @@ fn init_exits_non_zero_when_a_dataset_fails() {
     assert!(out(&o).contains("installed osv/npm"), "{}", out(&o));
 }
 
+/// A `.csproj` floating version can't be checked until the feed's versions
+/// are known. After `versions://nuget` looks them up, the next scan resolves
+/// it the way a restore would and checks that version, offline.
+#[test]
+fn a_nuget_floating_version_is_checked_once_its_versions_are_known() {
+    use exfil_scan::vuln::{
+        write_index, Advisory, Ecosystem, Event, Index, IndexMeta, Range, RangeKind,
+    };
+    let j = Journey::new("nuget-floating");
+    let index = Index {
+        ecosystem: Ecosystem::NuGet,
+        by_package: std::collections::HashMap::from([(
+            "vuln.pkg".to_string(),
+            vec![Advisory {
+                id: "GHSA-test-nuget".into(),
+                aliases: vec!["CVE-2099-0001".into()],
+                summary: "test".into(),
+                severity: Some(exfil_core::Severity::High),
+                cvss: None,
+                cwe: vec![],
+                ranges: vec![Range {
+                    kind: RangeKind::Ecosystem,
+                    events: vec![Event::Introduced("0".into()), Event::Fixed("1.0.4".into())],
+                }],
+                versions: vec![],
+            }],
+        )]),
+    };
+    let meta = IndexMeta {
+        ecosystem: "NuGet".into(),
+        downloaded_unix: 1,
+        advisories: 1,
+    };
+    write_index(&j.catalog.join("osv"), &index, &meta).unwrap();
+    let tree = j.base.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(
+        tree.join("app.csproj"),
+        "<Project>\n  <ItemGroup>\n    <PackageReference Include=\"Vuln.Pkg\" Version=\"1.0.*\" />\n  </ItemGroup>\n</Project>\n",
+    )
+    .unwrap();
+    let tree = tree.to_str().unwrap();
+    let count = |rule: &str| finding_count(&out(&exfil(&j, &["search", &format!("rule={rule}")])));
+
+    assert!(exfil(&j, &["scan", tree]).status.success());
+    assert_eq!(count("dependency-check-incomplete"), 1);
+    assert_eq!(count("vulnerable-dependency"), 0);
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    std::thread::spawn(move || {
+        for req in server.incoming_requests() {
+            let resp = if req.url() == "/vuln.pkg/index.json" {
+                tiny_http::Response::from_string(r#"{"versions":["1.0.0","1.0.3","2.0.0"]}"#)
+            } else {
+                tiny_http::Response::from_string("").with_status_code(404)
+            };
+            let _ = req.respond(resp);
+        }
+    });
+    let o = Command::new(env!("CARGO_BIN_EXE_exfil"))
+        .args(["--store", j.store.to_str().unwrap()])
+        .args(["dataset", "update", "versions://nuget"])
+        .env("EXFIL_CATALOG_DIR", &j.catalog)
+        .env("EXFIL_NUGET_URL", &base)
+        .output()
+        .expect("run exfil");
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).contains("looked up 1 NuGet"), "{}", out(&o));
+
+    // 1.0.* is 1.0.3 on this feed, which the advisory covers.
+    assert!(exfil(&j, &["scan", tree]).status.success());
+    assert_eq!(count("vulnerable-dependency"), 1);
+    assert_eq!(count("dependency-check-incomplete"), 0);
+}
+
 /// A Cargo.lock records no licenses. After `licenses://deps.dev` looks them
 /// up, the next scan checks them, and the lookup isn't repeated.
 #[test]

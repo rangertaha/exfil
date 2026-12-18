@@ -12,6 +12,7 @@ pub mod feed;
 pub mod http;
 pub mod known;
 pub mod mitre;
+pub mod nuget;
 pub mod osv;
 pub mod published;
 

@@ -49,6 +49,7 @@ pub mod supply;
 pub mod taint;
 pub mod text;
 pub mod typosquat;
+pub mod versions;
 pub mod vuln;
 pub mod whois;
 pub mod yara;
@@ -147,7 +148,7 @@ pub fn default_pipeline() -> Result<Pipeline> {
         // and for the checker plugins that consume them.
         Box::new(IndicatorExtractor),
         // List each lockfile's and package database's packages for the store.
-        Box::new(inventory::InventoryTask),
+        Box::new(inventory::InventoryTask::default()),
         Box::new(DomainTyposquatScanner::default()),
         // The scheduler puts the extractor (Bytes -> Ast) before both
         // Ast -> Matches consumers.
@@ -196,7 +197,9 @@ pub fn pipeline_with_rules(
         Box::new(ScanTask(rego)),
         Box::new(ScanTask(LogScanner::new())),
         Box::new(IndicatorExtractor),
-        Box::new(inventory::InventoryTask),
+        Box::new(inventory::InventoryTask::new(
+            vuln.as_ref().map(|v| v.versions()).unwrap_or_default(),
+        )),
         Box::new(DomainTyposquatScanner::default()),
         Box::new(netioc),
         Box::new(leak),

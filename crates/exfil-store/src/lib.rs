@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use exfil_core::{CweEntry, Dataset, FileMeta, Match, PackageRef, Rule};
+use exfil_core::{CweEntry, Dataset, FileMeta, Inventory, Match, PackageRef, Requirement, Rule};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, EntityTrait,
@@ -891,19 +891,43 @@ impl Store {
         Ok(())
     }
 
+    /// What every lockfile and package database scans recorded lists.
+    async fn inventories(&self) -> Result<Vec<Inventory>> {
+        self.sql_strings("SELECT data FROM record WHERE tb = 'packages'", &[])
+            .await?
+            .iter()
+            .map(|data| {
+                // Stores written before requirements were kept hold a list.
+                serde_json::from_str::<Inventory>(data)
+                    .or_else(|_| {
+                        serde_json::from_str::<Vec<PackageRef>>(data).map(|packages| Inventory {
+                            packages,
+                            unresolved: Vec::new(),
+                        })
+                    })
+                    .context("decode packages")
+            })
+            .collect()
+    }
+
     /// Every package scans recorded, one per purl, sorted by it.
     pub async fn packages(&self) -> Result<Vec<PackageRef>> {
         let mut by_purl = std::collections::BTreeMap::new();
-        for data in self
-            .sql_strings("SELECT data FROM record WHERE tb = 'packages'", &[])
-            .await?
-        {
-            let listed: Vec<PackageRef> = serde_json::from_str(&data).context("decode packages")?;
-            for p in listed {
+        for inv in self.inventories().await? {
+            for p in inv.packages {
                 by_purl.entry(p.purl.clone()).or_insert(p);
             }
         }
         Ok(by_purl.into_values().collect())
+    }
+
+    /// Every requirement scans recorded without a pinned version, once each.
+    pub async fn requirements(&self) -> Result<Vec<Requirement>> {
+        let mut all = std::collections::BTreeSet::new();
+        for inv in self.inventories().await? {
+            all.extend(inv.unresolved);
+        }
+        Ok(all.into_iter().collect())
     }
 
     /// Add one finding to a file.

@@ -73,7 +73,9 @@ it wasn't checked. This isn't a clean result. Run the
 A lockfile was only partly checked: it didn't parse, or some versions weren't
 ones exfil could compare (a version range, a property from a parent POM, a
 floating version). The finding lists them. Pin exact versions or commit the
-real lockfile.
+real lockfile. For a `.csproj` with a floating version (`1.0.*`) or a range,
+`exfil dataset update versions://nuget` looks up what nuget.org has, and the
+next scan resolves it the way a restore would.
 
 ### os-packages-not-checked
 
