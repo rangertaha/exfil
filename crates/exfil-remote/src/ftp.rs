@@ -33,6 +33,8 @@ const MAX_DIRS: usize = 10_000;
 const MAX_LINE: u64 = 8 << 10;
 /// How long any one connect, reply or read may take.
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long one file may take in all, however steadily a slow server sends.
+const FILE_DEADLINE: Duration = Duration::from_secs(600);
 
 /// An FTP server and where on it to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +116,8 @@ pub struct FtpFs {
     unreadable: usize,
     /// The walk stopped at [`MAX_DIRS`] directories.
     too_many_dirs: bool,
+    /// The path the walk started from.
+    start: String,
 }
 
 impl FtpFs {
@@ -203,6 +207,7 @@ impl FtpFs {
             truncated,
             unreadable,
             too_many_dirs,
+            start: start.trim_end_matches('/').to_string(),
         })
     }
 
@@ -241,6 +246,11 @@ impl RemoteFs for FtpFs {
         &self.root
     }
 
+    fn listed_under(&self) -> Option<String> {
+        let whole = !self.truncated && !self.too_many_dirs && self.unreadable == 0;
+        whole.then(|| format!("{}!{}", self.root, self.start))
+    }
+
     async fn list(&self, _root: &str) -> Result<Vec<String>> {
         Ok(self.order.clone())
     }
@@ -258,7 +268,12 @@ impl RemoteFs for FtpFs {
                 *slot = Some(Conn::login(&self.server).await?);
             }
             let conn = slot.as_mut().expect("just logged in");
-            match conn.retr(remote).await {
+            let Ok(got) = timeout(FILE_DEADLINE, conn.retr(remote)).await else {
+                // Cut off mid-transfer, so the session is a reply behind.
+                *slot = None;
+                bail!("{path}: took over {} minutes", FILE_DEADLINE.as_secs() / 60);
+            };
+            match got {
                 Ok(bytes) => return Ok(bytes),
                 Err(e) if attempt == 0 && e.is::<Dropped>() => *slot = None,
                 Err(e) => return Err(e),
@@ -460,6 +475,8 @@ impl Conn {
         Ok((code, text))
     }
 
+    /// One reply line. A timeout or a line past [`MAX_LINE`] leaves the reply
+    /// half read, so either counts as a dropped session.
     async fn line(&mut self) -> Result<String> {
         let mut buf = Vec::new();
         let n = timeout(
@@ -467,10 +484,13 @@ impl Conn {
             (&mut self.ctrl).take(MAX_LINE).read_until(b'\n', &mut buf),
         )
         .await
-        .context("reply: timed out")?
+        .map_err(|_| anyhow::Error::new(Dropped).context("reply: timed out"))?
         .map_err(|_| Dropped)?;
         if n == 0 {
             return Err(Dropped.into());
+        }
+        if !buf.ends_with(b"\n") {
+            return Err(anyhow::Error::new(Dropped).context("reply: line too long"));
         }
         Ok(String::from_utf8_lossy(&buf).trim_end().to_string())
     }

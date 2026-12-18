@@ -751,6 +751,8 @@ fn xml_escape(s: &str) -> String {
             '\t' | '\n' | '\r' => out.push(c),
             // Illegal in XML 1.0 and unrepresentable by a character reference.
             c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => out.push(' '),
+            // Noncharacters XML 1.0 also forbids.
+            '\u{fffe}' | '\u{ffff}' => out.push(' '),
             _ => out.push(c),
         }
     }
@@ -789,7 +791,19 @@ fn uri_path(path: &str) -> String {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
         {
-            return format!("{scheme}://{}", encode(rest, "/:@?=&%!$'()*+,;[]"));
+            // What's after `!` is a raw name inside the source (a bucket key, a
+            // file in a commit), not part of its URL, so a `%` or `?` in it is
+            // encoded like any other character.
+            let (url, inner) = match rest.split_once('!') {
+                Some((url, inner)) => (url, Some(inner)),
+                None => (rest, None),
+            };
+            let mut out = format!("{scheme}://{}", encode(url, "/:@?=&%!$'()*+,;[]"));
+            if let Some(inner) = inner {
+                out.push('!');
+                out.push_str(&encode(inner, "/!"));
+            }
+            return out;
         }
     }
     let b = path.as_bytes();
@@ -1403,6 +1417,14 @@ mod tests {
         );
         assert_eq!(uri_path(r"C:\src\a.env"), "file:///C:/src/a.env");
         assert_eq!(uri_path("/srv/a.env"), "/srv/a.env");
+        // A raw name after `!` is encoded whole: it isn't part of the URL.
+        assert_eq!(uri_path("s3://b!100%.env"), "s3://b!100%25.env");
+        assert_eq!(
+            uri_path("git+https://h/r@abc!a?b.txt"),
+            "git+https://h/r@abc!a%3Fb.txt"
+        );
+        // Noncharacters XML 1.0 forbids don't reach a JUnit report.
+        assert_eq!(xml_escape("a\u{ffff}b\u{fffe}"), "a b ");
     }
 
     #[test]

@@ -238,6 +238,16 @@ impl std::fmt::Debug for Pipeline {
     }
 }
 
+/// How [`Pipeline::run_with`] runs a file.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RunOpts {
+    /// Run only [`FileTask::binary_safe`] tasks.
+    pub binary_only: bool,
+    /// Skip tasks that expand containers, and mark the file incomplete when
+    /// one would have run.
+    pub no_expand: bool,
+}
+
 /// Everything one file's pipeline run produced that the engine persists.
 #[derive(Debug, Default)]
 pub struct FileArtifacts {
@@ -317,21 +327,25 @@ impl Pipeline {
     /// entries. `Bytes` seeds the run; each task's output becomes available to
     /// later tasks. Matches accumulate; other kinds keep the latest value.
     pub fn run_file(&self, path: &Path, bytes: Vec<u8>) -> Result<FileArtifacts> {
-        self.run_file_inner(path, bytes, false)
+        self.run_with(path, bytes, RunOpts::default())
     }
 
     /// Like [`run_file`](Self::run_file), but only runs
     /// [`FileTask::binary_safe`] tasks, for content known to be binary.
     pub fn run_file_binary_only(&self, path: &Path, bytes: Vec<u8>) -> Result<FileArtifacts> {
-        self.run_file_inner(path, bytes, true)
+        self.run_with(
+            path,
+            bytes,
+            RunOpts {
+                binary_only: true,
+                ..RunOpts::default()
+            },
+        )
     }
 
-    fn run_file_inner(
-        &self,
-        path: &Path,
-        bytes: Vec<u8>,
-        binary_only: bool,
-    ) -> Result<FileArtifacts> {
+    /// [`run_file`](Self::run_file) with options.
+    pub fn run_with(&self, path: &Path, bytes: Vec<u8>, opts: RunOpts) -> Result<FileArtifacts> {
+        let binary_only = opts.binary_only;
         let mut available: HashMap<ArtifactKind, Artifact> = HashMap::new();
         available.insert(ArtifactKind::Bytes, Artifact::Bytes(bytes));
 
@@ -341,6 +355,12 @@ impl Pipeline {
                 continue;
             }
             if !task.applies(path) {
+                continue;
+            }
+            // Not run at all, so a nested archive past the depth cap costs
+            // nothing to inflate. It's what makes the file incomplete.
+            if opts.no_expand && task.provides() == ArtifactKind::Files {
+                out.incomplete = true;
                 continue;
             }
             let Some(input) = available.get(&task.needs()) else {
@@ -637,6 +657,37 @@ mod tests {
         fn run(&self, _p: &Path, _i: &Artifact) -> Result<Artifact> {
             Ok((self.output)())
         }
+    }
+
+    #[test]
+    fn no_expand_skips_expanders_and_marks_the_file_incomplete() {
+        let pipeline = Pipeline::new(vec![Box::new(Producer {
+            name: "zip",
+            needs: ArtifactKind::Bytes,
+            output: || {
+                Artifact::Files(Expanded::all(vec![VirtualFile {
+                    path: "a.zip!x".into(),
+                    content: b"x".to_vec(),
+                }]))
+            },
+            applies: true,
+            binary_safe: true,
+        })])
+        .unwrap();
+        let opts = RunOpts {
+            no_expand: true,
+            ..RunOpts::default()
+        };
+        let out = pipeline
+            .run_with(Path::new("a.zip"), b"PK".to_vec(), opts)
+            .unwrap();
+        assert!(out.expanded.is_empty());
+        assert!(out.incomplete);
+        let out = pipeline
+            .run_file(Path::new("a.zip"), b"PK".to_vec())
+            .unwrap();
+        assert_eq!(out.expanded.len(), 1);
+        assert!(!out.incomplete);
     }
 
     #[test]

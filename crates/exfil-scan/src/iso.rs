@@ -231,6 +231,9 @@ struct Walk<'a> {
     ucs2: bool,
     /// Extents already visited, so cyclic images can't loop.
     seen: HashSet<u32>,
+    /// File data already read, as (extent, size): the Joliet and primary
+    /// trees normally point at the same data, so walking both reads it once.
+    files: HashSet<(u32, u32)>,
 }
 
 impl Walk<'_> {
@@ -272,6 +275,8 @@ impl Walk<'_> {
                 };
                 if rec.is_dir {
                     self.descend(rec.extent, rec.size, &child, depth + 1);
+                } else if !self.files.insert((rec.extent, rec.size)) {
+                    continue;
                 } else if let Some(data) = extent_bytes(self.image, rec.extent, rec.size) {
                     // Clamped, not skipped: members are uncompressed, so a
                     // prefix is still readable. Copy only the prefix: records
@@ -297,37 +302,44 @@ fn is_joliet(svd: &[u8]) -> bool {
 
 /// Expand every file in an ISO 9660 image, as `container!path/within/disc`.
 ///
-/// Prefers the Joliet tree when present. Plain ISO 9660 folds names to
-/// uppercase 8.3 (`package.json` -> `PACKAGE.JSO`), which breaks scanners
-/// that match on file names.
+/// The Joliet tree comes first when there is one, for its real names: plain
+/// ISO 9660 folds them to uppercase 8.3 (`package.json` -> `PACKAGE.JSO`),
+/// which breaks scanners that match on file names. The primary tree is
+/// walked too, for files the Joliet tree doesn't list: a disc can carry a
+/// decoy Joliet tree, while Linux mounts the primary one.
 pub fn expand(image: &[u8], container: &str, limits: Limits) -> Expanded {
     if image.len() > limits.max_input_bytes {
         return Expanded::unreadable();
     }
-    // Joliet (a supplementary descriptor) if present, else the primary.
-    let joliet = volume_descriptors(image).find(|(kind, d)| *kind == 2 && is_joliet(d));
-    let (ucs2, descriptor) = match joliet {
-        Some((_, d)) => (true, d),
-        None => match volume_descriptors(image).find(|(k, _)| *k == 1) {
-            Some((_, d)) => (false, d),
-            None => return Expanded::unreadable(),
-        },
+    let root_of = |d: &[u8]| {
+        d.get(ROOT_RECORD_OFFSET..ROOT_RECORD_OFFSET + 34)
+            .and_then(|r| parse_record(r, false))
     };
-    let Some(root) = descriptor
-        .get(ROOT_RECORD_OFFSET..ROOT_RECORD_OFFSET + 34)
-        .and_then(|r| parse_record(r, false))
-    else {
+    let joliet = volume_descriptors(image)
+        .find(|(kind, d)| *kind == 2 && is_joliet(d))
+        .and_then(|(_, d)| root_of(d));
+    let primary = volume_descriptors(image)
+        .find(|(k, _)| *k == 1)
+        .and_then(|(_, d)| root_of(d));
+    if joliet.is_none() && primary.is_none() {
         return Expanded::unreadable();
-    };
+    }
 
     let mut walk = Walk {
         image,
         out: crate::container::Emitter::new(container, limits.shared()),
         max_depth: limits.max_depth,
-        ucs2,
+        ucs2: true,
         seen: HashSet::new(),
+        files: HashSet::new(),
     };
-    walk.descend(root.extent, root.size, "", 0);
+    if let Some(root) = joliet {
+        walk.descend(root.extent, root.size, "", 0);
+    }
+    if let Some(root) = primary {
+        walk.ucs2 = false;
+        walk.descend(root.extent, root.size, "", 0);
+    }
     walk.out.finish()
 }
 
@@ -448,6 +460,37 @@ mod tests {
             r[0] = n;
         }
         r
+    }
+
+    #[test]
+    fn a_decoy_joliet_tree_hides_nothing() {
+        // build_iso's primary tree, plus a Joliet descriptor whose root is
+        // empty: Linux mounts the primary tree, so its files must still be read.
+        let mut img = build_iso();
+        const DECOY_ROOT_LBA: u32 = 24;
+        img.resize(25 * SECTOR, 0);
+        let svd = VOLUME_DESCRIPTOR_START + SECTOR;
+        img[svd..svd + SECTOR].fill(0);
+        img[svd] = 2;
+        img[svd + 1..svd + 6].copy_from_slice(MAGIC);
+        img[svd + 6] = 1;
+        img[svd + ESCAPE_SEQUENCE_OFFSET..svd + ESCAPE_SEQUENCE_OFFSET + 3]
+            .copy_from_slice(JOLIET_ESCAPES[0]);
+        let root = record(DECOY_ROOT_LBA, SECTOR as u32, true, &[0x00]);
+        img[svd + ROOT_RECORD_OFFSET..svd + ROOT_RECORD_OFFSET + root.len()].copy_from_slice(&root);
+        let term = svd + SECTOR;
+        img[term] = 255;
+        img[term + 1..term + 6].copy_from_slice(MAGIC);
+        let mut dir = Vec::new();
+        dir.extend(record(DECOY_ROOT_LBA, SECTOR as u32, true, &[0x00]));
+        dir.extend(record(DECOY_ROOT_LBA, SECTOR as u32, true, &[0x01]));
+        let at = DECOY_ROOT_LBA as usize * SECTOR;
+        img[at..at + dir.len()].copy_from_slice(&dir);
+
+        let out = expand(&img, "disc.iso", Limits::default());
+        let names: Vec<&str> = out.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names.iter().any(|n| n.contains("KEY.ENV")), "{names:?}");
     }
 
     #[test]

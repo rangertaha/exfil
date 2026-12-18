@@ -64,18 +64,19 @@ pub fn affects(eco: Ecosystem, adv: &Advisory, version: &str) -> bool {
 /// The `fixed` version that ends the affected interval `version` lies in,
 /// when the advisory names one.
 ///
-/// Every affecting range is consulted, and the lowest fix wins: one range may
-/// say only `last_affected` while another names the release that fixed it.
+/// Every affecting range is consulted, since one may say only
+/// `last_affected` while another names the release that fixed it. The highest
+/// fix wins: when ranges overlap, a lower one can still be inside another.
 pub fn fixed_in(eco: Ecosystem, adv: &Advisory, version: &str) -> Option<String> {
     let t = Target::new(eco, version)?;
     adv.ranges
         .iter()
         .filter_map(|r| interval_end(&t, r).flatten())
         .map(|v| (Version::parse(eco, &v), v))
-        .min_by(|a, b| match (&a.0, &b.0) {
+        .max_by(|a, b| match (&a.0, &b.0) {
             (Some(x), Some(y)) => x.order(y),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Greater,
+            (None, Some(_)) => Ordering::Less,
             (None, None) => Ordering::Equal,
         })
         .map(|(_, v)| v)
@@ -186,6 +187,28 @@ mod tests {
     }
 
     /// A local build (`2.0.0+cu118`) is the release it was built from.
+    #[test]
+    fn overlapping_ranges_recommend_a_fix_outside_both() {
+        let r = |a: &str, f: &str| Range {
+            kind: RangeKind::Semver,
+            events: vec![Event::Introduced(a.into()), Event::Fixed(f.into())],
+        };
+        let adv = Advisory {
+            id: "X".into(),
+            aliases: vec![],
+            summary: String::new(),
+            severity: None,
+            cvss: None,
+            cwe: vec![],
+            ranges: vec![r("0", "1.5.0"), r("1.0.0", "2.0.0")],
+            versions: vec![],
+        };
+        assert_eq!(
+            fixed_in(Ecosystem::Npm, &adv, "1.2.0").as_deref(),
+            Some("2.0.0")
+        );
+    }
+
     #[test]
     fn a_pypi_local_label_is_the_release() {
         let last = adv(

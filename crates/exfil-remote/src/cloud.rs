@@ -279,6 +279,10 @@ impl RemoteFs for BucketFs {
         &self.root
     }
 
+    fn listed_under(&self) -> Option<String> {
+        (!self.truncated).then(|| format!("{}!{}", self.root, self.bucket.prefix))
+    }
+
     async fn list(&self, _root: &str) -> Result<Vec<String>> {
         Ok(self.order.clone())
     }

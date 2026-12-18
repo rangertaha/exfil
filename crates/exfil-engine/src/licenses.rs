@@ -20,7 +20,18 @@ pub const REFERENCE: &str = "licenses://deps.dev";
 pub async fn update(store: &Store, catalog_dir: &Path) -> Result<Looked> {
     let base = std::env::var("EXFIL_DEPSDEV_URL").unwrap_or_else(|_| depsdev::DEFAULT_BASE.into());
     let mut cache = Cache::load(catalog_dir);
-    let looked = depsdev::fill(&mut cache, store.packages().await?, &base).await;
-    cache.save(catalog_dir)?;
+    let mut looked = Looked::default();
+    // Saved as it goes, so an interrupted first run over thousands of
+    // packages keeps what it already learned.
+    for chunk in store.packages().await?.chunks(SAVE_EVERY) {
+        let got = depsdev::fill(&mut cache, chunk.to_vec(), &base).await;
+        looked.asked += got.asked;
+        looked.found += got.found;
+        looked.failed += got.failed;
+        cache.save(catalog_dir)?;
+    }
     Ok(looked)
 }
+
+/// Packages looked up between saves of the cache.
+const SAVE_EVERY: usize = 200;

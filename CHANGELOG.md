@@ -61,6 +61,33 @@ and this project adheres to
 - A CloudFormation resource whose name the line search misses gets its line
   instead of the top of the template.
 - `exfil store export` includes the links from lockfiles to their packages.
+- A rescan of a bucket, FTP server, git repository or package replaces what
+  an earlier scan stored for changed files and drops files that are gone,
+  so `--fail-on` doesn't keep failing on a secret that was removed. A
+  partial listing (a crawl, a capped bucket) drops nothing.
+- A file that became a directory or a symlink no longer keeps its old
+  findings.
+- Alpine versions with a part that starts with zero (`1.05` against `1.1`)
+  order the way apk does, so a vulnerable package isn't taken as fixed.
+- Aliased dependencies in npm v1 lockfiles (`npm:string-width@4.2.3`) are
+  checked as the real package.
+- When an advisory's ranges overlap, the fix recommended is the highest one,
+  which is outside all of them.
+- Tar entries of the contiguous and sparse types are read, and sparse files
+  in image layers come out with their holes, not the bytes after them. A
+  directory that replaces a file in a later layer deletes it.
+- In an image, when a layer writes a path twice, the copy it leaves is the
+  one scanned.
+- An ISO's primary tree is read as well as its Joliet tree, so a decoy
+  Joliet tree can't hide files.
+- SARIF URIs for files in buckets, repositories and packages encode `%` and
+  `?` in the file name, and JUnit reports leave out characters XML forbids.
+- An MCP tool that hits a bug returns an error for that call instead of
+  ending the server, and `npm://é` and other names starting with a
+  multibyte character are refused instead of crashing.
+- The license cache is saved every 200 lookups. FTP downloads stop after 10
+  minutes, and a reply line that's too long or late drops the session
+  instead of leaving it out of step.
 - The GitHub Action installs the exfil release it came from, not the latest
   one, so a workflow on `@v0` won't get a 1.x binary when 1.0 comes out.
 - Lockfiles that ship inside installed packages (`node_modules/psl/yarn.lock`,
@@ -77,6 +104,14 @@ and this project adheres to
 
 ### Security
 
+- Scanning a git repository no longer runs programs its config names, such
+  as a `gpg.program` with `log.showSignature`. Every repository is read from
+  a fresh clone, which has a config of its own.
+- A nested archive past the depth limit is no longer decompressed and thrown
+  away, which a crafted archive could use to burn CPU. A SQLite value can't
+  exceed the per-table limit (a generated column could build a gigabyte from
+  a tiny file), and a compressed local image archive is held to the image
+  size limit.
 - `.exfilignore` and `.exfil-baseline.json` are only read up to where the
   scan started (or the repository root), so a file someone else left in a
   parent directory like `/tmp` can't hide your findings.

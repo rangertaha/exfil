@@ -114,10 +114,13 @@ impl PackageRef {
                 Some((n, v)) => (n, Some(v)),
                 None => (rest, None),
             },
-            _ => match rest[1.min(rest.len())..].rfind('@') {
-                Some(i) => (&rest[..i + 1], Some(&rest[i + 2..])),
-                None => (rest, None),
-            },
+            _ => {
+                let first = rest.chars().next().map_or(0, char::len_utf8);
+                match rest[first..].rfind('@') {
+                    Some(i) => (&rest[..first + i], Some(&rest[first + i + 1..])),
+                    None => (rest, None),
+                }
+            }
         };
         let ok = |c: char| c.is_ascii_alphanumeric() || "-_.@/:~".contains(c);
         let bad = name.is_empty()
@@ -276,6 +279,10 @@ impl PackageFs {
 impl RemoteFs for PackageFs {
     fn host(&self) -> &str {
         &self.root
+    }
+
+    fn listed_under(&self) -> Option<String> {
+        Some(self.root.clone())
     }
 
     async fn list(&self, _root: &str) -> Result<Vec<String>> {
@@ -743,6 +750,13 @@ mod tests {
         assert!(PackageRef::parse("pypi://a/b").unwrap().is_err());
         assert!(PackageRef::parse("npm://x@1.0;rm").unwrap().is_err());
         assert!(PackageRef::parse("./dir").is_none());
+    }
+
+    #[test]
+    fn a_name_starting_with_a_multibyte_character_is_refused_not_a_panic() {
+        for spec in ["npm://é", "crates://日本@1", "gem://ü@1.0"] {
+            assert!(PackageRef::parse(spec).unwrap().is_err(), "{spec}");
+        }
     }
 
     #[test]

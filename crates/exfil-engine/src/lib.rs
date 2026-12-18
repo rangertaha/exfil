@@ -487,7 +487,8 @@ async fn stat_index(store: &Store, plan: &ScanPlan) -> (std::sync::Arc<ScanIndex
 }
 
 /// Drop what earlier scans stored for files under `root` that are no longer
-/// on disk, so a deleted file's findings stop counting.
+/// files on disk, so a deleted file's findings stop counting. One that became
+/// a directory or a symlink (which the walk doesn't follow) is gone too.
 async fn drop_vanished(store: &Store, root: &Path, host: &str) -> Result<()> {
     let Ok(root) = std::fs::canonicalize(root) else {
         return Ok(());
@@ -495,7 +496,8 @@ async fn drop_vanished(store: &Store, root: &Path, host: &str) -> Result<()> {
     let mut stale = Vec::new();
     for abs in store.top_level_paths(host).await? {
         let path = Path::new(&abs);
-        if path.starts_with(&root) && std::fs::symlink_metadata(path).is_err() {
+        let still_a_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+        if path.starts_with(&root) && !still_a_file {
             stale.extend(store.files_at(&abs, host, "").await?);
         }
     }
@@ -934,6 +936,15 @@ pub trait RemoteFs: Send + Sync {
         true
     }
 
+    /// The path prefix [`list`](Self::list) listed everything under, so a
+    /// file there that an earlier scan stored and this one didn't list is
+    /// gone. None by default: a crawl or a capped listing sees only part of
+    /// its source, and an image or a process shares its host with others, so
+    /// their earlier findings mustn't be dropped.
+    fn listed_under(&self) -> Option<String> {
+        None
+    }
+
     /// Findings the source itself has for `path`, appended after the
     /// pipeline's (e.g. an image's OS package matches, which need the
     /// image's distribution).
@@ -990,6 +1001,8 @@ pub async fn scan_remote(
         .unwrap_or(0);
 
     let paths = fs.list(root).await.context("list remote files")?;
+    let listed: std::collections::HashSet<String> =
+        paths.iter().map(|p| format!("{host}:{p}")).collect();
     if let Some(ev) = &events {
         let _ = ev.send(ScanEvent::Total(paths.len() as u64));
     }
@@ -1041,7 +1054,9 @@ pub async fn scan_remote(
             indicators: processed.indicators,
             packages: processed.packages,
             contained_in: None,
-            replaces_path: false,
+            // `host:path` names one place, so new content there replaces
+            // what an earlier scan stored.
+            replaces_path: true,
         });
         let _ = expand_all(&hash, processed.expanded, &host, pipeline, &mut results);
 
@@ -1073,6 +1088,18 @@ pub async fn scan_remote(
         }
     }
     flush(&persist, &mut summary).await?;
+    // What an earlier scan of this source stored and this one didn't list is
+    // gone from it, when the listing is known to be whole.
+    if let Some(under) = fs.listed_under() {
+        let under = format!("{host}:{under}");
+        let mut stale = Vec::new();
+        for abs in store.top_level_paths(&host).await? {
+            if abs.starts_with(&under) && !listed.contains(&abs) {
+                stale.extend(store.files_at(&abs, &host, "").await?);
+            }
+        }
+        store.drop_files(&stale).await?;
+    }
 
     let run = plan::generated_run_name(started_at);
     summary.run = Some(run.clone());
@@ -1236,15 +1263,24 @@ struct Processed {
 /// extension, so a text file named `notes.db` expands to nothing and is then
 /// scanned as text.
 fn run_pipeline(path: &Path, content: Vec<u8>, pipeline: &Pipeline) -> Processed {
+    run_pipeline_with(path, content, pipeline, true)
+}
+
+/// [`run_pipeline`], with container expansion off when `expand` is false.
+fn run_pipeline_with(
+    path: &Path,
+    content: Vec<u8>,
+    pipeline: &Pipeline,
+    expand: bool,
+) -> Processed {
     // Binary files get a record either way; only binary-safe tasks run on the
     // content.
     let head = &content[..content.len().min(BINARY_SNIFF_LEN)];
-    let is_binary = head.contains(&0);
-    let result = if is_binary {
-        pipeline.run_file_binary_only(path, content)
-    } else {
-        pipeline.run_file(path, content)
+    let opts = exfil_task::RunOpts {
+        binary_only: head.contains(&0),
+        no_expand: !expand,
     };
+    let result = pipeline.run_with(path, content, opts);
     match result {
         // A task that failed is reported, but what the others found is kept.
         Ok(out) => Processed {
@@ -1314,12 +1350,13 @@ fn expand_into(
         let hash = record_id(&blake3::hash(&vf.content).to_hex(), &vf.path);
         let size = vf.content.len() as u64;
         let vpath = PathBuf::from(&vf.path);
-        let processed = run_pipeline(&vpath, vf.content, pipeline);
-        // Past the depth cap, what this file holds is not expanded. Say so
-        // on this file, rather than drop its contents unnoticed.
-        let too_deep = depth >= MAX_EXPAND_DEPTH && !processed.expanded.is_empty();
+        // At the depth cap a container isn't expanded at all, and the
+        // pipeline marks it incomplete, so what it holds isn't dropped
+        // unnoticed.
+        let too_deep = depth >= MAX_EXPAND_DEPTH;
+        let processed = run_pipeline_with(&vpath, vf.content, pipeline, !too_deep);
         out.push(FileResult {
-            examined: examined_state(false, processed.failed, processed.incomplete || too_deep),
+            examined: examined_state(false, processed.failed, processed.incomplete),
             meta: FileMeta {
                 path: vf.path.clone(),
                 abs: vf.path,
@@ -3074,6 +3111,71 @@ rule Detect_Evil {
             .unwrap();
         assert_eq!(n, 1, "expanded table linked to its database");
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A source whose listing is whole, so a rescan can drop what's gone.
+    struct WholeFs(MemoryFs);
+
+    #[async_trait::async_trait]
+    impl RemoteFs for WholeFs {
+        fn host(&self) -> &str {
+            self.0.host()
+        }
+        async fn list(&self, root: &str) -> Result<Vec<String>> {
+            self.0.list(root).await
+        }
+        async fn read(&self, path: &str) -> Result<Vec<u8>> {
+            self.0.read(path).await
+        }
+        fn listed_under(&self) -> Option<String> {
+            Some(String::new())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_remote_rescan_replaces_changed_files_and_drops_gone_ones() {
+        let base = std::env::temp_dir().join(format!("exfil-remote-rescan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let store = Store::open_findings(&base).await.unwrap();
+        let pipeline = default_pipeline().unwrap();
+        let key = |k: &str| format!("AWS_ACCESS_KEY_ID=AKIA{k}\n").into_bytes();
+        let source = |files: Vec<(&str, Vec<u8>)>| MemoryFs {
+            host: "s3://b".into(),
+            files: files.into_iter().map(|(p, b)| (p.to_string(), b)).collect(),
+        };
+        let keys = || async {
+            let mut k: Vec<String> = store
+                .search_findings("rule=aws-access-key-id")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|m| m.path)
+                .collect();
+            k.sort();
+            k
+        };
+        let both = vec![
+            ("s3://b!a.env", key("0123456789ABCDEF")),
+            ("s3://b!b.env", key("1123456789ABCDEF")),
+        ];
+        scan_remote(&WholeFs(source(both)), "", &pipeline, &store, None)
+            .await
+            .unwrap();
+        assert_eq!(keys().await, ["s3://b!a.env", "s3://b!b.env"]);
+        // A partial listing drops nothing.
+        let one = vec![("s3://b!a.env", key("0123456789ABCDEF"))];
+        scan_remote(&source(one), "", &pipeline, &store, None)
+            .await
+            .unwrap();
+        assert_eq!(keys().await, ["s3://b!a.env", "s3://b!b.env"]);
+        // A whole one drops b.env, and a.env's secret is gone from its new
+        // content.
+        let clean = vec![("s3://b!a.env", b"clean\n".to_vec())];
+        scan_remote(&WholeFs(source(clean)), "", &pipeline, &store, None)
+            .await
+            .unwrap();
+        assert!(keys().await.is_empty(), "{:?}", keys().await);
         let _ = std::fs::remove_dir_all(&base);
     }
 

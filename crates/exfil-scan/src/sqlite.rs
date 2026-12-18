@@ -142,6 +142,13 @@ fn expand_sqlite(container: &str, bytes: &[u8], limits: &Limits) -> Expanded {
     let Ok(conn) = Connection::open_with_flags(tmp.path(), OpenFlags::SQLITE_OPEN_READ_ONLY) else {
         return Expanded::unreadable();
     };
+    // One value can't exceed what a whole table may hold. A generated column
+    // can build a gigabyte of text from a tiny file, and SQLite refuses it
+    // before allocating, which leaves that table unread.
+    let _ = conn.set_limit(
+        rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
+        i32::try_from(limits.per_table).unwrap_or(i32::MAX),
+    );
 
     let Ok(tables) = list_tables(&conn) else {
         return Expanded::unreadable();
@@ -247,6 +254,22 @@ mod tests {
         };
         assert!(out.complete, "{path} should expand whole");
         out.files
+    }
+
+    #[test]
+    fn a_generated_column_can_t_blow_past_the_cap() {
+        let db = sqlite_of(&[
+            "CREATE TABLE t(a)",
+            "INSERT INTO t VALUES (1)",
+            "ALTER TABLE t ADD COLUMN b TEXT GENERATED ALWAYS AS (printf('%.*c', 100000000, 'x')) VIRTUAL",
+        ]);
+        let exp = SqliteExpander::default();
+        let Artifact::Files(out) = exp.run(Path::new("app.db"), &Artifact::Bytes(db)).unwrap()
+        else {
+            panic!("expander must produce Files");
+        };
+        assert!(!out.complete, "the table was left unread");
+        assert!(out.files.iter().all(|f| f.content.len() < 1 << 20));
     }
 
     #[test]

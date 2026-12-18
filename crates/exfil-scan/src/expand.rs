@@ -200,7 +200,10 @@ fn expand_tar(container: &str, bytes: &[u8], limits: &Limits) -> Expanded {
             out.left_out();
             break;
         };
-        if !entry.header().entry_type().is_file() {
+        // Contiguous and sparse entries are files too: tar extracts both as
+        // regular files, and the entry reader fills a sparse one's holes.
+        let kind = entry.header().entry_type();
+        if !(kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse()) {
             continue;
         }
         if out.is_full() {
@@ -483,6 +486,22 @@ mod tests {
             builder.append_data(&mut header, name, *data).unwrap();
         }
         builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn a_contiguous_tar_entry_is_read_like_a_file() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Continuous);
+        header.set_size(8);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "secret.env", &b"secret=1"[..])
+            .unwrap();
+        let files = run("bundle.tar", builder.into_inner().unwrap());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "bundle.tar!secret.env");
     }
 
     #[test]

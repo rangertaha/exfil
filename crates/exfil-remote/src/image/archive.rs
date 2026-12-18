@@ -18,7 +18,7 @@ const MAX_JSON_BYTES: u64 = 64 << 20;
 /// Read the image at `path` for `platform`, caching its layers under
 /// `cache_dir`. `max_bytes` bounds the layers once decompressed.
 pub fn load(path: &Path, platform: &Platform, cache_dir: &Path, max_bytes: u64) -> Result<Pulled> {
-    let source = Source::open(path, cache_dir)?;
+    let source = Source::open(path, cache_dir, max_bytes)?;
     std::fs::create_dir_all(cache_dir)
         .with_context(|| format!("create {}", cache_dir.display()))?;
     let (digest, config, layers) = if source.has("index.json") {
@@ -221,7 +221,7 @@ enum Source {
 }
 
 impl Source {
-    fn open(path: &Path, cache_dir: &Path) -> Result<Source> {
+    fn open(path: &Path, cache_dir: &Path, max_bytes: u64) -> Result<Source> {
         if path.is_dir() {
             return Ok(Source::Dir(path.to_path_buf()));
         }
@@ -238,7 +238,9 @@ impl Source {
                 .suffix(".tar")
                 .tempfile_in(cache_dir)?;
             let input = BufReader::new(std::fs::File::open(path)?);
-            decompress_from(input, tmp.path(), u64::MAX >> 1)?;
+            // A small .tar.gz can inflate without end, so it's held to the
+            // same limit as the layers in it.
+            decompress_from(input, tmp.path(), max_bytes)?;
             (tmp.path().to_path_buf(), Some(tmp))
         } else {
             (path.to_path_buf(), None)

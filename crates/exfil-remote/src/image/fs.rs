@@ -96,8 +96,19 @@ impl ImageFs {
                 continue;
             }
             let listed = format!("{root}!layer-{}!{path}", entry.layer + 1);
-            if files.contains_key(&listed) {
-                continue; // the same path replaced twice within one layer
+            // The same path written twice in one layer: the later copy is the
+            // one extraction leaves, so it's the one to read.
+            if let Some(seen) = files.get(&listed) {
+                if seen.entry.offset < entry.offset {
+                    files.insert(
+                        listed,
+                        Listed {
+                            entry: entry.clone(),
+                            deleted_in: Some(by),
+                        },
+                    );
+                }
+                continue;
             }
             order.push(listed.clone());
             files.insert(

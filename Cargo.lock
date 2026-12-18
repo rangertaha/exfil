@@ -1811,6 +1811,7 @@ dependencies = [
  "exfil-scan",
  "exfil-source",
  "exfil-store",
+ "futures",
  "jsonschema",
  "schemars",
  "serde",

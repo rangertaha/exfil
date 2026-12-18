@@ -81,29 +81,35 @@ pub struct GitFs {
 impl GitFs {
     /// Clone (or open) `repo` and list every blob reachable from any ref.
     pub fn open(repo: &Repo) -> Result<GitFs> {
-        let (dir, clone) = match repo {
+        // Every repository is read from a fresh clone, never in place. A
+        // repository's own config can name programs git runs while reading
+        // it (`gpg.program` with `log.showSignature`, and more), and a clone
+        // gets a config of its own.
+        let tmp = tempfile::Builder::new()
+            .prefix("exfil-git-")
+            .tempdir()
+            .context("create a temporary directory")?;
+        let mut clone = git(None);
+        match repo {
             Repo::Local(p) => {
                 anyhow::ensure!(p.exists(), "{} does not exist", p.display());
-                (p.clone(), None)
+                // A mirror, so remote-tracking branches and the stash come
+                // too. Local clones hardlink the objects, so it's quick.
+                clone.args(["clone", "--mirror", "--quiet", "--"]).arg(p);
             }
             Repo::Remote(url) => {
-                let tmp = tempfile::Builder::new()
-                    .prefix("exfil-git-")
-                    .tempdir()
-                    .context("create a temporary directory")?;
-                let status = git(None)
-                    // Bare, not `--mirror`: a mirror also takes the host's
-                    // own refs (GitHub's `refs/pull/*`, every pull request
-                    // ever opened), which aren't the repository's history.
-                    .args(["clone", "--bare", "--quiet", "--"])
-                    .arg(url)
-                    .arg(tmp.path())
-                    .status()
-                    .context("run git (is it installed?)")?;
-                anyhow::ensure!(status.success(), "git clone {url} failed");
-                (tmp.path().to_path_buf(), Some(tmp))
+                // Bare, not `--mirror`: a mirror also takes the host's own
+                // refs (GitHub's `refs/pull/*`, every pull request ever
+                // opened), which aren't the repository's history.
+                clone.args(["clone", "--bare", "--quiet", "--"]).arg(url);
             }
-        };
+        }
+        let status = clone
+            .arg(tmp.path())
+            .status()
+            .context("run git (is it installed?)")?;
+        anyhow::ensure!(status.success(), "git clone {} failed", repo.display());
+        let (dir, clone) = (tmp.path().to_path_buf(), Some(tmp));
         let head = output(&dir, &["rev-parse", "--verify", "--quiet", "HEAD"])
             .map(|s| s.trim().to_string())
             .ok()
@@ -238,6 +244,10 @@ impl RemoteFs for GitFs {
         &self.root
     }
 
+    fn listed_under(&self) -> Option<String> {
+        Some(self.root.clone())
+    }
+
     async fn list(&self, _root: &str) -> Result<Vec<String>> {
         Ok(self.order.clone())
     }
@@ -280,12 +290,15 @@ fn git(dir: Option<&Path>) -> Command {
     if let Some(d) = dir {
         c.arg("-C").arg(d);
     }
-    // Nothing in a scanned repository's config may run a program.
+    // Scanned repositories are cloned first, so their config is never read;
+    // these also keep the user's own config from running anything.
     c.args([
         "-c",
         "core.fsmonitor=false",
         "-c",
         "core.hooksPath=/dev/null",
+        "-c",
+        "log.showSignature=false",
     ]);
     c.env("GIT_TERMINAL_PROMPT", "0");
     c
@@ -412,6 +425,71 @@ mod tests {
         );
         assert!(Repo::parse("git+ext::sh -c x").unwrap().is_err());
         assert!(Repo::parse("./r").is_none());
+    }
+
+    /// A repository's config can name a program for git to run while it's
+    /// read. Scanning it mustn't run it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_repository_s_config_runs_nothing() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        if !has_git() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("repo");
+        std::fs::create_dir(&dir).unwrap();
+        let marker = t.path().join("ran");
+        let script = t.path().join("gpg.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "x\n").unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-q", "-m", "one"]);
+        // The same commit with a signature, which `log.showSignature` checks.
+        let body = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["cat-file", "commit", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout;
+        let body = String::from_utf8(body).unwrap().replacen(
+            "\n\n",
+            "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n -----END PGP SIGNATURE-----\n\n",
+            1,
+        );
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        let id = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+        run(&dir, &["update-ref", "refs/heads/main", id.trim()]);
+        run(&dir, &["config", "log.showSignature", "true"]);
+        run(&dir, &["config", "gpg.program", script.to_str().unwrap()]);
+
+        let fs = GitFs::open(&Repo::Local(dir.clone())).unwrap();
+        assert!(!fs.list("").await.unwrap().is_empty());
+        assert!(
+            !marker.exists(),
+            "scanning ran the repository's gpg.program"
+        );
     }
 
     /// A secret committed and then deleted is listed at the commit that

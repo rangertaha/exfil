@@ -241,7 +241,17 @@ async fn call_tool(ctx: &Ctx, params: Option<&Value>) -> Result<Value, RpcError>
         Ok(args) => args,
         Err(e) => return Ok(e.to_result()),
     };
-    Ok(match tools::dispatch(ctx, name, &args).await {
+    // A bug in one tool is that call's error, not the end of the server.
+    let call = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(tools::dispatch(
+        ctx, name, &args,
+    )));
+    let result = call.await.unwrap_or_else(|_| {
+        Err(error::ToolError::new(
+            error::ErrorKind::Failed,
+            format!("{name} hit an internal error; the server is still running"),
+        ))
+    });
+    Ok(match result {
         Ok(data) => json!({
             "content": [{ "type": "text", "text": data.to_string() }],
             "structuredContent": data,

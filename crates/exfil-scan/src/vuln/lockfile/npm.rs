@@ -66,7 +66,16 @@ fn walk_v1<'a>(
         let version = entry.get("version").and_then(|v| v.as_str()).unwrap_or("");
         path.push(name);
         let line = lines.get(&key_path(path)).copied().unwrap_or(1);
-        out.push(ECO, name, version, line);
+        // An alias (`"string-width-cjs": {"version": "npm:string-width@4.2.3"}`)
+        // installs the real package under another name; that's the one to check.
+        match version.strip_prefix("npm:") {
+            Some(spec) => {
+                let real = package_name(spec);
+                let at = spec.get(real.len() + 1..).unwrap_or("");
+                out.push(ECO, real, at, line);
+            }
+            None => out.push(ECO, name, version, line),
+        }
         if let Some(nested) = entry.get("dependencies") {
             path.push("dependencies");
             walk_v1(lines, nested, path, out);
@@ -207,6 +216,29 @@ pub(super) fn pnpm_lock(content: &str) -> Parsed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_v1_alias_is_checked_as_the_real_package() {
+        let p = package_lock(
+            r#"{"lockfileVersion":1,"dependencies":{
+              "string-width-cjs":{"version":"npm:string-width@4.2.3"},
+              "@my/alias":{"version":"npm:@scope/real@1.0.0"}}}"#,
+        )
+        .unwrap();
+        let mut got: Vec<(String, String)> = p
+            .packages
+            .iter()
+            .map(|p| (p.name.clone(), p.version.clone()))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                ("@scope/real".to_string(), "1.0.0".to_string()),
+                ("string-width".to_string(), "4.2.3".to_string())
+            ]
+        );
+    }
 
     #[test]
     fn local_and_git_packages_are_skipped_not_matched() {

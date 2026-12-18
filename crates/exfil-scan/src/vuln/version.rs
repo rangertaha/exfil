@@ -173,6 +173,9 @@ fn compare_apk(a: &str, b: &str) -> Ordering {
         Revision(Vec<u8>),
         PostSuffix(u8, Vec<u8>), // _cvs/_svn/_git/_hg/_p
         Letter(u8),
+        // A number after a dot that starts with zeros, which apk reads as a
+        // fraction: `05` is -1 (one zero) then 5, so `1.05` < `1.1`.
+        Zeros(usize),
         Num(Vec<u8>),
     }
     fn digits(s: &[u8], i: &mut usize) -> Vec<u8> {
@@ -188,11 +191,27 @@ fn compare_apk(a: &str, b: &str) -> Ordering {
         let s = v.as_bytes();
         let mut out = Vec::new();
         let mut i = 0;
+        let mut after_dot = false;
         while i < s.len() {
             let c = s[i];
             if c.is_ascii_digit() {
-                out.push(Tok::Num(digits(s, &mut i)));
-            } else if c == b'.' {
+                if after_dot && c == b'0' {
+                    let st = i;
+                    while i < s.len() && s[i] == b'0' {
+                        i += 1;
+                    }
+                    out.push(Tok::Zeros(i - st));
+                    if i < s.len() && s[i].is_ascii_digit() {
+                        out.push(Tok::Num(digits(s, &mut i)));
+                    }
+                } else {
+                    out.push(Tok::Num(digits(s, &mut i)));
+                }
+                after_dot = false;
+                continue;
+            }
+            after_dot = c == b'.';
+            if c == b'.' {
                 i += 1;
             } else if c.is_ascii_alphabetic() {
                 out.push(Tok::Letter(c));
@@ -228,6 +247,10 @@ fn compare_apk(a: &str, b: &str) -> Ordering {
     fn cmp_tok(a: &Tok, b: &Tok) -> Ordering {
         match (a, b) {
             (Tok::Num(x), Tok::Num(y)) | (Tok::Revision(x), Tok::Revision(y)) => cmp_digits(x, y),
+            // -x against -y: more zeros is the smaller number.
+            (Tok::Zeros(x), Tok::Zeros(y)) => y.cmp(x),
+            (Tok::Zeros(_), Tok::Num(_)) => Ordering::Less,
+            (Tok::Num(_), Tok::Zeros(_)) => Ordering::Greater,
             (Tok::PreSuffix(p, x), Tok::PreSuffix(q, y))
             | (Tok::PostSuffix(p, x), Tok::PostSuffix(q, y)) => {
                 p.cmp(q).then_with(|| cmp_digits(x, y))
@@ -972,6 +995,14 @@ mod tests {
         assert_eq!(c("1.2.3_p1-r0", "1.2.3-r0"), Some(Greater));
         assert_eq!(c("1.1.1w-r1", "1.1.1v-r0"), Some(Greater));
         assert_eq!(c("1.10-r0", "1.9-r0"), Some(Greater));
+        // A part after a dot that starts with zero is a fraction to apk.
+        assert_eq!(c("1.05-r0", "1.1-r0"), Some(Less));
+        assert_eq!(c("2.06", "2.1"), Some(Less));
+        assert_eq!(c("1.05", "1.06"), Some(Less));
+        assert_eq!(c("1.005", "1.05"), Some(Less));
+        assert_eq!(c("10.03.1", "10.02.0"), Some(Greater));
+        assert_eq!(c("9.1.0414-r0", "9.1.0413-r0"), Some(Greater));
+        assert_eq!(c("2.0.1", "2.1.0"), Some(Less));
     }
 
     #[test]

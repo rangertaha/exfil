@@ -28,6 +28,9 @@ pub struct Entry {
     pub size: u64,
     /// What the entry is.
     pub kind: EntryKind,
+    /// For a sparse file, where its header starts: its data has holes, so
+    /// it's read through the tar reader rather than as one run of bytes.
+    pub sparse: Option<u64>,
 }
 
 /// The kinds of entry a view keeps.
@@ -45,6 +48,9 @@ pub struct LayerIndex {
     entries: Vec<(String, Entry)>,
     whiteouts: Vec<String>,
     opaque: Vec<String>,
+    /// Directories this layer creates, which replace a file or symlink a
+    /// lower layer had at the same path.
+    dirs: Vec<String>,
 }
 
 impl LayerIndex {
@@ -86,6 +92,8 @@ impl LayerIndex {
                             offset: entry.raw_file_position(),
                             size: entry.size(),
                             kind: EntryKind::File,
+                            sparse: (header.entry_type() == tar::EntryType::GNUSparse)
+                                .then(|| entry.raw_header_position()),
                         },
                     ));
                 }
@@ -101,6 +109,7 @@ impl LayerIndex {
                             offset: 0,
                             size: 0,
                             kind: EntryKind::Symlink(target),
+                            sparse: None,
                         },
                     ));
                 }
@@ -112,7 +121,8 @@ impl LayerIndex {
                         hardlinks.push((path, target));
                     }
                 }
-                _ => {} // directories, devices, fifos
+                tar::EntryType::Directory => out.dirs.push(path),
+                _ => {} // devices, fifos
             }
         }
         // The last entry at each path, so a link resolves in one lookup
@@ -160,6 +170,11 @@ impl View {
             for gone in &layer.whiteouts {
                 view.remove_path(gone, by);
                 view.remove_prefixed(&format!("{gone}/"), by);
+            }
+            // `rm /cfg && mkdir /cfg`: the directory replaces the file, which
+            // is deleted in this layer, not still in the image.
+            for dir in &layer.dirs {
+                view.remove_path(dir, by);
             }
             // An entry replaces whatever lower layers had at its path: a file
             // over a directory takes the directory's contents with it, and a
@@ -308,6 +323,20 @@ pub fn read_entry(tars: &[PathBuf], e: &Entry, max: u64) -> Result<Vec<u8>> {
     }
     let tar = tars.get(e.layer).context("no such layer")?;
     let mut f = std::fs::File::open(tar).with_context(|| format!("open {}", tar.display()))?;
+    if let Some(header) = e.sparse {
+        f.seek(SeekFrom::Start(header)).context("seek in layer")?;
+        let mut archive = tar::Archive::new(f);
+        let entry = archive
+            .entries()?
+            .next()
+            .context("sparse file's header")??;
+        let mut buf = Vec::new();
+        entry
+            .take(max + 1)
+            .read_to_end(&mut buf)
+            .context("read sparse file from layer")?;
+        return Ok(buf);
+    }
     f.seek(SeekFrom::Start(e.offset)).context("seek in layer")?;
     let mut buf = vec![0; e.size as usize];
     f.read_exact(&mut buf).context("read file from layer")?;
@@ -457,6 +486,18 @@ mod tests {
         let took = t.elapsed();
         assert_eq!(v.final_files().count(), 2 * n);
         assert!(took.as_secs() < 3, "took {took:?}");
+    }
+
+    #[test]
+    fn a_directory_that_replaces_a_file_deletes_it() {
+        // `RUN rm /cfg && mkdir /cfg`, as overlay2 writes it.
+        let (v, _t, _d) = view(&[
+            &[File("cfg", b"secret=1")],
+            &[Dir("cfg/"), File("cfg/.wh..wh..opq", b"")],
+        ]);
+        assert!(!finals(&v).contains(&"/cfg"), "{:?}", finals(&v));
+        let earlier: Vec<_> = v.earlier_files().map(|(p, _, by)| (p, by)).collect();
+        assert_eq!(earlier, [("/cfg", 2)]);
     }
 
     #[test]
