@@ -15,6 +15,7 @@ use exfil_core::Severity;
 use serde::{Deserialize, Serialize};
 
 pub mod lockfile;
+pub mod open;
 pub mod os;
 pub mod range;
 pub mod scanner;
@@ -307,6 +308,12 @@ pub struct IndexMeta {
     pub downloaded_unix: u64,
     /// Number of advisories indexed.
     pub advisories: usize,
+}
+
+/// Where Red Hat's open CVEs live under the catalog: an index in the same
+/// format as OSV's, beside it.
+pub fn vex_dir(catalog: &Path) -> PathBuf {
+    catalog.join("vex")
 }
 
 /// Where an ecosystem's index lives under `dir`.

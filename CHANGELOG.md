@@ -10,6 +10,10 @@ and this project adheres to
 
 ### Added
 
+- RHEL, Rocky and Alma images show CVEs Red Hat hasn't fixed yet ("affected",
+  "fix deferred", "will not fix"), from Red Hat's VEX files. `exfil init`
+  installs them, `exfil dataset update redhat://vex` refreshes them, and
+  `--ignore-unfixed` hides them.
 - `exfil dataset update versions://nuget` looks up what nuget.org lists for
   `.csproj` floating versions (`1.0.*`) and ranges (`(1.0,2.0)`) that scans
   couldn't check, and later scans resolve them the way a restore would,

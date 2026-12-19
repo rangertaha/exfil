@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use exfil_source::{exploit, mitre, osv, published};
+use exfil_source::{exploit, mitre, osv, published, redhat};
 use exfil_store::Store;
 
 /// Where a dataset comes from.
@@ -51,7 +51,7 @@ impl Outcome {
 /// Whether `reference` names one of the datasets this module updates (rather
 /// than a rule source or the browser).
 pub fn is_builtin_dataset(reference: &str) -> bool {
-    ["osv://", "mitre://", "cisa://", "first://"]
+    ["osv://", "mitre://", "cisa://", "first://", "redhat://"]
         .iter()
         .any(|scheme| reference.starts_with(scheme))
 }
@@ -67,6 +67,8 @@ pub enum Dataset {
     Kev,
     /// FIRST's exploit prediction scores.
     Epss,
+    /// Red Hat's open CVEs, from its VEX files.
+    RedHatVex,
 }
 
 impl Dataset {
@@ -83,6 +85,10 @@ impl Dataset {
             "mitre://cwe" => Dataset::Cwe,
             "cisa://kev" => Dataset::Kev,
             "first://epss" => Dataset::Epss,
+            "redhat://vex" => Dataset::RedHatVex,
+            _ if reference.starts_with("redhat://") => {
+                anyhow::bail!("unknown Red Hat dataset {reference:?} (known: redhat://vex)")
+            }
             _ if reference.starts_with("mitre://") => {
                 anyhow::bail!("unknown MITRE catalog {reference:?} (known: mitre://cwe)")
             }
@@ -103,6 +109,7 @@ impl Dataset {
             Dataset::Cwe => "mitre://cwe".into(),
             Dataset::Kev => "cisa://kev".into(),
             Dataset::Epss => "first://epss".into(),
+            Dataset::RedHatVex => "redhat://vex".into(),
         }
     }
 
@@ -113,6 +120,7 @@ impl Dataset {
             Dataset::Cwe => "cwe".into(),
             Dataset::Kev => "kev".into(),
             Dataset::Epss => "epss".into(),
+            Dataset::RedHatVex => "vex/red-hat".into(),
         }
     }
 }
@@ -128,6 +136,8 @@ pub struct SourceUrls {
     pub kev: String,
     /// FIRST's EPSS CSV.
     pub epss: String,
+    /// Red Hat's VEX directory.
+    pub redhat_vex: String,
 }
 
 impl Default for SourceUrls {
@@ -137,6 +147,7 @@ impl Default for SourceUrls {
             cwe: mitre::CWE_URL.to_string(),
             kev: exploit::KEV_URL.to_string(),
             epss: exploit::EPSS_URL.to_string(),
+            redhat_vex: redhat::VEX_BASE.to_string(),
         }
     }
 }
@@ -266,7 +277,12 @@ pub async fn init(opts: InitOpts, catalog: &Store, config: Option<&Path>) -> Res
     if opts.ubuntu {
         sets.extend(Dataset::resolve("osv://ubuntu")?);
     }
-    sets.extend([Dataset::Cwe, Dataset::Kev, Dataset::Epss]);
+    sets.extend([
+        Dataset::Cwe,
+        Dataset::Kev,
+        Dataset::Epss,
+        Dataset::RedHatVex,
+    ]);
     let (mut out, manifest) = from_published(&sets, catalog, &env).await;
     if let Some(m) = manifest {
         let day = m.built.get(..10).unwrap_or(&m.built);
@@ -416,6 +432,22 @@ pub async fn publish(
             ],
         ));
     }
+    let vex = exfil_scan::vuln::vex_dir(catalog_dir);
+    let meta = read_meta(&vex, Ecosystem::RedHat).with_context(|| {
+        format!(
+            "no Red Hat VEX data in {}: build it first (exfil dataset update --from-source redhat://vex)",
+            vex.display()
+        )
+    })?;
+    let stem = Ecosystem::RedHat.file_stem();
+    sets.push((
+        format!("vex/{stem}"),
+        meta.advisories,
+        vec![
+            ("data", vex.join(format!("{stem}.json.gz"))),
+            ("meta", vex.join(format!("{stem}.meta.json"))),
+        ],
+    ));
     for (name, meta, reference) in [
         ("kev", read_kev_meta(&threat), "cisa://kev"),
         ("epss", read_epss_meta(&threat), "first://epss"),
@@ -522,6 +554,15 @@ async fn from_source(
                 meta.version, meta.records
             ))
         }
+        Dataset::RedHatVex => {
+            eprintln!("downloading Red Hat VEX from {}\u{2026}", urls.redhat_vex);
+            let dir = exfil_scan::vuln::vex_dir(catalog_dir);
+            let meta = redhat::update_from(&urls.redhat_vex, &dir).await?;
+            Ok(format!(
+                "updated Red Hat VEX ({} open CVE entries)",
+                meta.advisories
+            ))
+        }
         Dataset::Osv(eco) => {
             eprintln!("downloading OSV {} advisories\u{2026}", eco.osv_name());
             let meta = osv::update_from(&urls.osv_base, eco, &catalog_dir.join("osv")).await?;
@@ -562,7 +603,13 @@ mod tests {
     async fn unknown_references_are_errors() {
         let dir = tempfile::tempdir().unwrap();
         let store = catalog_store(dir.path()).await;
-        for r in ["cisa://nope", "first://nope", "osv://nope", "mitre://capec"] {
+        for r in [
+            "cisa://nope",
+            "first://nope",
+            "osv://nope",
+            "mitre://capec",
+            "redhat://oval",
+        ] {
             let env = Env::local(dir.path(), SourceUrls::default());
             let got = update_with(r, Origin::Source, &store, &env).await;
             assert!(got.is_err(), "{r} should be an error");

@@ -255,6 +255,10 @@ pub fn destination(catalog: &Path, name: &str, role: &str) -> Option<PathBuf> {
                 .join(format!("{}.{ext}", eco.file_stem())),
         );
     }
+    if name == "vex/red-hat" {
+        let stem = Ecosystem::RedHat.file_stem();
+        return Some(exfil_scan::vuln::vex_dir(catalog).join(format!("{stem}.{ext}")));
+    }
     match (name, role) {
         ("kev" | "epss", _) => Some(catalog.join("threat").join(format!("{name}.{ext}"))),
         ("cwe", "data") => Some(catalog.join("published").join("cwe.json.gz")),

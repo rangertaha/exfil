@@ -1555,6 +1555,24 @@ fn publish_fixture(j: &Journey) -> (PathBuf, String) {
         );
     }
     add("cwe".into(), vec![("data", src.join("cwe/cwe.json.gz"))]);
+    let vex = src.join("vex");
+    exfil_scan::vuln::open::write_open(
+        &vex,
+        &exfil_scan::vuln::open::OpenIndex::new(Ecosystem::RedHat),
+        &IndexMeta {
+            ecosystem: "Red Hat".into(),
+            downloaded_unix: 1,
+            advisories: 1,
+        },
+    )
+    .unwrap();
+    add(
+        "vex/red-hat".into(),
+        vec![
+            ("data", vex.join("red-hat.json.gz")),
+            ("meta", vex.join("red-hat.meta.json")),
+        ],
+    );
 
     let manifest = Manifest {
         format: FORMAT,

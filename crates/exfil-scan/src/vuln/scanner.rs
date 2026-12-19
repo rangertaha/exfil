@@ -57,6 +57,10 @@ pub struct VulnScanner {
     threat: OnceLock<ThreatIntel>,
     /// Versions registries list, for requirements a lockfile doesn't pin.
     versions: Arc<crate::versions::Cache>,
+    /// Where Red Hat's open CVEs live (`vex/` beside the OSV index).
+    vex_dir: PathBuf,
+    /// Red Hat's open CVEs, loaded on the first RHEL-family image.
+    open: OnceLock<Option<Arc<super::open::OpenIndex>>>,
 }
 
 impl VulnScanner {
@@ -70,7 +74,13 @@ impl VulnScanner {
             .parent()
             .map(crate::versions::Cache::load)
             .unwrap_or_default();
+        let vex_dir = match index_dir.parent() {
+            Some(catalog) => super::vex_dir(catalog),
+            None => index_dir.join("vex"),
+        };
         Self {
+            vex_dir,
+            open: OnceLock::new(),
             versions: Arc::new(versions),
             dir: index_dir,
             loaded: Default::default(),
@@ -330,6 +340,27 @@ impl VulnScanner {
         })
     }
 
+    /// Red Hat's open CVEs, for the RHEL family. Rocky and Alma rebuild RHEL's
+    /// sources, so what Red Hat hasn't fixed they haven't either, unless their
+    /// own OSV data says otherwise. Missing or unreadable data just means
+    /// fewer findings: it only adds what OSV can't carry.
+    fn open_cves(&self, eco: Ecosystem) -> Option<Arc<super::open::OpenIndex>> {
+        if !matches!(
+            eco,
+            Ecosystem::RedHat | Ecosystem::RockyLinux | Ecosystem::AlmaLinux
+        ) {
+            return None;
+        }
+        self.open
+            .get_or_init(|| {
+                super::open::read_open(&self.vex_dir, Ecosystem::RedHat)
+                    .ok()
+                    .flatten()
+                    .map(Arc::new)
+            })
+            .clone()
+    }
+
     /// The Info finding for a lockfile that could not be checked.
     fn missing(path: &Path, eco: Ecosystem, why: String) -> Match {
         Match {
@@ -548,6 +579,7 @@ impl VulnScanner {
             eco,
             Ecosystem::Debian | Ecosystem::Ubuntu | Ecosystem::Alpine
         );
+        let open = self.open_cves(eco);
         let mut out = Vec::new();
         for pkg in packages {
             let (names, version) = if by_source {
@@ -557,13 +589,35 @@ impl VulnScanner {
             } else {
                 (vec![&pkg.name, &pkg.source], &pkg.version)
             };
+            let extra: Vec<Advisory> = match &open {
+                Some(open) => names
+                    .iter()
+                    .flat_map(|n| open.advisories(&os_key(&release.release, n)))
+                    .collect(),
+                None => Vec::new(),
+            };
             let mut seen = std::collections::HashSet::new();
-            let advisories: Vec<&Advisory> = names
+            let mut advisories: Vec<&Advisory> = names
                 .iter()
                 .filter_map(|n| index.by_package.get(&os_key(&release.release, n)))
                 .flatten()
                 .filter(|a| seen.insert(a.id.as_str()))
                 .collect();
+            if !extra.is_empty() {
+                // A CVE the distribution's own data has for this package has a
+                // fix there, so Red Hat's "no fix" entry for it is out of date.
+                let known: std::collections::HashSet<&str> = advisories
+                    .iter()
+                    .flat_map(|a| std::iter::once(&a.id).chain(&a.aliases))
+                    .map(String::as_str)
+                    .collect();
+                let open: Vec<&Advisory> = extra
+                    .iter()
+                    .filter(|a| !known.contains(a.id.as_str()))
+                    .filter(|a| seen.insert(a.id.as_str()))
+                    .collect();
+                advisories.extend(open);
+            }
             if advisories.is_empty() {
                 continue;
             }
@@ -603,7 +657,13 @@ impl VulnScanner {
     }
 
     fn os_finding(&self, path: &Path, eco: Ecosystem, pkg: &OsPackage, g: &Group<'_>) -> Match {
-        let link = format!("https://osv.dev/vulnerability/{}", g.advisories[0].id);
+        // Red Hat's open CVEs are filed under the bare CVE id; OSV's never are.
+        let id = &g.advisories[0].id;
+        let link = if id.starts_with("CVE-") {
+            format!("https://access.redhat.com/security/cve/{id}")
+        } else {
+            format!("https://osv.dev/vulnerability/{id}")
+        };
         let remedy = match &g.fix {
             Some(v) => format!(
                 "fix: upgrade to {v} ({})",
@@ -1316,6 +1376,86 @@ mod tests {
             "{}",
             m[0].snippet
         );
+    }
+
+    #[test]
+    fn red_hat_open_cves_are_reported_unless_osv_has_a_fix() {
+        let catalog = tempfile::tempdir().unwrap();
+        let osv = catalog.path().join("osv");
+        // Alma's own data fixed CVE-2024-0002 for openssl; Red Hat's VEX
+        // still says no fix for it and for CVE-2024-0001.
+        os_index(
+            &osv,
+            Ecosystem::AlmaLinux,
+            vec![(
+                "9|openssl",
+                vec![os_adv(
+                    "ALSA-2024:1",
+                    "CVE-2024-0002",
+                    Some("1:3.0.7-30.el9"),
+                    None,
+                    None,
+                )],
+            )],
+        );
+        use super::super::open::{write_open, OpenCve, OpenEntry, OpenIndex, State};
+        let mut open = OpenIndex::new(Ecosystem::RedHat);
+        for cve in ["CVE-2024-0001", "CVE-2024-0002"] {
+            open.cves.insert(
+                cve.into(),
+                OpenCve {
+                    title: "openssl: flaw".into(),
+                    severity: Some(Severity::High),
+                    ..Default::default()
+                },
+            );
+            open.by_package
+                .entry("9|openssl".into())
+                .or_default()
+                .push(OpenEntry {
+                    cve: cve.into(),
+                    state: State::WillNotFix,
+                    severity: None,
+                });
+        }
+        let meta = IndexMeta {
+            ecosystem: "Red Hat".into(),
+            downloaded_unix: 1,
+            advisories: 2,
+        };
+        write_open(&super::super::vex_dir(catalog.path()), &open, &meta).unwrap();
+        let rel = OsRelease {
+            eco: Ecosystem::AlmaLinux,
+            release: "9".into(),
+            pretty: String::new(),
+        };
+        let pkgs = vec![OsPackage {
+            name: "openssl-libs".into(),
+            version: "1:3.0.7-31.el9".into(),
+            source: "openssl".into(),
+            source_version: "1:3.0.7-31.el9".into(),
+            line: 0,
+            license: None,
+        }];
+        let s = VulnScanner::new(osv.clone());
+        let m = s.match_os(DB, &rel, &pkgs);
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m[0].cve.as_deref(), Some("CVE-2024-0001"));
+        assert_eq!(m[0].severity, Some(Severity::High));
+        let text = m[0].snippet.to_string();
+        assert!(text.contains("Will not fix"), "{text}");
+        assert!(text.contains("no fix released yet"), "{text}");
+        assert!(
+            text.contains("https://access.redhat.com/security/cve/CVE-2024-0001"),
+            "{text}"
+        );
+
+        let s = VulnScanner::new(osv).with_ignore_unfixed(true);
+        assert!(s.match_os(DB, &rel, &pkgs).is_empty());
+
+        // Other distributions never read it.
+        let deb = VulnScanner::new(catalog.path().join("osv"));
+        assert!(deb.open_cves(Ecosystem::Debian).is_none());
     }
 
     #[test]

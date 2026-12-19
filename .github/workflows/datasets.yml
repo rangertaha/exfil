@@ -52,7 +52,7 @@ jobs:
 
       - name: Build the datasets from their sources
         run: |
-          for ref in osv://all osv://ubuntu mitre://cwe cisa://kev first://epss; do
+          for ref in osv://all osv://ubuntu mitre://cwe cisa://kev first://epss redhat://vex; do
             ./target/release/exfil dataset update --from-source "$ref"
           done
 

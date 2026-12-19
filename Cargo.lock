@@ -1942,6 +1942,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "roxmltree",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2 0.11.3",

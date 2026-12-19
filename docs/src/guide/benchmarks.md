@@ -81,8 +81,7 @@ CVE), so expect that column to differ more.
   gap in the node image.
 - **Unfixed Debian CVEs.** Trivy and Grype read Debian's security tracker,
   which lists CVEs with no fix yet. exfil's data comes from OSV, which doesn't
-  ([#43](https://github.com/rangertaha/exfil/issues/43),
-  [#42](https://github.com/rangertaha/exfil/issues/42) for Red Hat). Most of
+  ([#43](https://github.com/rangertaha/exfil/issues/43)). Most of
   the python image's gap is those.
 - **Advisories OSV doesn't have.** Trivy also flags `utile` in NodeGoat, from
   the old Node Security Working Group database (`NSWG-ECO-445`), which isn't

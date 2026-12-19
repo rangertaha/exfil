@@ -21,6 +21,7 @@ roxmltree = "0.21"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = "1"
 tar = "0.4"
+ruzstd = "0.9"
 tempfile = "3"
 ed25519-dalek = "3"
 getrandom = "0.4"
