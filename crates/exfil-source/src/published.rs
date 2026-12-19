@@ -255,9 +255,14 @@ pub fn destination(catalog: &Path, name: &str, role: &str) -> Option<PathBuf> {
                 .join(format!("{}.{ext}", eco.file_stem())),
         );
     }
-    if name == "vex/red-hat" {
-        let stem = Ecosystem::RedHat.file_stem();
-        return Some(exfil_scan::vuln::vex_dir(catalog).join(format!("{stem}.{ext}")));
+    if let Some(stem) = name.strip_prefix("tracker/") {
+        let eco = exfil_scan::vuln::tracker::SOURCES
+            .into_iter()
+            .find(|e| e.file_stem() == stem)?;
+        return Some(
+            exfil_scan::vuln::tracker::tracker_dir(catalog)
+                .join(format!("{}.{ext}", eco.file_stem())),
+        );
     }
     match (name, role) {
         ("kev" | "epss", _) => Some(catalog.join("threat").join(format!("{name}.{ext}"))),

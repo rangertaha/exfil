@@ -5,7 +5,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use exfil_source::{exploit, mitre, osv, published, redhat};
+use exfil_scan::vuln::tracker;
+use exfil_source::{debian, exploit, mitre, osv, published, redhat};
 use exfil_store::Store;
 
 /// Where a dataset comes from.
@@ -51,9 +52,16 @@ impl Outcome {
 /// Whether `reference` names one of the datasets this module updates (rather
 /// than a rule source or the browser).
 pub fn is_builtin_dataset(reference: &str) -> bool {
-    ["osv://", "mitre://", "cisa://", "first://", "redhat://"]
-        .iter()
-        .any(|scheme| reference.starts_with(scheme))
+    [
+        "osv://",
+        "mitre://",
+        "cisa://",
+        "first://",
+        "redhat://",
+        "debian://",
+    ]
+    .iter()
+    .any(|scheme| reference.starts_with(scheme))
 }
 
 /// One dataset exfil builds or installs itself.
@@ -67,8 +75,8 @@ pub enum Dataset {
     Kev,
     /// FIRST's exploit prediction scores.
     Epss,
-    /// Red Hat's open CVEs, from its VEX files.
-    RedHatVex,
+    /// A distribution's own tracker data: Red Hat's VEX, Debian's tracker.
+    Tracker(exfil_scan::vuln::Ecosystem),
 }
 
 impl Dataset {
@@ -85,9 +93,13 @@ impl Dataset {
             "mitre://cwe" => Dataset::Cwe,
             "cisa://kev" => Dataset::Kev,
             "first://epss" => Dataset::Epss,
-            "redhat://vex" => Dataset::RedHatVex,
+            "redhat://vex" => Dataset::Tracker(exfil_scan::vuln::Ecosystem::RedHat),
+            "debian://tracker" => Dataset::Tracker(exfil_scan::vuln::Ecosystem::Debian),
             _ if reference.starts_with("redhat://") => {
                 anyhow::bail!("unknown Red Hat dataset {reference:?} (known: redhat://vex)")
+            }
+            _ if reference.starts_with("debian://") => {
+                anyhow::bail!("unknown Debian dataset {reference:?} (known: debian://tracker)")
             }
             _ if reference.starts_with("mitre://") => {
                 anyhow::bail!("unknown MITRE catalog {reference:?} (known: mitre://cwe)")
@@ -109,7 +121,7 @@ impl Dataset {
             Dataset::Cwe => "mitre://cwe".into(),
             Dataset::Kev => "cisa://kev".into(),
             Dataset::Epss => "first://epss".into(),
-            Dataset::RedHatVex => "redhat://vex".into(),
+            Dataset::Tracker(eco) => tracker::reference(eco).unwrap_or_default().into(),
         }
     }
 
@@ -120,7 +132,7 @@ impl Dataset {
             Dataset::Cwe => "cwe".into(),
             Dataset::Kev => "kev".into(),
             Dataset::Epss => "epss".into(),
-            Dataset::RedHatVex => "vex/red-hat".into(),
+            Dataset::Tracker(eco) => format!("tracker/{}", eco.file_stem()),
         }
     }
 }
@@ -138,6 +150,8 @@ pub struct SourceUrls {
     pub epss: String,
     /// Red Hat's VEX directory.
     pub redhat_vex: String,
+    /// Debian's security tracker JSON.
+    pub debian_tracker: String,
 }
 
 impl Default for SourceUrls {
@@ -148,6 +162,7 @@ impl Default for SourceUrls {
             kev: exploit::KEV_URL.to_string(),
             epss: exploit::EPSS_URL.to_string(),
             redhat_vex: redhat::VEX_BASE.to_string(),
+            debian_tracker: debian::TRACKER_URL.to_string(),
         }
     }
 }
@@ -277,12 +292,8 @@ pub async fn init(opts: InitOpts, catalog: &Store, config: Option<&Path>) -> Res
     if opts.ubuntu {
         sets.extend(Dataset::resolve("osv://ubuntu")?);
     }
-    sets.extend([
-        Dataset::Cwe,
-        Dataset::Kev,
-        Dataset::Epss,
-        Dataset::RedHatVex,
-    ]);
+    sets.extend([Dataset::Cwe, Dataset::Kev, Dataset::Epss]);
+    sets.extend(tracker::SOURCES.map(Dataset::Tracker));
     let (mut out, manifest) = from_published(&sets, catalog, &env).await;
     if let Some(m) = manifest {
         let day = m.built.get(..10).unwrap_or(&m.built);
@@ -432,22 +443,26 @@ pub async fn publish(
             ],
         ));
     }
-    let vex = exfil_scan::vuln::vex_dir(catalog_dir);
-    let meta = read_meta(&vex, Ecosystem::RedHat).with_context(|| {
-        format!(
-            "no Red Hat VEX data in {}: build it first (exfil dataset update --from-source redhat://vex)",
-            vex.display()
-        )
-    })?;
-    let stem = Ecosystem::RedHat.file_stem();
-    sets.push((
-        format!("vex/{stem}"),
-        meta.advisories,
-        vec![
-            ("data", vex.join(format!("{stem}.json.gz"))),
-            ("meta", vex.join(format!("{stem}.meta.json"))),
-        ],
-    ));
+    let trackers = tracker::tracker_dir(catalog_dir);
+    for eco in tracker::SOURCES {
+        let stem = eco.file_stem();
+        let meta = read_meta(&trackers, eco).with_context(|| {
+            format!(
+                "no {} tracker data in {}: build it first (exfil dataset update --from-source {})",
+                eco.osv_name(),
+                trackers.display(),
+                tracker::reference(eco).unwrap_or_default()
+            )
+        })?;
+        sets.push((
+            format!("tracker/{stem}"),
+            meta.advisories,
+            vec![
+                ("data", trackers.join(format!("{stem}.json.gz"))),
+                ("meta", trackers.join(format!("{stem}.meta.json"))),
+            ],
+        ));
+    }
     for (name, meta, reference) in [
         ("kev", read_kev_meta(&threat), "cisa://kev"),
         ("epss", read_epss_meta(&threat), "first://epss"),
@@ -554,12 +569,25 @@ async fn from_source(
                 meta.version, meta.records
             ))
         }
-        Dataset::RedHatVex => {
-            eprintln!("downloading Red Hat VEX from {}\u{2026}", urls.redhat_vex);
-            let dir = exfil_scan::vuln::vex_dir(catalog_dir);
-            let meta = redhat::update_from(&urls.redhat_vex, &dir).await?;
+        Dataset::Tracker(eco) => {
+            let dir = tracker::tracker_dir(catalog_dir);
+            let meta = match eco {
+                exfil_scan::vuln::Ecosystem::RedHat => {
+                    eprintln!("downloading Red Hat VEX from {}\u{2026}", urls.redhat_vex);
+                    redhat::update_from(&urls.redhat_vex, &dir).await?
+                }
+                exfil_scan::vuln::Ecosystem::Debian => {
+                    eprintln!(
+                        "downloading Debian's security tracker from {}\u{2026}",
+                        urls.debian_tracker
+                    );
+                    debian::update_from(&urls.debian_tracker, &dir).await?
+                }
+                other => anyhow::bail!("no tracker data for {}", other.osv_name()),
+            };
             Ok(format!(
-                "updated Red Hat VEX ({} open CVE entries)",
+                "updated {} tracker data ({} package entries)",
+                eco.osv_name(),
                 meta.advisories
             ))
         }
@@ -609,6 +637,7 @@ mod tests {
             "osv://nope",
             "mitre://capec",
             "redhat://oval",
+            "debian://dsa",
         ] {
             let env = Env::local(dir.path(), SourceUrls::default());
             let got = update_with(r, Origin::Source, &store, &env).await;

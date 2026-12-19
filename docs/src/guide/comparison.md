@@ -31,9 +31,8 @@ measurement. For speed and findings on the same targets, see
 Where exfil falls short:
 
 - OS packages: Debian, Ubuntu, Alpine, Red Hat, Rocky and AlmaLinux. No
-  SUSE, Amazon Linux or Wolfi yet. Unfixed Debian CVEs and `TEMP-` entries
-  ([#43](https://github.com/rangertaha/exfil/issues/43)) are missing, and so
-  are unfixed Red Hat CVEs in module stream packages.
+  SUSE, Amazon Linux or Wolfi yet. Unfixed Red Hat CVEs in module stream
+  packages are missing.
 - Installed packages: exfil reads lockfiles and OS package databases, not the
   metadata of packages installed in `node_modules` or Python's
   `site-packages`, so it misses those in an image.

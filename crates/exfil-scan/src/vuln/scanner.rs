@@ -18,6 +18,7 @@ use exfil_core::{AdvisoryRef, EpssScore, KnownExploited, Match, Severity, Snippe
 
 use super::os::{self, DbKind, OsPackage, OsRelease};
 use super::threat::{threat_dir, ThreatIntel};
+use super::tracker::{self, TrackerIndex};
 use super::{lockfile, os_key, range, read_index, Advisory, Ecosystem, Index, Package};
 use crate::{purl, Scanner};
 
@@ -57,10 +58,11 @@ pub struct VulnScanner {
     threat: OnceLock<ThreatIntel>,
     /// Versions registries list, for requirements a lockfile doesn't pin.
     versions: Arc<crate::versions::Cache>,
-    /// Where Red Hat's open CVEs live (`vex/` beside the OSV index).
-    vex_dir: PathBuf,
-    /// Red Hat's open CVEs, loaded on the first RHEL-family image.
-    open: OnceLock<Option<Arc<super::open::OpenIndex>>>,
+    /// Where distribution tracker data lives (`tracker/` beside the OSV index).
+    tracker_dir: PathBuf,
+    /// Each distribution's tracker data, loaded on its first image, one slot
+    /// per ecosystem like `loaded`.
+    trackers: [OnceLock<Option<Arc<TrackerIndex>>>; Ecosystem::ALL.len()],
 }
 
 impl VulnScanner {
@@ -74,13 +76,13 @@ impl VulnScanner {
             .parent()
             .map(crate::versions::Cache::load)
             .unwrap_or_default();
-        let vex_dir = match index_dir.parent() {
-            Some(catalog) => super::vex_dir(catalog),
-            None => index_dir.join("vex"),
+        let tracker_dir = match index_dir.parent() {
+            Some(catalog) => super::tracker::tracker_dir(catalog),
+            None => index_dir.join("tracker"),
         };
         Self {
-            vex_dir,
-            open: OnceLock::new(),
+            tracker_dir,
+            trackers: Default::default(),
             versions: Arc::new(versions),
             dir: index_dir,
             loaded: Default::default(),
@@ -340,20 +342,15 @@ impl VulnScanner {
         })
     }
 
-    /// Red Hat's open CVEs, for the RHEL family. Rocky and Alma rebuild RHEL's
-    /// sources, so what Red Hat hasn't fixed they haven't either, unless their
-    /// own OSV data says otherwise. Missing or unreadable data just means
-    /// fewer findings: it only adds what OSV can't carry.
-    fn open_cves(&self, eco: Ecosystem) -> Option<Arc<super::open::OpenIndex>> {
-        if !matches!(
-            eco,
-            Ecosystem::RedHat | Ecosystem::RockyLinux | Ecosystem::AlmaLinux
-        ) {
-            return None;
-        }
-        self.open
+    /// The tracker data that covers `eco`'s packages, if any is installed.
+    /// Missing or unreadable data just means fewer findings: it only adds
+    /// what OSV can't carry.
+    fn tracker_for(&self, eco: Ecosystem) -> Option<Arc<TrackerIndex>> {
+        let source = tracker::source_for(eco)?;
+        let slot = Ecosystem::ALL.iter().position(|e| *e == source)?;
+        self.trackers[slot]
             .get_or_init(|| {
-                super::open::read_open(&self.vex_dir, Ecosystem::RedHat)
+                tracker::read_tracker(&self.tracker_dir, source)
                     .ok()
                     .flatten()
                     .map(Arc::new)
@@ -579,7 +576,7 @@ impl VulnScanner {
             eco,
             Ecosystem::Debian | Ecosystem::Ubuntu | Ecosystem::Alpine
         );
-        let open = self.open_cves(eco);
+        let tracked = self.tracker_for(eco);
         let mut out = Vec::new();
         for pkg in packages {
             let (names, version) = if by_source {
@@ -589,10 +586,10 @@ impl VulnScanner {
             } else {
                 (vec![&pkg.name, &pkg.source], &pkg.version)
             };
-            let extra: Vec<Advisory> = match &open {
-                Some(open) => names
+            let extra: Vec<Advisory> = match &tracked {
+                Some(t) => names
                     .iter()
-                    .flat_map(|n| open.advisories(&os_key(&release.release, n)))
+                    .flat_map(|n| t.advisories(&os_key(&release.release, n)))
                     .collect(),
                 None => Vec::new(),
             };
@@ -604,19 +601,19 @@ impl VulnScanner {
                 .filter(|a| seen.insert(a.id.as_str()))
                 .collect();
             if !extra.is_empty() {
-                // A CVE the distribution's own data has for this package has a
-                // fix there, so Red Hat's "no fix" entry for it is out of date.
+                // OSV's data for this package wins over the tracker's: an issue
+                // it has is fixed there, so a "no fix" entry is out of date.
                 let known: std::collections::HashSet<&str> = advisories
                     .iter()
                     .flat_map(|a| std::iter::once(&a.id).chain(&a.aliases))
                     .map(String::as_str)
                     .collect();
-                let open: Vec<&Advisory> = extra
+                let added: Vec<&Advisory> = extra
                     .iter()
                     .filter(|a| !known.contains(a.id.as_str()))
                     .filter(|a| seen.insert(a.id.as_str()))
                     .collect();
-                advisories.extend(open);
+                advisories.extend(added);
             }
             if advisories.is_empty() {
                 continue;
@@ -657,13 +654,12 @@ impl VulnScanner {
     }
 
     fn os_finding(&self, path: &Path, eco: Ecosystem, pkg: &OsPackage, g: &Group<'_>) -> Match {
-        // Red Hat's open CVEs are filed under the bare CVE id; OSV's never are.
+        // Tracker issues are filed under a bare CVE or TEMP id; OSV's never are.
         let id = &g.advisories[0].id;
-        let link = if id.starts_with("CVE-") {
-            format!("https://access.redhat.com/security/cve/{id}")
-        } else {
-            format!("https://osv.dev/vulnerability/{id}")
-        };
+        let link = tracker::is_tracker_id(id)
+            .then(|| tracker::link(eco, id))
+            .flatten()
+            .unwrap_or_else(|| format!("https://osv.dev/vulnerability/{id}"));
         let remedy = match &g.fix {
             Some(v) => format!(
                 "fix: upgrade to {v} ({})",
@@ -1379,6 +1375,61 @@ mod tests {
     }
 
     #[test]
+    fn debian_tracker_issues_match_by_source_package() {
+        use super::super::tracker::{write_tracker, State, TrackerEntry, TrackerIndex};
+        let catalog = tempfile::tempdir().unwrap();
+        let osv = catalog.path().join("osv");
+        std::fs::create_dir_all(&osv).unwrap();
+        let mut t = TrackerIndex::new(Ecosystem::Debian);
+        t.by_package.insert(
+            "12|openssl".into(),
+            vec![
+                TrackerEntry {
+                    id: "CVE-2025-0001".into(),
+                    state: State::FixDeferred,
+                    fixed: None,
+                    severity: Some(Severity::Low),
+                },
+                TrackerEntry {
+                    id: "TEMP-0000000-ABCDEF".into(),
+                    state: State::Fixed,
+                    fixed: Some("3.0.11-1~deb12u2".into()),
+                    severity: None,
+                },
+            ],
+        );
+        let meta = IndexMeta {
+            ecosystem: "Debian".into(),
+            downloaded_unix: 1,
+            advisories: 2,
+        };
+        write_tracker(
+            &super::super::tracker::tracker_dir(catalog.path()),
+            &t,
+            &meta,
+        )
+        .unwrap();
+        os_index(&osv, Ecosystem::Debian, vec![]);
+        let s = VulnScanner::new(osv);
+        let pkgs = os::dpkg::parse(STATUS);
+        let m = s.match_os(DB, &debian12(), &pkgs);
+        let mut ids: Vec<&str> = m.iter().filter_map(|f| f.cve.as_deref()).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["CVE-2025-0001", "TEMP-0000000-ABCDEF"]);
+        let temp = m
+            .iter()
+            .find(|f| f.cve.as_deref() == Some("TEMP-0000000-ABCDEF"))
+            .unwrap();
+        let text = temp.snippet.to_string();
+        assert!(text.contains("no CVE assigned yet"), "{text}");
+        assert!(text.contains("upgrade to 3.0.11-1~deb12u2"), "{text}");
+        assert!(
+            text.contains("https://security-tracker.debian.org/tracker/TEMP-0000000-ABCDEF"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn red_hat_open_cves_are_reported_unless_osv_has_a_fix() {
         let catalog = tempfile::tempdir().unwrap();
         let osv = catalog.path().join("osv");
@@ -1398,12 +1449,14 @@ mod tests {
                 )],
             )],
         );
-        use super::super::open::{write_open, OpenCve, OpenEntry, OpenIndex, State};
-        let mut open = OpenIndex::new(Ecosystem::RedHat);
+        use super::super::tracker::{
+            write_tracker, State, TrackerEntry, TrackerIndex, TrackerIssue,
+        };
+        let mut open = TrackerIndex::new(Ecosystem::RedHat);
         for cve in ["CVE-2024-0001", "CVE-2024-0002"] {
-            open.cves.insert(
+            open.issues.insert(
                 cve.into(),
-                OpenCve {
+                TrackerIssue {
                     title: "openssl: flaw".into(),
                     severity: Some(Severity::High),
                     ..Default::default()
@@ -1412,9 +1465,10 @@ mod tests {
             open.by_package
                 .entry("9|openssl".into())
                 .or_default()
-                .push(OpenEntry {
-                    cve: cve.into(),
+                .push(TrackerEntry {
+                    id: cve.into(),
                     state: State::WillNotFix,
+                    fixed: None,
                     severity: None,
                 });
         }
@@ -1423,7 +1477,12 @@ mod tests {
             downloaded_unix: 1,
             advisories: 2,
         };
-        write_open(&super::super::vex_dir(catalog.path()), &open, &meta).unwrap();
+        write_tracker(
+            &super::super::tracker::tracker_dir(catalog.path()),
+            &open,
+            &meta,
+        )
+        .unwrap();
         let rel = OsRelease {
             eco: Ecosystem::AlmaLinux,
             release: "9".into(),
@@ -1453,9 +1512,9 @@ mod tests {
         let s = VulnScanner::new(osv).with_ignore_unfixed(true);
         assert!(s.match_os(DB, &rel, &pkgs).is_empty());
 
-        // Other distributions never read it.
-        let deb = VulnScanner::new(catalog.path().join("osv"));
-        assert!(deb.open_cves(Ecosystem::Debian).is_none());
+        // Ubuntu has no tracker data: its OSV data already has open CVEs.
+        let s = VulnScanner::new(catalog.path().join("osv"));
+        assert!(s.tracker_for(Ecosystem::Ubuntu).is_none());
     }
 
     #[test]

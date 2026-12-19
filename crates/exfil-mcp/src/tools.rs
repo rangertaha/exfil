@@ -416,11 +416,11 @@ const TOOLS: &[Tool] = &[
         access: Access::Network,
         description: "Download a dataset into the catalog by reference (builtin://, a path, an \
                       https:// URL, osv://all or osv://<ecosystem>, mitre://cwe, cisa://kev, \
-                      first://epss, redhat://vex, or browser://chrome for the headless Chrome rendered crawls \
+                      first://epss, redhat://vex, debian://tracker, or browser://chrome for the headless Chrome rendered crawls \
                       use). Empty pulls every configured [[update]].",
         params: &[
             Param::string("reference", "dataset reference; empty for all"),
-            Param::boolean("from_source", "build OSV/CWE/KEV/EPSS/Red Hat VEX from their upstream sources instead of the published copies").default(DefaultValue::Bool(false)),
+            Param::boolean("from_source", "build OSV/CWE/KEV/EPSS and the Red Hat and Debian trackers from their upstream sources instead of the published copies").default(DefaultValue::Bool(false)),
         ],
     },
     Tool {

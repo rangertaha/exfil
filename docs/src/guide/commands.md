@@ -99,15 +99,20 @@ image downloads nothing. `exfil dataset prune-images` empties the cache.
   `osv://ubuntu`. An image whose distribution isn't recognised gets an
   `os-packages-not-checked` finding, which fails the gate once you've opted
   in, same as an unchecked lockfile.
-- Unfixed Red Hat CVEs come from Red Hat's VEX files (`redhat://vex`, which
-  `exfil init` installs): RHEL, Rocky and Alma packages Red Hat lists as
-  affected, fix deferred or will not fix. Rocky and Alma rebuild RHEL, so they
-  get these too, unless their own data has a fix. Module stream packages
-  (`nodejs:20` and the like) aren't covered yet.
-- Differences from Trivy, because of the OSV data exfil uses: Ubuntu data includes CVEs Ubuntu marked "ignored" (shown as no fix released
-  yet, and `--ignore-unfixed` drops them). Debian's `TEMP-…` tracker entries
-  aren't published. When a distro gives no rating, exfil scores the advisory's
-  CVSS vector.
+- OSV only has CVEs a distribution has fixed, so exfil also reads two
+  distributions' own trackers, which `exfil init` installs:
+  - Red Hat's VEX files (`redhat://vex`): RHEL, Rocky and Alma packages Red
+    Hat lists as affected, fix deferred or will not fix. Rocky and Alma
+    rebuild RHEL, so they get these too, unless their own data has a fix.
+    Module stream packages (`nodejs:20` and the like) aren't covered yet.
+  - Debian's security tracker (`debian://tracker`): CVEs still open in a
+    release, and `TEMP-…` issues that have no CVE yet, which are marked "no
+    CVE assigned yet".
+
+  When OSV has a fix for the same issue in the same package, OSV wins.
+- Ubuntu data includes CVEs Ubuntu marked "ignored" (shown as no fix released
+  yet, and `--ignore-unfixed` drops them). When a distro gives no rating,
+  exfil scores the advisory's CVSS vector.
 
 An image you already have doesn't need a registry. `docker-daemon://NAME`,
 `podman://NAME` and `containerd://NAME` read it from a local image store, and `oci://PATH` or `docker-archive://PATH`
@@ -289,6 +294,7 @@ exfil dataset update osv://ubuntu       # Ubuntu (large; not part of osv://all)
 exfil dataset update cisa://kev         # CISA Known Exploited Vulnerabilities
 exfil dataset update first://epss       # FIRST EPSS exploitation scores
 exfil dataset update redhat://vex       # Red Hat CVEs with no fix yet, for RHEL, Rocky and Alma
+exfil dataset update debian://tracker   # Debian's open CVEs and TEMP- issues
 exfil dataset update licenses://deps.dev   # licenses for scanned packages, from deps.dev
 exfil dataset update versions://nuget      # versions for .csproj floating versions and ranges
 exfil dataset update --from-source osv://all   # build it here from OSV.dev instead
@@ -299,12 +305,14 @@ exfil dataset update browser://chrome   # the headless Chrome rendered crawls us
 exfil dataset prune-browser             # …and delete it again
 ```
 
-`osv://`, `mitre://cwe`, `cisa://kev`, `first://epss` and `redhat://vex` install exfil's
+`osv://`, `mitre://cwe`, `cisa://kev`, `first://epss`, `redhat://vex` and
+`debian://tracker` install exfil's
 published, signed copies, the same files `exfil init` installs. If they can't
 be fetched, the entry fails and says so. Nothing falls back quietly.
-`--from-source` downloads from OSV.dev, MITRE, CISA, FIRST and Red Hat instead and builds
+`--from-source` downloads from OSV.dev, MITRE, CISA, FIRST, Red Hat and Debian instead and builds
 the data on this machine, the same way the publishing workflow does. The OSV
-index lives in the catalog directory (`osv/`), Red Hat's open CVEs in `vex/`,
+index lives in the catalog directory (`osv/`), Red Hat's and Debian's tracker
+data in `tracker/`,
 KEV and EPSS in `threat/`. Red Hat's VEX archive is about 470 MB to build
 from source, and only its open CVEs are kept.
 

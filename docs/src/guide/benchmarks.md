@@ -80,9 +80,10 @@ CVE), so expect that column to differ more.
   `node:14` it finds the 10 Alpine packages and none of npm's own. That's the
   gap in the node image.
 - **Unfixed Debian CVEs.** Trivy and Grype read Debian's security tracker,
-  which lists CVEs with no fix yet. exfil's data comes from OSV, which doesn't
-  ([#43](https://github.com/rangertaha/exfil/issues/43)). Most of
-  the python image's gap is those.
+  which lists CVEs with no fix yet. When these numbers were taken, exfil's
+  data came only from OSV, which doesn't. Most of the python image's gap is
+  those. exfil reads the tracker now too (`debian://tracker`), so this gap
+  should close on the next run.
 - **Advisories OSV doesn't have.** Trivy also flags `utile` in NodeGoat, from
   the old Node Security Working Group database (`NSWG-ECO-445`), which isn't
   in OSV.

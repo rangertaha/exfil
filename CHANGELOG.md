@@ -14,6 +14,9 @@ and this project adheres to
   "fix deferred", "will not fix"), from Red Hat's VEX files. `exfil init`
   installs them, `exfil dataset update redhat://vex` refreshes them, and
   `--ignore-unfixed` hides them.
+- Debian images show CVEs Debian hasn't fixed yet and `TEMP-` issues that
+  have no CVE yet, from Debian's security tracker. `exfil init` installs it,
+  and `exfil dataset update debian://tracker` refreshes it.
 - `exfil dataset update versions://nuget` looks up what nuget.org lists for
   `.csproj` floating versions (`1.0.*`) and ranges (`(1.0,2.0)`) that scans
   couldn't check, and later scans resolve them the way a restore would,

@@ -4,7 +4,7 @@
 //!
 //! The archive is one `tar.zst` of every VEX file (about 470 MB). Only the
 //! `known_affected` entries of RHEL rpms are kept, as advisories with no fix,
-//! in the same index format as OSV's under `vex/`.
+//! as tracker data under `tracker/`.
 //!
 //! <https://security.access.redhat.com/data/csaf/v2/vex/>
 
@@ -14,7 +14,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use exfil_core::Severity;
-use exfil_scan::vuln::open::{write_open, OpenCve, OpenEntry, OpenIndex, State};
+use exfil_scan::vuln::tracker::{write_tracker, State, TrackerEntry, TrackerIndex, TrackerIssue};
 use exfil_scan::vuln::{os_key, Ecosystem, IndexMeta};
 use serde::Deserialize;
 
@@ -200,7 +200,7 @@ fn walk<'a>(branches: &'a [Branch], out: &mut HashMap<&'a str, &'a Helper>) {
 /// Add the RHEL rpms a VEX file lists as affected with no fix to `index`,
 /// and return how many entries that was. Fixed and not-affected products are
 /// OSV's business, or nobody's.
-pub fn parse_vex(json: &[u8], index: &mut OpenIndex) -> Result<usize> {
+pub fn parse_vex(json: &[u8], index: &mut TrackerIndex) -> Result<usize> {
     let doc: Doc = serde_json::from_slice(json).context("not a CSAF VEX document")?;
     let mut helpers = HashMap::new();
     walk(&doc.product_tree.branches, &mut helpers);
@@ -263,9 +263,9 @@ pub fn parse_vex(json: &[u8], index: &mut OpenIndex) -> Result<usize> {
                 continue;
             }
             index
-                .cves
+                .issues
                 .entry(cve.to_string())
-                .or_insert_with(|| OpenCve {
+                .or_insert_with(|| TrackerIssue {
                     title: v.title.trim().to_string(),
                     severity: overall,
                     cvss: v
@@ -275,8 +275,9 @@ pub fn parse_vex(json: &[u8], index: &mut OpenIndex) -> Result<usize> {
                         .map(|c| c.vector.clone()),
                     cwe: v.cwe.iter().map(|c| c.id.clone()).collect(),
                 });
-            index.by_package.entry(key).or_default().push(OpenEntry {
-                cve: cve.to_string(),
+            index.by_package.entry(key).or_default().push(TrackerEntry {
+                id: cve.to_string(),
+                fixed: None,
                 state: state_of(id),
                 severity: severity_of(id).filter(|s| Some(*s) != overall),
             });
@@ -287,11 +288,11 @@ pub fn parse_vex(json: &[u8], index: &mut OpenIndex) -> Result<usize> {
 }
 
 /// Build the index from a VEX `tar.zst` archive.
-pub fn index_from_archive<R: Read>(reader: R) -> Result<OpenIndex> {
+pub fn index_from_archive<R: Read>(reader: R) -> Result<TrackerIndex> {
     let zstd = ruzstd::decoding::StreamingDecoder::new(reader)
         .map_err(|e| anyhow::anyhow!("Red Hat VEX archive is not zstd: {e}"))?;
     let mut archive = tar::Archive::new(zstd);
-    let mut index = OpenIndex::new(Ecosystem::RedHat);
+    let mut index = TrackerIndex::new(Ecosystem::RedHat);
     let mut documents = 0;
     let mut buf = Vec::new();
     for entry in archive.entries().context("read Red Hat VEX archive")? {
@@ -323,7 +324,7 @@ pub fn index_from_archive<R: Read>(reader: R) -> Result<OpenIndex> {
         anyhow::bail!("Red Hat VEX archive has no open CVEs; keeping the existing data");
     }
     for list in index.by_package.values_mut() {
-        list.sort_by(|a, b| a.cve.cmp(&b.cve));
+        list.sort_by(|a, b| a.id.cmp(&b.id));
     }
     Ok(index)
 }
@@ -341,7 +342,7 @@ fn archive_name(latest: &str) -> Result<String> {
 }
 
 /// Download the latest VEX archive from `base` and write the open-CVE index
-/// into `dir` (the catalog's `vex/`).
+/// into `dir` (the catalog's `tracker/`).
 pub async fn update_from(base: &str, dir: &Path) -> Result<IndexMeta> {
     let base = base.trim_end_matches('/');
     let client = crate::http::client_with_deadline(std::time::Duration::from_secs(60 * 60))?;
@@ -371,7 +372,7 @@ pub async fn update_from(base: &str, dir: &Path) -> Result<IndexMeta> {
             .unwrap_or(0),
         advisories: index.entries(),
     };
-    write_open(dir, &index, &meta)?;
+    write_tracker(dir, &index, &meta)?;
     Ok(meta)
 }
 
@@ -431,7 +432,7 @@ mod tests {
 
     #[test]
     fn open_rhel_rpms_become_advisories_with_no_fix() {
-        let mut index = OpenIndex::new(Ecosystem::RedHat);
+        let mut index = TrackerIndex::new(Ecosystem::RedHat);
         assert_eq!(parse_vex(VEX.as_bytes(), &mut index).unwrap(), 1);
         let keys: Vec<&String> = index.by_package.keys().collect();
         // RHEL 7 ELS, the module stream package and the fixed openssl are out;
@@ -485,7 +486,7 @@ mod tests {
         );
         let index = index_from_archive(&zst[..]).unwrap();
         assert_eq!(index.entries(), 1);
-        assert_eq!(index.by_package["9|libtiff"][0].cve, "CVE-2024-0001");
+        assert_eq!(index.by_package["9|libtiff"][0].id, "CVE-2024-0001");
 
         let empty = tar::Builder::new(Vec::new()).into_inner().unwrap();
         let zst = ruzstd::encoding::compress_to_vec(

@@ -189,10 +189,12 @@ pub fn osv_fingerprint(dir: &Path) -> Vec<String> {
             None => format!("osv:{}=absent", eco.file_stem()),
         })
         .collect();
-    entries.push(match read_meta(&vex_dir_beside(dir), Ecosystem::RedHat) {
-        Some(m) => format!("vex:red-hat={}", m.downloaded_unix),
-        None => "vex:red-hat=absent".to_string(),
-    });
+    for eco in exfil_scan::vuln::tracker::SOURCES {
+        entries.push(match read_meta(&tracker_dir_beside(dir), eco) {
+            Some(m) => format!("tracker:{}={}", eco.file_stem(), m.downloaded_unix),
+            None => format!("tracker:{}=absent", eco.file_stem()),
+        });
+    }
     let threat = threat_dir_beside(dir);
     for (name, meta) in [
         ("kev", read_kev_meta(&threat)),
@@ -235,14 +237,16 @@ pub fn datasets_in(osv_dir: &Path) -> Vec<exfil_report::DatasetVersion> {
             });
         }
     }
-    if let Some(m) = read_meta(&vex_dir_beside(osv_dir), Ecosystem::RedHat) {
-        let downloaded = rfc3339(m.downloaded_unix);
-        datasets.push(exfil_report::DatasetVersion {
-            name: "vex:red-hat".to_string(),
-            version: downloaded[..10].to_string(),
-            downloaded,
-            records: m.advisories,
-        });
+    for eco in exfil_scan::vuln::tracker::SOURCES {
+        if let Some(m) = read_meta(&tracker_dir_beside(osv_dir), eco) {
+            let downloaded = rfc3339(m.downloaded_unix);
+            datasets.push(exfil_report::DatasetVersion {
+                name: format!("tracker:{}", eco.file_stem()),
+                version: downloaded[..10].to_string(),
+                downloaded,
+                records: m.advisories,
+            });
+        }
     }
     let threat = threat_dir_beside(osv_dir);
     for (name, meta) in [
@@ -266,9 +270,9 @@ pub fn datasets_in(osv_dir: &Path) -> Vec<exfil_report::DatasetVersion> {
     datasets
 }
 
-/// `vex/` beside the OSV directory `osv_dir`.
-fn vex_dir_beside(osv_dir: &Path) -> PathBuf {
-    exfil_scan::vuln::vex_dir(osv_dir.parent().unwrap_or(osv_dir))
+/// `tracker/` beside the OSV directory `osv_dir`.
+fn tracker_dir_beside(osv_dir: &Path) -> PathBuf {
+    exfil_scan::vuln::tracker::tracker_dir(osv_dir.parent().unwrap_or(osv_dir))
 }
 
 /// `threat/` beside the OSV directory `osv_dir`.
