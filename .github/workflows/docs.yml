@@ -1,6 +1,6 @@
 name: docs
 
-# Deploys the book on a version tag, or by hand.
+# Deploys the book, by hand.
 on:
   workflow_dispatch:
 

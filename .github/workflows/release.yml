@@ -1,7 +1,7 @@
 name: Release
 
-# Push a version tag to publish: `0.0.1` or `v0.0.1`. The tag must match the
-# workspace version in Cargo.toml. Run it by hand (Actions → Release → Run
+# Run by hand on a version tag to publish: `0.0.1` or `v0.0.1`. The tag must match the
+# workspace version in Cargo.toml. Run it on a branch (Actions → Release → Run
 # workflow) to build every target without publishing: the binaries are kept
 # as the run's artifacts. A release also moves the `v0` tag that the GitHub
 # Action is used from.
