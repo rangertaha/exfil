@@ -3,8 +3,8 @@ name: CI
 # Runs from the release workflow (workflow_call) on a version tag, and by hand.
 # Run fmt, clippy and tests locally before pushing.
 on:
-  workflow_call:
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
   group: ci-${{ github.ref }}

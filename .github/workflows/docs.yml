@@ -2,10 +2,6 @@ name: docs
 
 # Deploys the book on a version tag, or by hand.
 on:
-  push:
-    tags:
-      - "v[0-9]+.[0-9]+.[0-9]+*"
-      - "[0-9]+.[0-9]+.[0-9]+*"
   workflow_dispatch:
 
 permissions:

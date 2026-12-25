@@ -6,10 +6,6 @@ name: Release
 # as the run's artifacts. A release also moves the `v0` tag that the GitHub
 # Action is used from.
 on:
-  push:
-    tags:
-      - "v[0-9]+.[0-9]+.[0-9]+*"
-      - "[0-9]+.[0-9]+.[0-9]+*"
   workflow_dispatch:
 
 permissions:
