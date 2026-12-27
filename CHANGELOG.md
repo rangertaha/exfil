@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.0.4] - 2026-12-26
+
 ### Added
 
 - `exfil dataset update versions://nuget` looks up what nuget.org lists for
