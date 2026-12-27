@@ -16,12 +16,13 @@ the man pages and the bash, zsh and fish completions where your system looks
 for them.
 
 ```sh
-sudo apt install ./exfil_0.0.4-1_amd64.deb
-sudo dnf install ./exfil-0.0.4-1.x86_64.rpm
+sudo apt install ./exfil_0.0.5-1_amd64.deb
+sudo dnf install ./exfil-0.0.5-1.x86_64.rpm
 ```
 
 The Linux builds are made on Ubuntu 24.04, so an older system may not have a
-new enough glibc for them. There, use `cargo install`.
+new enough glibc (2.39) for them. There, use `cargo install`. The x86_64
+builds of 0.0.3 and 0.0.4 need glibc 2.43.
 
 ## Container image
 
@@ -39,7 +40,7 @@ docker run --rm -v exfil:/var/lib/exfil -v "$PWD:/src:ro" ghcr.io/rangertaha/exf
 docker run --rm -v exfil:/var/lib/exfil ghcr.io/rangertaha/exfil report
 ```
 
-Tags follow the releases: `0.0.4`, `0.0`, `0` and `latest`. The image is for
+Tags follow the releases: `0.0.5`, `0.0`, `0` and `latest`. The image is for
 linux/amd64 and linux/arm64.
 
 ## From crates.io

@@ -77,7 +77,7 @@ a 1.0 release never reaches a workflow on `@v0`. To stay on one release, pin
 its tag:
 
 ```yaml
-      - uses: rangertaha/exfil@0.0.4
+      - uses: rangertaha/exfil@0.0.5
 ```
 
 `@main` runs whatever was last pushed, so don't use it in a pipeline you rely
@@ -118,7 +118,7 @@ to `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/rangertaha/exfil
-    rev: 0.0.4
+    rev: 0.0.5
     hooks:
       - id: exfil
 ```

@@ -71,7 +71,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Not ubuntu-latest: a newer glibc here is one users would need too.
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             package: tar czf ../../../exfil-x86_64-unknown-linux-gnu.tar.gz exfil man completions
             linux: true
@@ -101,6 +102,15 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }} -p exfil-cli
+
+      # The packages and the image (Debian 13) promise to run with glibc 2.39.
+      - name: Needs no newer glibc than 2.39
+        if: matrix.linux
+        shell: bash
+        run: |
+          need="$(objdump -T "target/${{ matrix.target }}/release/exfil" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)"
+          echo "needs $need"
+          [ "$(printf '%s\n' GLIBC_2.39 "$need" | sort -V | tail -1)" = GLIBC_2.39 ]
 
       - uses: actions/download-artifact@v8
         with:

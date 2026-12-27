@@ -8,6 +8,15 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.0.5] - 2026-12-27
+
+### Fixed
+
+- The Linux x86_64 archive, packages and container image run on systems with
+  glibc 2.39 or newer, such as Ubuntu 24.04 and Debian 13. Those of 0.0.3 and
+  0.0.4 were built on a newer Ubuntu and needed glibc 2.43. A release now
+  stops if a build needs more than 2.39.
+
 ## [0.0.4] - 2026-12-26
 
 ### Added
