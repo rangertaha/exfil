@@ -199,7 +199,7 @@ jobs:
             dist/exfil-*.rpm
       - name: Keep the provenance with the release
         run: cp "${{ steps.provenance.outputs.bundle-path }}" dist/exfil.provenance.sigstore.json
-      - uses: sigstore/cosign-installer@v4
+      - uses: sigstore/cosign-installer@v4.1.4
       - name: Sign
         shell: bash
         run: |
@@ -289,7 +289,7 @@ jobs:
           subject-name: ${{ steps.names.outputs.ghcr }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
-      - uses: sigstore/cosign-installer@v4
+      - uses: sigstore/cosign-installer@v4.1.4
         if: env.PUSH == 'true'
       - name: Sign
         if: env.PUSH == 'true'
